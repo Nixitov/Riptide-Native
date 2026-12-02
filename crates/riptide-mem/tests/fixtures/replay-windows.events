@@ -1,0 +1,18 @@
+# Synthetic frames. Sequence and frame values do not select replay order.
+1 0 D3D12ConfigureVirtualMemoryX page_table_pages=1
+2 0 XMemVirtualAlloc at=0x10000 size=0x70000 kind=0x2000 flags=0
+3 0 XMemAllocatePhysicalPages pages=17,19
+4 2 XMemAlloc
+5 5 XMemMapPhysicalPages address=0x50000 n=1 pages=17
+6 6 XMemMapPhysicalPagesScatter addresses=0x20000,0x60000,0x70000 n=3 pages=17,99,0
+7 3 XMemAllocatePhysicalPages pages=29
+8 3 XMemFreePhysicalPages pages=29
+9 5 XMemMapPhysicalPages address=0x20000 n=1 pages=19
+10 5 XMemMapPhysicalPages address=0x30000 n=1 pages=17
+11 5 XMemMapPhysicalPages address=0x30000 n=1 pages=19
+12 5 XMemMapPhysicalPages address=0x30000 n=1 pages=19
+13 5 XMemMapPhysicalPages address=0x60000 n=1 pages=99
+14 6 XMemMapPhysicalPagesScatter addresses=0x30000,0x40000,0x70000 n=3 pages=0,17,null
+15 6 XMemMapPhysicalPages address=0x70000 n=2 pages=17
+16 invalid-frame XMemAlloc
+17 7 XMemMapPhysicalPages address=0x50000 n=1 pages=17

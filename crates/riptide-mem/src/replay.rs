@@ -1,9 +1,9 @@
 //! Offline XMem event replay through the device-free address space.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::{self, BufRead};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use crate::{AddressSpace, MAX_ADDRESS, MemError, MemoryBudget, PAGE_SIZE, PageNumber, PageState};
 
@@ -94,6 +94,155 @@ impl fmt::Display for OperationError {
     }
 }
 
+/// A named inclusive frame range. Each event counts in all matching windows.
+/// A range with no matching frames (including a reversed range) has zero counts.
+#[derive(Debug)]
+pub struct Window {
+    pub name: String,
+    pub frames: RangeInclusive<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DuplicateWindowName(pub String);
+
+impl fmt::Display for DuplicateWindowName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "duplicate replay window name: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for DuplicateWindowName {}
+
+#[derive(Debug)]
+pub struct WindowReport {
+    pub frames: RangeInclusive<u64>,
+    pub counts: WindowCounts,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WindowCounts {
+    /// All well-formed calls, including operation failures and observations.
+    pub calls: BTreeMap<String, u64>,
+    /// Non-null, one-page contiguous map attempts. Scatter is separate.
+    pub single_page_maps: u64,
+    /// Trace pages first seen in a successful one-page contiguous map in the
+    /// entire replay. Earlier allocations, larger maps and scatter do not count.
+    pub first_mapped_pages: u64,
+    /// Pages allocated by successful explicit physical allocation calls.
+    /// Freeing them later does not reduce the count.
+    pub pages_allocated: u64,
+    /// New aliases from successful one-page contiguous maps. A map adds an
+    /// alias if the page already has another live mapping. An unchanged
+    /// address-to-page binding does not count. Unmaps do not reduce the count.
+    pub aliases_created: u64,
+    /// Well-formed scatter attempts, including operation failures.
+    pub scatter_calls: u64,
+    /// New aliases from scatter only, including the successful prefix of a
+    /// failed call. The same rules apply as for `aliases_created`.
+    pub scatter_aliases: u64,
+    /// Nonzero page entries supplied to well-formed scatter attempts.
+    pub scatter_nonzero_entries: u64,
+    /// Zero/unmap entries supplied to well-formed scatter attempts.
+    pub scatter_zero_entries: u64,
+    /// Failed operations and malformed lines with a valid frame token, in
+    /// either mode. A line without a valid frame cannot count in a window.
+    pub failures: u64,
+}
+
+/// Exact expected counts for one named window. Missing call counters are zero.
+#[derive(Debug)]
+pub struct WindowExpectation {
+    pub window: String,
+    pub counts: WindowCounts,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct WindowMismatch {
+    pub window: String,
+    pub field: String,
+    pub expected: u64,
+    pub actual: u64,
+}
+
+impl WindowExpectation {
+    /// List all differing counters. An unknown window gives a single
+    /// `window` mismatch (expected present: 1, actual absent: 0).
+    pub fn check(&self, report: &Report) -> Result<(), Vec<WindowMismatch>> {
+        let mismatch = |field, expected, actual| WindowMismatch {
+            window: self.window.clone(),
+            field,
+            expected,
+            actual,
+        };
+        let Some(window) = report.windows.get(&self.window) else {
+            return Err(vec![mismatch("window".into(), 1, 0)]);
+        };
+        let expected = &self.counts;
+        let actual = &window.counts;
+        let mut differences = Vec::new();
+        let functions: BTreeSet<_> = expected.calls.keys().chain(actual.calls.keys()).collect();
+        for function in functions {
+            let want = expected.calls.get(function).copied().unwrap_or(0);
+            let got = actual.calls.get(function).copied().unwrap_or(0);
+            if want != got {
+                differences.push(mismatch(format!("calls.{function}"), want, got));
+            }
+        }
+        for (field, want, got) in [
+            (
+                "single_page_maps",
+                expected.single_page_maps,
+                actual.single_page_maps,
+            ),
+            (
+                "first_mapped_pages",
+                expected.first_mapped_pages,
+                actual.first_mapped_pages,
+            ),
+            (
+                "pages_allocated",
+                expected.pages_allocated,
+                actual.pages_allocated,
+            ),
+            (
+                "aliases_created",
+                expected.aliases_created,
+                actual.aliases_created,
+            ),
+            (
+                "scatter_calls",
+                expected.scatter_calls,
+                actual.scatter_calls,
+            ),
+            (
+                "scatter_aliases",
+                expected.scatter_aliases,
+                actual.scatter_aliases,
+            ),
+            (
+                "scatter_nonzero_entries",
+                expected.scatter_nonzero_entries,
+                actual.scatter_nonzero_entries,
+            ),
+            (
+                "scatter_zero_entries",
+                expected.scatter_zero_entries,
+                actual.scatter_zero_entries,
+            ),
+            ("failures", expected.failures, actual.failures),
+        ] {
+            if want != got {
+                differences.push(mismatch(field.into(), want, got));
+            }
+        }
+        if differences.is_empty() {
+            Ok(())
+        } else {
+            Err(differences)
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Report {
     /// All well-formed calls, including failed operations and observations.
@@ -111,6 +260,20 @@ pub struct Report {
     pub scatter_zero_entries: usize,
     /// Failures retained in continue mode. Strict mode returns the error instead.
     pub failures: Vec<ReplayError>,
+    /// Window reports by name, including windows with zero events.
+    pub windows: BTreeMap<String, WindowReport>,
+}
+
+#[derive(Default)]
+struct EventCounts {
+    single_page_maps: usize,
+    first_mapped_pages: u64,
+    pages_allocated: u64,
+    aliases_created: u64,
+    scatter_calls: usize,
+    scatter_aliases: u64,
+    scatter_nonzero_entries: usize,
+    scatter_zero_entries: usize,
 }
 
 pub struct Replay {
@@ -131,6 +294,29 @@ impl Replay {
             regions: BTreeMap::new(),
             report: Report::default(),
         }
+    }
+
+    /// Add named views of the same replay. Windows affect reporting only, not
+    /// application order or memory state.
+    pub fn with_windows(
+        budget: MemoryBudget,
+        windows: Vec<Window>,
+    ) -> Result<Self, DuplicateWindowName> {
+        let mut replay = Self::new(budget);
+        for Window { name, frames } in windows {
+            match replay.report.windows.entry(name) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(WindowReport {
+                        frames,
+                        counts: WindowCounts::default(),
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    return Err(DuplicateWindowName(entry.key().clone()));
+                }
+            }
+        }
+        Ok(replay)
     }
 
     pub fn space(&self) -> &AddressSpace {
@@ -162,22 +348,39 @@ impl Replay {
     }
 
     fn step(&mut self, text: &str, line: usize) -> Result<(), ReplayError> {
-        let (seq, frame, function, call) =
-            parse(text).map_err(|detail| ReplayError::MalformedLine {
-                line,
-                seq: text.split_ascii_whitespace().next().and_then(number),
-                detail,
-            })?;
-        if let Some(count) = self.report.calls.get_mut(function) {
-            *count += 1;
-        } else {
-            self.report.calls.insert(function.to_owned(), 1);
-        }
-        let result = self.apply(call);
+        let (seq, frame, function, call) = parse(text).map_err(|detail| {
+            let mut tokens = text.split_ascii_whitespace();
+            let seq = tokens.next().and_then(number);
+            if let Some(frame) = tokens.next().and_then(number) {
+                for counts in self.matching_windows(frame) {
+                    counts.failures += 1;
+                }
+            }
+            ReplayError::MalformedLine { line, seq, detail }
+        })?;
+        count_call(&mut self.report.calls, function);
+        let mut event = EventCounts::default();
+        let result = self.apply(call, &mut event);
         let usage = self.space.usage();
         self.report.live_physical_pages = usage.physical_pages.in_use;
         self.report.aliases = usage.alias_pages.in_use;
         self.report.unique_physical_pages = self.single_pages.len();
+        self.report.single_page_maps += event.single_page_maps;
+        self.report.scatter_calls += event.scatter_calls;
+        self.report.scatter_nonzero_entries += event.scatter_nonzero_entries;
+        self.report.scatter_zero_entries += event.scatter_zero_entries;
+        for counts in self.matching_windows(frame) {
+            count_call(&mut counts.calls, function);
+            counts.single_page_maps += event.single_page_maps as u64;
+            counts.first_mapped_pages += event.first_mapped_pages;
+            counts.pages_allocated += event.pages_allocated;
+            counts.aliases_created += event.aliases_created;
+            counts.scatter_calls += event.scatter_calls as u64;
+            counts.scatter_aliases += event.scatter_aliases;
+            counts.scatter_nonzero_entries += event.scatter_nonzero_entries as u64;
+            counts.scatter_zero_entries += event.scatter_zero_entries as u64;
+            counts.failures += u64::from(result.is_err());
+        }
         result.map_err(|error| ReplayError::Operation {
             line,
             seq,
@@ -187,7 +390,15 @@ impl Replay {
         })
     }
 
-    fn apply(&mut self, call: Call) -> Result<(), OperationError> {
+    fn matching_windows(&mut self, frame: u64) -> impl Iterator<Item = &mut WindowCounts> {
+        self.report
+            .windows
+            .values_mut()
+            .filter(move |window| window.frames.contains(&frame))
+            .map(|window| &mut window.counts)
+    }
+
+    fn apply(&mut self, call: Call, event: &mut EventCounts) -> Result<(), OperationError> {
         match call {
             Call::VirtualAlloc { at, size, kind } => self.virtual_alloc(at, size, kind)?,
             Call::VirtualFree {
@@ -206,6 +417,7 @@ impl Replay {
                     }
                 }
                 let model = self.space.allocate_physical(pages.len())?;
+                event.pages_allocated = model.len() as u64;
                 self.physical.extend(pages.into_iter().zip(model));
             }
             Call::Free(pages) => {
@@ -216,24 +428,23 @@ impl Replay {
             }
             Call::Map { address, pages } => {
                 if let [page] = pages.as_slice() {
-                    self.report.single_page_maps += 1;
-                    self.space.map(address, &[self.model_page(*page)?])?;
-                    self.single_pages.insert(*page);
+                    event.single_page_maps = 1;
+                    event.aliases_created = self.map_one(address, *page)?;
+                    event.first_mapped_pages = u64::from(self.single_pages.insert(*page));
                 } else {
                     self.space.map(address, &self.translate(&pages)?)?;
                 }
             }
             Call::Unmap { address, n } => self.space.unmap(address, n)?,
             Call::Scatter { addresses, pages } => {
-                self.report.scatter_calls += 1;
-                let zeros = pages.iter().filter(|&&page| page == 0).count();
-                self.report.scatter_zero_entries += zeros;
-                self.report.scatter_nonzero_entries += pages.len() - zeros;
+                event.scatter_calls = 1;
+                event.scatter_zero_entries = pages.iter().filter(|&&page| page == 0).count();
+                event.scatter_nonzero_entries = pages.len() - event.scatter_zero_entries;
                 for (address, page) in addresses.into_iter().zip(pages) {
                     if page == 0 {
                         self.space.unmap(address, 1)?;
                     } else {
-                        self.space.map(address, &[self.model_page(page)?])?;
+                        event.scatter_aliases += self.map_one(address, page)?;
                     }
                 }
             }
@@ -241,6 +452,15 @@ impl Replay {
             Call::Failed => return Err(OperationError::RecordedFailure),
         }
         Ok(())
+    }
+
+    fn map_one(&mut self, address: u64, page: u64) -> Result<u64, OperationError> {
+        let physical = self.model_page(page)?;
+        let adds_alias = !self.report.windows.is_empty()
+            && self.space.query(address) != (PageState::Mapped { physical })
+            && self.space.physical_refcount(physical).unwrap_or(0) > 0;
+        self.space.map(address, &[physical])?;
+        Ok(u64::from(adds_alias))
     }
 
     fn model_page(&self, trace: u64) -> Result<PageNumber, OperationError> {
@@ -335,6 +555,14 @@ impl Replay {
             _ => return Err(OperationError::UnsupportedFreeKind(kind)),
         }
         Ok(())
+    }
+}
+
+fn count_call<T: std::ops::AddAssign + From<u8>>(calls: &mut BTreeMap<String, T>, function: &str) {
+    if let Some(count) = calls.get_mut(function) {
+        *count += 1.into();
+    } else {
+        calls.insert(function.to_owned(), 1.into());
     }
 }
 
