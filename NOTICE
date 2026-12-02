@@ -104,6 +104,12 @@ crates/riptide-loader/src/hle/dstorage.rs (BCPack request routing)
   Changes: file reads into CPU memory can apply zlib and then BCPack.
   The loader reads user-supplied tables once per process.
 
+crates/riptide-render/src/indirect.rs
+  Source: adapted from the reference translator (GPL-3.0-or-later)
+  Reference: list.rs:2143-2180, indirect.rs:424-449, 2484-2502
+  Changes: device-independent argument decoding with named errors and record
+  counts. No GPU buffer clamp or command recording is included.
+
 crates/riptide-texture (layout, copies and synthetic tests)
   Source: ported from the reference translator (GPL-3.0-or-later)
   Reference: texture.rs:1-959, 961-1644
