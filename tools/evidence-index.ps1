@@ -62,6 +62,7 @@ $paths.Sort([StringComparer]::Ordinal)
 $referenceNames = [regex]::new('v[i]ctory|fo[x]hound', 'IgnoreCase, CultureInvariant')
 $byDate = @{}
 $undated = [System.Collections.Generic.List[string]]::new()
+$linkErrors = [System.Collections.Generic.List[string]]::new()
 $datePattern = '(?<![0-9])[0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9])'
 
 foreach ($relative in $paths) {
@@ -102,6 +103,21 @@ foreach ($relative in $paths) {
     $displayTitle = if ($metaTitle) { $metaTitle } elseif ($heading) { $heading } else { [System.IO.Path]::GetFileName($file) }
     $displayTitle = $referenceNames.Replace($displayTitle, '<reference-translator>') -replace '([\\`*_\[\]<>~&])', '\$1'
     $link = ($relative.Split('/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+    # Verify the link target exists under the evidence root and does not escape it.
+    $decoded = [Uri]::UnescapeDataString($link)
+    $linkSegments = $decoded.Split('/')
+    $escapes = $linkSegments | Where-Object { $_ -eq '..' -or [System.IO.Path]::IsPathRooted($_) }
+    if ($escapes) {
+        $linkErrors.Add("entry $relative -> $link escapes docs/evidence/")
+    } else {
+        $resolved = Join-Path $root $decoded
+        $resolvedFull = [System.IO.Path]::GetFullPath($resolved)
+        if (-not $resolvedFull.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $linkErrors.Add("entry $relative -> $link escapes docs/evidence/")
+        } elseif (-not [System.IO.File]::Exists($resolved)) {
+            $linkErrors.Add("entry $relative -> $link not found")
+        }
+    }
     $summary = 'no command'
     if ($command) {
         $command = $referenceNames.Replace($command, '<reference-translator>')
@@ -123,6 +139,7 @@ foreach ($relative in $paths) {
     }
 }
 
+foreach ($err in $linkErrors) { Write-Output $err }
 $lines = [System.Collections.Generic.List[string]]::new()
 $lines.Add('# Evidence index')
 $lines.Add('')
@@ -149,15 +166,41 @@ if ($Check) {
         Write-Output 'docs/evidence/INDEX.md is missing; run tools/evidence-index.ps1'
         exit 1
     }
+    # Scan the committed index for link targets that do not exist or escape the root.
+    $committedLinkPattern = [regex]::new('\]\(([^)]+)\)')
+    $committedErrors = [System.Collections.Generic.List[string]]::new()
+    foreach ($indexLine in [System.IO.File]::ReadLines($index)) {
+        foreach ($m in $committedLinkPattern.Matches($indexLine)) {
+            $rawLink = $m.Groups[1].Value
+            # Skip external URLs.
+            if ($rawLink -match '^https?://') { continue }
+            $decodedLink = [Uri]::UnescapeDataString($rawLink)
+            $segs = $decodedLink.Split('/')
+            $esc = $segs | Where-Object { $_ -eq '..' -or [System.IO.Path]::IsPathRooted($_) }
+            if ($esc) {
+                $committedErrors.Add("entry INDEX.md -> $rawLink escapes docs/evidence/")
+            } else {
+                $resolvedLink = Join-Path $root $decodedLink
+                $resolvedLinkFull = [System.IO.Path]::GetFullPath($resolvedLink)
+                if (-not $resolvedLinkFull.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    $committedErrors.Add("entry INDEX.md -> $rawLink escapes docs/evidence/")
+                } elseif (-not [System.IO.File]::Exists($resolvedLink)) {
+                    $committedErrors.Add("entry INDEX.md -> $rawLink not found")
+                }
+            }
+        }
+    }
+    foreach ($err in $committedErrors) { Write-Output $err }
     $actual = [System.IO.File]::ReadAllBytes($index)
     if ([Convert]::ToBase64String($actual) -cne [Convert]::ToBase64String($bytes)) {
         Write-Output 'docs/evidence/INDEX.md is stale; run tools/evidence-index.ps1'
         exit 1
     }
-    if (-not $undated.Count) { Write-Output 'docs/evidence/INDEX.md is up to date' }
+    if (-not $undated.Count -and -not $linkErrors.Count -and -not $committedErrors.Count) { Write-Output 'docs/evidence/INDEX.md is up to date' }
+    if ($committedErrors.Count) { exit 1 }
 } else {
     [System.IO.File]::WriteAllBytes($index, $bytes)
     Write-Output ("wrote docs/evidence/INDEX.md ({0} entries; {1} missing dates)" -f $paths.Count, $undated.Count)
 }
-if ($undated.Count) { exit 1 }
+if ($undated.Count -or $linkErrors.Count) { exit 1 }
 exit 0
