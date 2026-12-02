@@ -46,6 +46,7 @@ fn bitcode(module: Module) -> Golden {
 fn error(error: WriteError) -> Golden {
     Golden::Error(match error {
         WriteError::EmptyFunction { .. } => "EmptyFunction",
+        WriteError::UseBeforeDefinition { .. } => "UseBeforeDefinition",
         WriteError::CallTargetNotFunction => "CallTargetNotFunction",
         WriteError::CalleeTypeNotFunction { .. } => "CalleeTypeNotFunction",
     })

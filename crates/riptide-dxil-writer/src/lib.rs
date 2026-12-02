@@ -18,6 +18,9 @@ pub enum WriteError {
     /// A function that was declared with a body has no basic blocks. Every
     /// body function must have at least one block.
     EmptyFunction { name: String },
+    /// A relative operand outside a phi refers to a value that does not
+    /// precede the use in layout order. `block` is the builder's block index.
+    UseBeforeDefinition { block: usize, value: V },
     /// [`Module::try_call`] was given a value that is not a [`V::Func`].
     CallTargetNotFunction,
     /// The type registered for function index `func` is not a function type.
@@ -31,6 +34,9 @@ impl fmt::Display for WriteError {
         match self {
             Self::EmptyFunction { name } => {
                 write!(f, "function `{name}` has a body but no basic blocks")
+            }
+            Self::UseBeforeDefinition { block, value } => {
+                write!(f, "block {block} uses {value:?} before its definition")
             }
             Self::CallTargetNotFunction => {
                 write!(f, "call target is not a function value")
@@ -661,8 +667,7 @@ impl Module {
     ///
     /// # Panics
     ///
-    /// Panics on a body function with no blocks ([`WriteError::EmptyFunction`]).
-    /// Use [`Module::try_write`] for a fallible version.
+    /// Panics if [`Module::try_write`] returns an error.
     pub fn write(&self, target: Target<'_>) -> Vec<u8> {
         self.try_write(target).expect("module is not writable")
     }
@@ -672,8 +677,9 @@ impl Module {
     ///
     /// Current error cases:
     /// - [`WriteError::EmptyFunction`]: a body function has no basic blocks.
+    /// - [`WriteError::UseBeforeDefinition`]: a relative operand outside a phi
+    ///   refers to a value that does not precede it in layout order.
     pub fn try_write(&self, target: Target<'_>) -> Result<Vec<u8>, WriteError> {
-        // Validate before writing: catch cases that would panic mid-write.
         for f in &self.funcs {
             if f.body && self.blocks.is_empty() {
                 return Err(WriteError::EmptyFunction {
@@ -681,10 +687,10 @@ impl Module {
                 });
             }
         }
-        Ok(self.write_unchecked(target))
+        self.write_bitcode(target)
     }
 
-    fn write_unchecked(&self, target: Target<'_>) -> Vec<u8> {
+    fn write_bitcode(&self, target: Target<'_>) -> Result<Vec<u8>, WriteError> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         // The first block header starts with 21 0C: ENTER_SUBBLOCK (2 bits),
@@ -961,33 +967,39 @@ impl Module {
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
+        let relative_id = |value, block, inst_id| {
+            let a = abs(value);
+            if a >= inst_id {
+                return Err(WriteError::UseBeforeDefinition { block, value });
+            }
+            Ok(u64::from(inst_id - a))
+        };
         // The operands of variable-length records, reused across them.
         let mut r: Vec<u64> = Vec::new();
-        for b in layout.iter().map(|&b| &self.blocks[b]) {
+        for block in layout {
+            let b = &self.blocks[block];
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
-                let rel = |v: V| {
-                    let a = abs(v);
-                    assert!(a < inst_id, "forward reference outside a phi");
-                    u64::from(inst_id - a)
-                };
+                let rel = |v| relative_id(v, block, inst_id);
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
-                    Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
-                    Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
-                    Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
-                    Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
+                    Op::Bin(op, a, b) => w.record(2, &[rel(*a)?, rel(*b)?, *op as u64]),
+                    Op::Cast(op, v) => w.record(3, &[rel(*v)?, u64::from(inst.ty.0), *op as u64]),
+                    Op::Cmp(p, a, b) => w.record(28, &[rel(*a)?, rel(*b)?, u64::from(*p)]),
+                    Op::Select(c, t, f) => w.record(29, &[rel(*t)?, rel(*f)?, rel(*c)?]),
+                    Op::Extract(a, idx) => w.record(26, &[rel(*a)?, u64::from(*idx)]),
                     Op::InsertValue(aggregate, value, indices) => {
                         r.clear();
-                        r.extend([rel(*aggregate), rel(*value)]);
+                        r.extend([rel(*aggregate)?, rel(*value)?]);
                         r.extend(indices.iter().copied().map(u64::from));
                         w.record(FUNC_CODE_INST_INSERTVAL, &r);
                     }
                     Op::Call(f, args) => {
                         r.clear();
                         r.extend([0, 1 << 15, u64::from(self.funcs[*f as usize].ty.0)]);
-                        r.push(rel(V::Func(*f)));
-                        r.extend(args.iter().map(|&a| rel(a)));
+                        r.push(rel(V::Func(*f))?);
+                        for &a in args {
+                            r.push(rel(a)?);
+                        }
                         w.record(34, &r);
                     }
                     Op::Phi(incoming) => {
@@ -1001,13 +1013,15 @@ impl Module {
                     }
                     Op::Gep(ty, p, idx) => {
                         r.clear();
-                        r.extend([0, u64::from(ty.0), rel(*p)]);
-                        r.extend(idx.iter().map(|&i| rel(i)));
+                        r.extend([0, u64::from(ty.0), rel(*p)?]);
+                        for &i in idx {
+                            r.push(rel(i)?);
+                        }
                         w.record(43, &r);
                     }
                     // Alignment 4 (log2 + 1), not volatile.
-                    Op::Load(p) => w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 0]),
-                    Op::Store(p, v) => w.record(44, &[rel(*p), rel(*v), 3, 0]),
+                    Op::Load(p) => w.record(20, &[rel(*p)?, u64::from(inst.ty.0), 3, 0]),
+                    Op::Store(p, v) => w.record(44, &[rel(*p)?, rel(*v)?, 3, 0]),
                     Op::Alloca(ty, size) => {
                         r.clear();
                         r.extend([
@@ -1020,10 +1034,10 @@ impl Module {
                     }
                     // Sequentially consistent, across threads.
                     Op::AtomicRmw(op, p, v) => {
-                        w.record(38, &[rel(*p), rel(*v), *op as u64, 0, 6, 1])
+                        w.record(38, &[rel(*p)?, rel(*v)?, *op as u64, 0, 6, 1])
                     }
                     Op::CmpXchg(p, c, n) => {
-                        w.record(46, &[rel(*p), rel(*c), rel(*n), 0, 6, 1, 6, 0]);
+                        w.record(46, &[rel(*p)?, rel(*c)?, rel(*n)?, 0, 6, 1, 6, 0]);
                     }
                 }
                 if !self.is_void(inst.ty) {
@@ -1034,20 +1048,20 @@ impl Module {
                 Term::Ret => w.record(10, &[]),
                 Term::Br(t) => w.record(11, &[target(*t)]),
                 Term::CondBr(c, t, f) => {
-                    let a = abs(*c);
-                    assert!(a < inst_id);
-                    w.record(11, &[target(*t), target(*f), u64::from(inst_id - a)]);
+                    w.record(
+                        11,
+                        &[target(*t), target(*f), relative_id(*c, block, inst_id)?],
+                    );
                 }
                 Term::Switch {
                     cond,
                     default,
                     cases,
                 } => {
-                    let a = abs(*cond);
-                    assert!(a < inst_id);
+                    let condition_id = relative_id(*cond, block, inst_id)?;
                     r.clear();
                     r.push(u64::from(self.type_of(*cond).0));
-                    r.push(u64::from(inst_id - a));
+                    r.push(condition_id);
                     r.push(target(*default));
                     for (value, block) in cases {
                         r.push(u64::from(abs(*value)));
@@ -1059,7 +1073,7 @@ impl Module {
         }
         w.exit();
         w.exit();
-        w.finish()
+        Ok(w.finish())
     }
 }
 

@@ -263,6 +263,69 @@ fn try_write_rejects_empty_function() {
     }
 }
 
+#[test]
+fn try_write_rejects_a_use_laid_out_before_its_definition() {
+    let mut m = Module::default();
+    let void = m.void();
+    let ty = m.func_ty(void, vec![]);
+    m.function("main", ty, None, true);
+    let (entry, def, use_block) = (m.new_block(), m.new_block(), m.new_block());
+    let (cond, seven) = (m.bool(true), m.i32(7));
+    m.terminate(entry, Term::CondBr(cond, def, use_block));
+    let x = m.bin(def, Bin::Add, seven, seven);
+    m.terminate(def, Term::Ret);
+    m.bin(use_block, Bin::Add, x, seven);
+    m.terminate(use_block, Term::Ret);
+
+    assert_eq!(
+        m.try_write(Target::host()),
+        Err(WriteError::UseBeforeDefinition {
+            block: use_block,
+            value: x,
+        }),
+    );
+
+    m.terminate(entry, Term::Br(def));
+    m.terminate(def, Term::Br(use_block));
+    m.try_write(Target::host())
+        .expect("the definition now dominates the use");
+}
+
+#[test]
+fn try_write_rejects_a_condition_laid_out_before_its_definition() {
+    let mut m = Module::default();
+    let void = m.void();
+    let ty = m.func_ty(void, vec![]);
+    m.function("main", ty, None, true);
+    let (entry, def, exit) = (m.new_block(), m.new_block(), m.new_block());
+    let seven = m.i32(7);
+    let comparison = m.cmp(def, pred::EQ, seven, seven);
+    let sum = m.bin(def, Bin::Add, seven, seven);
+    m.terminate(def, Term::Ret);
+    m.terminate(exit, Term::Ret);
+
+    for (term, value) in [
+        (Term::CondBr(comparison, def, exit), comparison),
+        (
+            Term::Switch {
+                cond: sum,
+                default: exit,
+                cases: vec![(seven, def)],
+            },
+            sum,
+        ),
+    ] {
+        m.terminate(entry, term);
+        assert_eq!(
+            m.try_write(Target::host()),
+            Err(WriteError::UseBeforeDefinition {
+                block: entry,
+                value,
+            }),
+        );
+    }
+}
+
 // --- Finding 5: try_call with a function whose type is not a function type ---
 
 /// Build a module where a function's type field is an integer type (not a
