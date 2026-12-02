@@ -1,11 +1,13 @@
 //! Opt-in parse of the user-supplied title image.
 //!
-//! The title is not in the repository. Set `RIPTIDE_TITLE_EXE` to its path to run
-//! this test. It parses only; it does not map, bind or launch anything.
+//! Set `RIPTIDE_TITLE_EXE` to the title path and run
+//! `cargo test -p riptide-pe --test title -- --ignored`. This test parses only;
+//! it does not map, bind or launch anything.
 
 use riptide_pe::ImageInfo;
 
 #[test]
+#[ignore = "requires a local copy of the title (RIPTIDE_TITLE_EXE)"]
 fn parses_the_title_image_when_available() {
     let Some(path) = std::env::var_os("RIPTIDE_TITLE_EXE") else {
         eprintln!("skipped: set RIPTIDE_TITLE_EXE to run the title parse");

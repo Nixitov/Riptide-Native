@@ -1,12 +1,13 @@
 //! Checks the real 2026-12-02 capture when `RIPTIDE_DUMP_DIR` points at it.
 //!
 //! The dump is title-derived and never enters the repository, so this test is
-//! opt-in: run it with the environment variable set. CI runs the synthetic tests
-//! in the crate.
+//! opt-in: set `RIPTIDE_DUMP_DIR` and run
+//! `cargo test -p riptide-dump --test real_dump -- --ignored`.
 
 use riptide_dump::{Dump, Resolved};
 
 #[test]
+#[ignore = "requires a local title-derived capture (RIPTIDE_DUMP_DIR)"]
 fn the_2026_12_02_dump_matches_the_gate_report() {
     let Some(dir) = std::env::var_os("RIPTIDE_DUMP_DIR") else {
         eprintln!("skipped: set RIPTIDE_DUMP_DIR to run the capture test");
