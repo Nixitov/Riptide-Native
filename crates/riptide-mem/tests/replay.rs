@@ -181,10 +181,7 @@ fn replay_budget_failures_are_named_and_room_is_reused_after_release() {
         }
     ));
     assert_eq!(replay.space().usage(), before_map);
-    assert!(matches!(
-        replay.space().query(0x20000),
-        PageState::Reserved
-    ));
+    assert!(matches!(replay.space().query(0x20000), PageState::Reserved));
     replay
         .run(
             &b"6 0 XMemMapPhysicalPages address=0x10000 n=1 pages=null\n\

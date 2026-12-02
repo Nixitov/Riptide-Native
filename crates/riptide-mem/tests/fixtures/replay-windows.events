@@ -9,6 +9,7 @@
 8 3 XMemFreePhysicalPages pages=29
 9 5 XMemMapPhysicalPages address=0x20000 n=1 pages=19
 10 5 XMemMapPhysicalPages address=0x30000 n=1 pages=17
+# This creates an alias; the next map replaces it and removes that live alias.
 11 5 XMemMapPhysicalPages address=0x30000 n=1 pages=19
 12 5 XMemMapPhysicalPages address=0x30000 n=1 pages=19
 13 5 XMemMapPhysicalPages address=0x60000 n=1 pages=99
@@ -16,3 +17,5 @@
 15 6 XMemMapPhysicalPages address=0x70000 n=2 pages=17
 16 invalid-frame XMemAlloc
 17 7 XMemMapPhysicalPages address=0x50000 n=1 pages=17
+18 89 XMemAlloc
+19 90 XMemAlloc

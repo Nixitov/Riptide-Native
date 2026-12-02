@@ -83,6 +83,8 @@ fn counts_interleaved_events_in_each_window_without_changing_replay() {
             ..WindowCounts::default()
         }
     );
+    // The first frame-6 scatter maps its first entry, then fails on unknown
+    // trace page 99. Its successful prefix alias is charged to this window.
     assert_eq!(
         report.windows["overlap"].counts,
         WindowCounts {
@@ -137,7 +139,7 @@ fn counts_interleaved_events_in_each_window_without_changing_replay() {
         report.calls,
         [
             ("D3D12ConfigureVirtualMemoryX".into(), 1),
-            ("XMemAlloc".into(), 1),
+            ("XMemAlloc".into(), 3),
             ("XMemAllocatePhysicalPages".into(), 2),
             ("XMemFreePhysicalPages".into(), 1),
             ("XMemMapPhysicalPages".into(), 7),
@@ -270,4 +272,74 @@ fn multi_page_maps_do_not_contribute_to_single_page_counts() {
     assert_eq!(counts.first_mapped_pages, 1);
     assert_eq!(counts.aliases_created, 1);
     assert_eq!(replay.report().aliases, 1);
+}
+
+#[test]
+fn disjoint_windows_sum_to_global_event_totals_at_every_boundary() {
+    let mut replay = Replay::with_windows(
+        BUDGET,
+        vec![
+            window("boot", 0..=1),
+            window("between", 2..=4),
+            window("ring", 5..=6),
+            window("tail", 7..=7),
+            window("frame-89", 89..=89),
+        ],
+    )
+    .unwrap();
+    replay.run(EVENTS.as_bytes(), Mode::Continue).unwrap();
+    let report = replay.report();
+    let windows: Vec<_> = ["boot", "between", "ring", "tail", "frame-89"]
+        .into_iter()
+        .map(|name| &report.windows[name].counts)
+        .collect();
+    let sum =
+        |field: fn(&WindowCounts) -> u64| windows.iter().map(|counts| field(counts)).sum::<u64>();
+    let sum_calls = |function: &str| {
+        windows
+            .iter()
+            .map(|counts| counts.calls.get(function).copied().unwrap_or(0))
+            .sum::<u64>()
+    };
+
+    // Event counts shared by windows and the global report are calls by
+    // function, single-page maps, scatter calls, and scatter entry counts.
+    // State/set fields (live aliases, live physical pages, unique physical
+    // pages) are snapshots, not additive event counts, and do not sum.
+    // Frames 0..=7 and 89 are partitioned once; boundary events at 2, 5, 6,
+    // 7, and 89 therefore belong to exactly one window.
+    for function in report.calls.keys() {
+        let after_last_window = u64::from(function == "XMemAlloc");
+        assert_eq!(
+            sum_calls(function),
+            report.calls[function] as u64 - after_last_window
+        );
+    }
+    assert_eq!(
+        sum(|counts| counts.single_page_maps),
+        report.single_page_maps as u64
+    );
+    assert_eq!(
+        sum(|counts| counts.scatter_calls),
+        report.scatter_calls as u64
+    );
+    assert_eq!(
+        sum(|counts| counts.scatter_nonzero_entries),
+        report.scatter_nonzero_entries as u64
+    );
+    assert_eq!(
+        sum(|counts| counts.scatter_zero_entries),
+        report.scatter_zero_entries as u64
+    );
+    let alias_events = sum(|counts| counts.aliases_created) + sum(|counts| counts.scatter_aliases);
+    assert_eq!(sum(|counts| counts.aliases_created), 2);
+    assert!(report.aliases <= alias_events);
+    // Successful allocations include a later-freed page, while unique mapped
+    // pages are a set of trace IDs; each unique ID must have been allocated.
+    assert_eq!(sum(|counts| counts.pages_allocated), 3);
+    assert!(report.unique_physical_pages as u64 <= sum(|counts| counts.pages_allocated));
+    // Frame 90 is after the final window: global calls include it, while
+    // windows intentionally remain bounded views and omit it.
+    assert_eq!(sum_calls("XMemAlloc"), 2);
+    assert_eq!(report.calls["XMemAlloc"], 3);
 }
