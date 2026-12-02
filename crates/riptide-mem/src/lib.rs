@@ -22,6 +22,7 @@
 
 mod address;
 mod budget;
+mod directory;
 mod error;
 mod space;
 
@@ -30,5 +31,6 @@ pub use address::{
     page_offset,
 };
 pub use budget::{BudgetResource, MemoryBudget, MemoryUsage, Profile, ResourceUsage};
+pub use directory::{BuildReport, Directory, DirectoryBuildError};
 pub use error::MemError;
-pub use space::{AddressSpace, PageState};
+pub use space::{AddressSpace, Backing, PageState};

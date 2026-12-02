@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::ops::Range;
 
-use riptide_mem::{AddressSpace, MemError, PAGE_SIZE, PageNumber, PageState};
+use riptide_mem::{
+    AddressSpace, BuildReport, Directory, MAX_PAGE_INDEX, MemError, PAGE_SIZE, PageNumber,
+    PageState,
+};
 
 const PAGES: usize = 6;
 const BYTES: usize = PAGE_SIZE as usize;
@@ -461,12 +464,69 @@ impl Scenario {
             }
         }
     }
+
+    fn verify_directory(&mut self, rng: &mut SplitMix64) {
+        let directory = Directory::build(&mut self.space).unwrap();
+        let mut ids = Vec::new();
+        let mut aliases = 0;
+        for page in 0..PAGES {
+            let base = page_address(page);
+            let Some(bytes) = self.model.bytes(page) else {
+                assert_eq!(directory.resolve(base), None, "hole at page {page}");
+                assert_eq!(
+                    directory.resolve(base + PAGE_SIZE - 1),
+                    None,
+                    "hole at page {page}"
+                );
+                continue;
+            };
+            let (backing, offset) = directory.resolve(base).unwrap();
+            let physical = match &self.model.pages[page].as_ref().unwrap().backing {
+                Some(Backing::Physical(id)) => Some(*id),
+                _ => None,
+            };
+            for &(other_slot, other_physical) in &ids {
+                let expected_alias = physical.is_some() && physical == other_physical;
+                assert_eq!(
+                    backing == other_slot,
+                    expected_alias,
+                    "alias for page {page}"
+                );
+            }
+            aliases +=
+                u64::from(physical.is_some() && ids.iter().any(|&(_, other)| other == physical));
+            ids.push((backing, physical));
+
+            let backing_bytes = self.space.backing_bytes(backing).unwrap();
+            let start = offset as usize;
+            same_bytes(&backing_bytes[start..start + BYTES], bytes).unwrap();
+            let within = rng.below(BYTES) as u64;
+            assert_eq!(
+                directory.resolve(base + within),
+                Some((backing, offset + within)),
+                "byte offset in page {page}",
+            );
+        }
+        assert_eq!(
+            directory.report(),
+            BuildReport {
+                mapped_pages: ids.len() as u64,
+                holes: MAX_PAGE_INDEX - ids.len() as u64,
+                aliases,
+            }
+        );
+        drop(directory);
+        self.space
+            .release_directory_entries(MAX_PAGE_INDEX)
+            .unwrap();
+    }
 }
 
 #[test]
 fn randomized_address_space_matches_model() {
     for seed in SEEDS {
         let mut rng = SplitMix64(seed);
+        let mut directory_rng = SplitMix64(seed);
         let mut scenario = Scenario {
             seed,
             trace: Vec::new(),
@@ -496,6 +556,12 @@ fn randomized_address_space_matches_model() {
             Op::Write(at(alias_source), rng.next()),
             Op::Write(at(3), rng.next()),
             Op::Write(at(4), rng.next()),
+        ];
+        for op in ops {
+            scenario.step(op);
+        }
+        scenario.verify_directory(&mut directory_rng);
+        let ops = [
             Op::FreePhysical(ids.clone()),
             Op::Unmap(0..4),
             Op::FreePhysical(ids.clone()),
@@ -512,5 +578,6 @@ fn randomized_address_space_matches_model() {
         for _ in 0..RANDOM_OPS {
             scenario.step(scenario.random_op(&mut rng));
         }
+        scenario.verify_directory(&mut directory_rng);
     }
 }

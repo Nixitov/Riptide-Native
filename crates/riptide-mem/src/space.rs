@@ -7,18 +7,23 @@ use crate::address::{FRAMES_PER_PAGE, MAX_ADDRESS, PAGE_SIZE, PageNumber, page_b
 use crate::budget::{check_increase, check_release};
 use crate::{BudgetResource, MemError, MemoryBudget, MemoryUsage, ResourceUsage};
 
+/// An index into an address space's backing slots, not an XMem page number.
+/// A slot currently holds one 64 KiB page. Both committed and mapped pages use
+/// these slots; aliases of a physical page use the same slot and offset.
+pub type Backing = usize;
+
 /// The state of one 64 KiB virtual page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageState {
     Free,
     Reserved,
-    Committed { backing: usize, offset: u64 },
+    Committed { backing: Backing, offset: u64 },
     Mapped { physical: PageNumber },
 }
 
 #[derive(Clone, Copy, Debug)]
 struct PhysicalPage {
-    backing: usize,
+    backing: Backing,
     offset: u64,
     refcount: u32,
 }
@@ -35,7 +40,7 @@ pub struct AddressSpace {
     next_frame: u64,
     free_frames: Vec<u64>,
     backing: Vec<Option<Vec<u8>>>,
-    free_backing: Vec<usize>,
+    free_backing: Vec<Backing>,
     budget: MemoryBudget,
     alias_pages: u64,
     staging_bytes: u64,
@@ -352,6 +357,11 @@ impl AddressSpace {
         }
     }
 
+    /// Bytes in a live backing slot. The slot can be reused after it is freed.
+    pub fn backing_bytes(&self, backing: Backing) -> Option<&[u8]> {
+        self.backing.get(backing)?.as_deref()
+    }
+
     /// Reads bytes, crossing pages. Mapped and committed pages are readable.
     pub fn read(&self, address: u64, out: &mut [u8]) -> Result<(), MemError> {
         let mut done = 0usize;
@@ -364,9 +374,7 @@ impl AddressSpace {
             let take = (PAGE_SIZE as usize - within).min(out.len() - done);
             let (backing, offset) = self.backing_of(page).ok_or(MemError::Unmapped(current))?;
             let bytes = self
-                .backing
-                .get(backing)
-                .and_then(|bytes| bytes.as_ref())
+                .backing_bytes(backing)
                 .ok_or(MemError::Unmapped(current))?;
             let start = offset as usize + within;
             let end = start + take;
@@ -479,8 +487,19 @@ impl AddressSpace {
         }
     }
 
-    fn backing_of(&self, page: u64) -> Option<(usize, u64)> {
-        match self.pages.get(&page).copied()? {
+    pub(crate) fn backed_pages(&self) -> impl Iterator<Item = (u64, Backing, u64)> + '_ {
+        self.pages.iter().filter_map(|(&page, &state)| {
+            let (backing, offset) = self.backing_for(state)?;
+            Some((page, backing, offset))
+        })
+    }
+
+    fn backing_of(&self, page: u64) -> Option<(Backing, u64)> {
+        self.backing_for(*self.pages.get(&page)?)
+    }
+
+    fn backing_for(&self, state: PageState) -> Option<(Backing, u64)> {
+        match state {
             PageState::Committed { backing, offset } => Some((backing, offset)),
             PageState::Mapped { physical } => {
                 let physical = self.physical.get(&physical)?;
@@ -507,7 +526,7 @@ impl AddressSpace {
         self.regions = next;
     }
 
-    fn alloc_backing(&mut self) -> usize {
+    fn alloc_backing(&mut self) -> Backing {
         if let Some(id) = self.free_backing.pop() {
             self.backing[id] = Some(vec![0; PAGE_SIZE as usize]);
             id
@@ -518,7 +537,7 @@ impl AddressSpace {
         }
     }
 
-    fn free_backing(&mut self, id: usize) {
+    fn free_backing(&mut self, id: Backing) {
         if let Some(slot) = self.backing.get_mut(id)
             && slot.is_some()
         {
