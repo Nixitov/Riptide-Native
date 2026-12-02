@@ -183,6 +183,10 @@ name = "riptide-dump"
 version = "0.0.0"
 
 [[package]]
+name = "riptide-dxbc"
+version = "0.0.0"
+
+[[package]]
 name = "riptide-loader"
 version = "0.0.0"
 dependencies = [

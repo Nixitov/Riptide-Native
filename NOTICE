@@ -128,5 +128,13 @@ notice shall be included in all copies or substantial portions of the
 Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 EXPRESS OR IMPLIED.
 
+crates/riptide-dxbc
+  Source: format adapted from the reference translator (GPL-3.0-or-later)
+  Reference: dxbc.rs:1-11, 69-111; dxil.rs:1-15, 78-133;
+  native.rs:3-12, 66-68, 501-519
+  Changes: checked container and program ranges with errors at byte offsets.
+  The XDAT table locates the compiler options record without decoding bitcode
+  or native shader code.
+
 No game files, game-derived binaries or assets are part of this repository.
 The title is supplied by the user at runtime. See CONTRIBUTING.md.
