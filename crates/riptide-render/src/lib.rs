@@ -1,5 +1,7 @@
 //! Host D3D12 rendering and presentation.
 
+pub mod pso;
+
 #[cfg(any(windows, test))]
 mod pacing;
 #[cfg(windows)]
