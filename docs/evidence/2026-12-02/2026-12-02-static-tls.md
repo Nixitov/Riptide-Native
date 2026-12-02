@@ -39,3 +39,4 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine WINEDEBUG=-all cargo test -p ript
   Windows CI run.
 - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings`,
   `cargo fmt --all -- --check`, and `cargo build --locked` passed.
+- #231: For the prepared EXE, `win::load` redirects TLS reads to the OS-assigned slot before clearing the image index. Zero in the image does not mean the thread has no slot. Under the command above, the final Wine run passed 162 unit tests, 3 integration tests, and 1 example test. Skipping slot capture failed `template after redirect` (exit 101) as expected. The known `resource_watch` test failed on earlier suite runs and when retried alone.
