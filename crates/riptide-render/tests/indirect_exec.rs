@@ -552,3 +552,91 @@ fn random_small_inputs_do_not_panic() {
         );
     }
 }
+
+#[test]
+fn indirect_edge_cases_have_named_errors_and_never_call_host() {
+    // The module contract requires a zero effective count to read no argument
+    // bytes; malformed signature, offsets, and spans must fail before the host.
+    let empty: [u8; 0] = [];
+    let one_draw = [0u8; 16];
+    let cases = [
+        (
+            "empty arguments with a nonzero request",
+            signature(ArgumentKind::Draw, 16),
+            1,
+            Buffer {
+                bytes: &empty,
+                offset: 0,
+            },
+            None,
+            "Err(Indirect(Truncated { needed: 16, have: 0 }))",
+        ),
+        (
+            "requested count exceeds available argument records",
+            signature(ArgumentKind::Draw, 16),
+            2,
+            Buffer {
+                bytes: &one_draw,
+                offset: 0,
+            },
+            None,
+            "Err(Indirect(Truncated { needed: 32, have: 16 }))",
+        ),
+        (
+            "stride does not meet the draw record size",
+            signature(ArgumentKind::Draw, 12),
+            1,
+            Buffer {
+                bytes: &one_draw,
+                offset: 0,
+            },
+            None,
+            "Err(Indirect(StrideTooSmall { stride: 12, minimum: 16 }))",
+        ),
+        (
+            "unaligned stride",
+            signature(ArgumentKind::Draw, 17),
+            1,
+            Buffer {
+                bytes: &one_draw,
+                offset: 0,
+            },
+            None,
+            "Err(Indirect(Misaligned { what: \"stride\" }))",
+        ),
+    ];
+
+    for (name, signature, max_count, arguments, count_buffer, expected) in cases {
+        let mut host = FakeList::default();
+        let result = execute_indirect(&mut host, signature, max_count, arguments, count_buffer);
+        assert_eq!(format!("{result:?}"), expected, "{name}");
+        assert!(host.calls.is_empty(), "{name} must not partially execute");
+    }
+
+    // A zero count requires a valid signature but no argument bytes.
+    let count_zero = 0u32.to_le_bytes();
+    let mut host = FakeList::default();
+    execute_indirect(
+        &mut host,
+        signature(ArgumentKind::Draw, 16),
+        1,
+        Buffer {
+            bytes: &empty,
+            offset: 0,
+        },
+        Some(Buffer {
+            bytes: &count_zero,
+            offset: 0,
+        }),
+    )
+    .unwrap();
+    assert_eq!(host.calls.len(), 1);
+    assert_eq!(host.calls[0].count, Some(0));
+
+    // Microsoft ExecuteIndirect signatures support only documented argument
+    // kinds; unknown enum values are rejected by the signature decoder.
+    assert_eq!(
+        ArgumentKind::try_from(99),
+        Err(IndirectError::UnsupportedKind(99))
+    );
+}

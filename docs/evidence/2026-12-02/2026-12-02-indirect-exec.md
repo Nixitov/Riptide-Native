@@ -44,3 +44,21 @@ test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 New `riptide-render::indirect_exec` module and tests only. No submit, no recording, no
 `d3d12_xs.rs` wiring, no device. The argument records are decoded for validation only;
 the fake host proves the exact call.
+
+## Indirect edge cases (#246)
+
+Table-driven fake-host regression cases in `tests/indirect_exec.rs`:
+
+| Input | Expected result | Rule pinned |
+| --- | --- | --- |
+| Empty argument bytes, Draw stride 16, max count 1 | `Indirect(Truncated { needed: 16, have: 0 })`; no host call | `indirect::decode` requires the full stride for every requested record |
+| One Draw record, max count 2 | `Indirect(Truncated { needed: 32, have: 16 })`; no host call | `indirect::decode` requires the full argument span; no partial execution |
+| Draw stride 12 | `Indirect(StrideTooSmall { stride: 12, minimum: 16 })`; no host call | `Signature::validate` enforces the argument-kind minimum |
+| Draw stride 17 | `Indirect(Misaligned { what: "stride" })`; no host call | `Signature::validate` enforces four-byte stride alignment |
+| Empty argument bytes, Draw stride 16, count buffer value 0 | one host call with `count: Some(0)` | `decode` docs: zero records read no bytes; D3D12 ExecuteIndirect uses the count-buffer value |
+| Unsupported kind 99 | `UnsupportedKind(99)` | `ArgumentKind::try_from` accepts only supported argument kinds |
+
+The single-call host API does not represent a sequence of per-entry commands or report a
+number executed before an invalid entry. Therefore the mixed valid/invalid/valid stream
+case cannot be exercised without changing the API or implementation, outside this
+claim's tests-only scope.
