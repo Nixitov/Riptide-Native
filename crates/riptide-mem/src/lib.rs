@@ -24,6 +24,7 @@ mod address;
 mod budget;
 mod directory;
 mod error;
+pub mod replay;
 mod space;
 
 pub use address::{

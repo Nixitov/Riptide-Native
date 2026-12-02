@@ -1,0 +1,9 @@
+# Synthetic events. The map calls at frame 1 are not in address order.
+1 0 D3D12ConfigureVirtualMemoryX page_table_pages=2
+2 0 XMemVirtualAlloc at=0x10000 size=0x40000 kind=0x2000 flags=0
+3 0 XMemAllocatePhysicalPages pages=80,96
+4 0 XMemAlloc
+5 1 XMemMapPhysicalPages address=0x30000 n=1 pages=80
+6 1 XMemMapPhysicalPages address=0x10000 n=1 pages=80
+7 1 XMemMapPhysicalPages address=0x30000 n=1 pages=96
+8 2 XMemMapPhysicalPagesScatter addresses=0x30000,0x20000,0x40000 n=3 pages=0,80,null
