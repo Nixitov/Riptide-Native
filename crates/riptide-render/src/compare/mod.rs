@@ -1,5 +1,7 @@
 //! Compare two RGBA8 frames without a GPU.
 
+pub mod cli;
+
 use blake3::{Hash, Hasher};
 use thiserror::Error;
 

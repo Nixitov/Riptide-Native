@@ -1,6 +1,8 @@
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+
+use riptide_render::compare::cli::run_cli;
 
 #[test]
 fn raw_frames_report_one_line_and_use_the_requested_exit_codes() {
@@ -12,23 +14,15 @@ fn raw_frames_report_one_line_and_use_the_requested_exit_codes() {
     fs::write(&a, [0, 0, 0, 0, 100, 0, 0, 0, 0]).unwrap();
     fs::write(&b, [0, 0, 0, 0, 200, 210, 0, 0, 0, 0]).unwrap();
 
-    let run = |options: &[&str]| {
-        Command::new(env!("CARGO"))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .args([
-                "run",
-                "--locked",
-                "--quiet",
-                "--example",
-                "frame_compare",
-                "--",
-            ])
-            .arg(&a)
-            .arg(&b)
-            .args(options)
-            .output()
-            .unwrap()
+    let run = |extra: &[&str]| {
+        let mut args: Vec<OsString> = vec![a.as_os_str().into(), b.as_os_str().into()];
+        args.extend(extra.iter().map(|s| OsString::from(*s)));
+        let mut stdout = Vec::<u8>::new();
+        let mut stderr = Vec::<u8>::new();
+        let code = run_cli(args, &mut stdout, &mut stderr);
+        (code, stdout, stderr)
     };
+
     let options = [
         "--width",
         "1",
@@ -76,20 +70,30 @@ fn raw_frames_report_one_line_and_use_the_requested_exit_codes() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn assert_summary(output: Output, code: i32, summary: &str) {
+fn assert_summary(result: (i32, Vec<u8>, Vec<u8>), code: i32, summary: &str) {
+    let (got_code, stdout, stderr) = result;
     assert_eq!(
-        output.status.code(),
-        Some(code),
+        got_code,
+        code,
         "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&stderr)
     );
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), summary);
-    assert!(output.stderr.is_empty());
+    assert_eq!(String::from_utf8(stdout).unwrap(), summary);
+    assert!(
+        stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
 }
 
-fn assert_error(output: Output, message: &str) {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.contains(message), "stderr: {stderr}");
-    assert!(output.stdout.is_empty());
+fn assert_error(result: (i32, Vec<u8>, Vec<u8>), message: &str) {
+    let (code, stdout, stderr) = result;
+    let stderr_str = String::from_utf8_lossy(&stderr);
+    assert_eq!(code, 2, "stderr: {stderr_str}");
+    assert!(stderr_str.contains(message), "stderr: {stderr_str}");
+    assert!(
+        stdout.is_empty(),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&stdout)
+    );
 }
