@@ -67,6 +67,48 @@ echo {1}
 '@ -f ('Vi' + 'cTory'), ('FOX' + 'hound')
     [System.IO.File]::WriteAllText($headingFixture, $headingText)
 
+    # title: present — preferred over the heading; heading carries the date
+    $titlePresentFixture = Join-Path $root 'title-present.md'
+    $titlePresentText = @'
+title: Explicit title
+command: some-tool
+## Heading ignored when title present 2026-12-04
+```sh
+run-tool --flag
+```
+'@
+    [System.IO.File]::WriteAllText($titlePresentFixture, $titlePresentText)
+
+    # heading only — no title: field
+    $headingOnlyFixture = Join-Path $root 'heading-only.md'
+    $headingOnlyText = @'
+## Heading only 2026-12-04
+```sh
+run-heading-only
+```
+'@
+    [System.IO.File]::WriteAllText($headingOnlyFixture, $headingOnlyText)
+
+    # neither title: nor heading — file name contains the date
+    $neitherFixture = Join-Path $root 'neither-2026-12-04.md'
+    $neitherText = @'
+```sh
+run-neither
+```
+'@
+    [System.IO.File]::WriteAllText($neitherFixture, $neitherText)
+
+    # title: containing a reference name in mixed case — redacted; heading carries date
+    $titleRedactFixture = Join-Path $root 'title-redact.md'
+    $titleRedactText = ('title: Probe of {0} and {1}' -f ('Vi' + 'cTory'), ('FoX' + 'houND')) + @'
+
+## Heading with reference name 2026-12-04
+```sh
+run-redact
+```
+'@
+    [System.IO.File]::WriteAllText($titleRedactFixture, $titleRedactText)
+
     Assert-Run 1 'docs/evidence/INDEX.md is missing' -Check
     Assert-Run 0 'INDEX.md'
     $firstBytes = [System.IO.File]::ReadAllBytes($index)
@@ -91,6 +133,34 @@ echo {1}
     if ($first.Contains("`r") -or $first[0] -eq [char]0xFEFF -or -not $first.EndsWith("`n")) {
         throw 'Expected UTF-8 without BOM and LF line endings.'
     }
+
+    # title: present — entry uses explicit title, not heading
+    if (-not $first.Contains('[Explicit title](title-present.md)')) {
+        throw "title-present fixture: expected explicit title in index. Index: $first"
+    }
+    if ($first -match '\[Heading ignored when title present') {
+        throw "title-present fixture: heading must not appear when title: is set. Index: $first"
+    }
+
+    # heading only — entry uses heading
+    if (-not $first.Contains('[Heading only 2026-12-04](heading-only.md)')) {
+        throw "heading-only fixture: expected heading as title in index. Index: $first"
+    }
+
+    # neither — entry uses file name
+    if (-not $first.Contains('[neither-2026-12-04.md](neither-2026-12-04.md)')) {
+        throw "neither fixture: expected file name as title in index. Index: $first"
+    }
+
+    # title: with reference name — redacted in index, evidence file unchanged
+    $redactedTitle = 'Probe of \<reference-translator\> and \<reference-translator\>'
+    if (-not $first.Contains("[$redactedTitle](title-redact.md)")) {
+        throw "title-redact fixture: expected redacted title in index. Index: $first"
+    }
+    if ([System.IO.File]::ReadAllText($titleRedactFixture) -cne $titleRedactText) {
+        throw 'title-redact evidence file changed.'
+    }
+
     Assert-Run 0 'INDEX.md'
     if ([Convert]::ToBase64String($firstBytes) -cne [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($index))) {
         throw 'Second run changed the index bytes.'

@@ -7,6 +7,10 @@ The first YYYY-MM-DD in the relative path takes precedence over a date in the
 first ATX heading outside code fences. If there is no heading, use the file name.
 Within a date, entries are sorted by relative path (ordinal, case-sensitive).
 
+A `title:` field in the leading metadata block (key: value lines before the
+first ATX heading and outside any fence) is preferred over the first ATX heading,
+which is preferred over the file name.
+
 Command fences use three or more backticks, up to three leading spaces, and
 either no label or one of sh, powershell, and text (case-insensitive).
 Use the first physical line of the first matching fence, with whitespace
@@ -62,9 +66,11 @@ $datePattern = '(?<![0-9])[0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9])'
 
 foreach ($relative in $paths) {
     $file = Join-Path $root $relative
+    $metaTitle = ''
     $heading = ''
     $command = $null
     $closingFence = ''
+    $seenHeading = $false
     foreach ($line in [System.IO.File]::ReadLines($file)) {
         if ($closingFence) {
             if ($line -cmatch $closingFence) {
@@ -82,16 +88,19 @@ foreach ($relative in $paths) {
             $closingFence = '^ {0,3}' + $fence[0] + '{' + $fence.Length + ',}[ \t]*$'
             $takeCommand = ($null -eq $command -and $fence[0] -eq [char]0x60 -and
                 $label -in @('', 'sh', 'powershell', 'text'))
+        } elseif (-not $seenHeading -and $line -cmatch '^title:[ \t]+(.+)$') {
+            if (-not $metaTitle) { $metaTitle = $Matches[1].Trim() }
         } elseif (-not $heading -and $line -cmatch '^ {0,3}#{1,6}[ \t]+(.+)$') {
             $heading = ($Matches[1] -replace '[ \t]+#+[ \t]*$', '').Trim()
+            $seenHeading = $true
         }
         if ($heading -and $null -ne $command) { break }
     }
 
     $date = [regex]::Match($relative, $datePattern).Value
     if (-not $date) { $date = [regex]::Match($heading, $datePattern).Value }
-    $title = if ($heading) { $heading } else { [System.IO.Path]::GetFileName($file) }
-    $title = $referenceNames.Replace($title, '<reference-translator>') -replace '([\\`*_\[\]<>~&])', '\$1'
+    $displayTitle = if ($metaTitle) { $metaTitle } elseif ($heading) { $heading } else { [System.IO.Path]::GetFileName($file) }
+    $displayTitle = $referenceNames.Replace($displayTitle, '<reference-translator>') -replace '([\\`*_\[\]<>~&])', '\$1'
     $link = ($relative.Split('/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
     $summary = 'no command'
     if ($command) {
@@ -104,7 +113,7 @@ foreach ($relative in $paths) {
         $delimiter = '`' * $width
         $summary = if ($width -eq 1) { "$delimiter$command$delimiter" } else { "$delimiter $command $delimiter" }
     }
-    $entry = '- [{0}]({1}): {2}' -f $title, $link, $summary
+    $entry = '- [{0}]({1}): {2}' -f $displayTitle, $link, $summary
     if ($date) {
         if (-not $byDate.ContainsKey($date)) { $byDate[$date] = [System.Collections.Generic.List[string]]::new() }
         $byDate[$date].Add($entry)
