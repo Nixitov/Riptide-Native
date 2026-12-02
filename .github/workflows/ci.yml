@@ -59,6 +59,12 @@ jobs:
       - name: Self-test xmem trace converter
         run: python3 tools/xmem_trace_to_events.test.py
 
+      - name: Self-test visual-regression checker
+        run: python3 tools/visual-regressions.test.py
+
+      - name: Check the visual-regression list
+        run: python3 tools/visual-regressions.py
+
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 

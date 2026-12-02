@@ -1,0 +1,31 @@
+# Visual regression list — format v1
+#
+# This file is the authoritative list of open visual regressions.
+# It is checked by tools/visual-regressions.py at every CI run.
+# No image files are stored in this repository; paths are relative
+# to the capture root supplied by the caller with --captures.
+#
+# Format
+# ------
+# Each regression is a [[regression]] table with the following fields:
+#
+#   id       (string, required) — unique slug, lowercase, hyphens, digits
+#   title    (string, required) — one-line human description
+#   owner    (string, required, non-empty) — GitHub handle or team name
+#   status   (string, required) — one of: open, fixed, wontfix
+#   expected (string, required) — path to the reference screenshot,
+#                                 relative to the capture root; must not
+#                                 be absolute and must not contain ".."
+#   actual   (string, required) — path to the failing screenshot, same rules
+#   notes    (string, optional) — free-form context
+#
+# Example
+# -------
+#   [[regression]]
+#   id       = "shadow-acne-interior"
+#   title    = "Shadow acne on interior surfaces at 1440p"
+#   owner    = "quaternion"
+#   status   = "open"
+#   expected = "2026-12-02/interior-reference.png"
+#   actual   = "2026-12-02/interior-shadow-acne.png"
+#   notes    = "Visible on the first interior scene; not present at 1080p."
