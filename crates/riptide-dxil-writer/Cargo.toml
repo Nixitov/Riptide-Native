@@ -10,5 +10,9 @@ publish.workspace = true
 [dev-dependencies]
 riptide-dxil = { path = "../riptide-dxil" }
 
+[[example]]
+name = "validate_control"
+test = true
+
 [lints]
 workspace = true
