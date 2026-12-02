@@ -116,6 +116,105 @@ pub struct ResourceBindingInfo1 {
     pub flags: u32,
 }
 
+/// One declared compute resource. A single register has equal bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComputeResourceBinding {
+    pub kind: ComputeResourceKind,
+    pub space: u32,
+    pub first_register: u32,
+    /// Inclusive. Use `u32::MAX` for an unbounded range.
+    pub last_register: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ComputeResourceKind {
+    ConstantBuffer,
+    Sampler,
+    Srv(ResourceViewKind),
+    Uav {
+        kind: ResourceViewKind,
+        has_counter: bool,
+        used_by_atomic64: bool,
+    },
+}
+
+/// DXC's `PSVResourceKind` values for SRV and UAV shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+#[repr(u32)]
+pub enum ResourceViewKind {
+    Texture1D = 1,
+    Texture2D = 2,
+    Texture2DMs = 3,
+    Texture3D = 4,
+    TextureCube = 5,
+    Texture1DArray = 6,
+    Texture2DArray = 7,
+    Texture2DMsArray = 8,
+    TextureCubeArray = 9,
+    TypedBuffer = 10,
+    RawBuffer = 11,
+    StructuredBuffer = 12,
+    TBuffer = 15,
+    RtAccelerationStructure = 16,
+    FeedbackTexture2D = 17,
+    FeedbackTexture2DArray = 18,
+}
+
+impl ComputeResourceKind {
+    // DXC's assembler writes these classes in this order and preserves the
+    // order of declarations in the module's table for each class.
+    fn class_order(self) -> u8 {
+        match self {
+            Self::ConstantBuffer => 0,
+            Self::Sampler => 1,
+            Self::Srv(_) => 2,
+            Self::Uav { .. } => 3,
+        }
+    }
+
+    // DXC's InitPSVResourceBinding and PSVResourceType.
+    fn fields(self) -> Result<(u32, u32, u32), BuildError> {
+        use ResourceViewKind::*;
+
+        Ok(match self {
+            Self::ConstantBuffer => (2, 13, 0),
+            Self::Sampler => (1, 14, 0),
+            Self::Srv(kind) => {
+                let ty = match kind {
+                    FeedbackTexture2D | FeedbackTexture2DArray => {
+                        return Err(BuildError::InvalidResourceKind);
+                    }
+                    RawBuffer | RtAccelerationStructure => 4,
+                    StructuredBuffer => 5,
+                    _ => 3,
+                };
+                (ty, kind as u32, 0)
+            }
+            Self::Uav {
+                kind,
+                has_counter,
+                used_by_atomic64,
+            } => {
+                if has_counter && kind != StructuredBuffer {
+                    return Err(BuildError::InvalidResourceKind);
+                }
+                let ty = match kind {
+                    TextureCube | TextureCubeArray | TBuffer | RtAccelerationStructure => {
+                        return Err(BuildError::InvalidResourceKind);
+                    }
+                    RawBuffer => 7,
+                    StructuredBuffer if has_counter => 9,
+                    StructuredBuffer => 8,
+                    _ => 6,
+                };
+                (ty, kind as u32, u32::from(used_by_atomic64))
+            }
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct SignatureElement {
     pub semantic_name_offset: u32,
@@ -192,6 +291,8 @@ impl std::error::Error for ParseError {}
 pub enum BuildError {
     ZeroThreadDimension,
     InvalidEntryName,
+    InvalidResourceRange,
+    InvalidResourceKind,
 }
 
 impl fmt::Display for BuildError {
@@ -201,6 +302,17 @@ impl fmt::Display for BuildError {
 }
 
 impl std::error::Error for BuildError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceBindingMismatch;
+
+impl fmt::Display for ResourceBindingMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PSV0 resource bindings do not match")
+    }
+}
+
+impl std::error::Error for ResourceBindingMismatch {}
 
 impl Psv0 {
     pub fn parse(payload: &[u8]) -> Result<Self, ParseError> {
@@ -320,6 +432,17 @@ impl Psv0 {
         &self.resources
     }
 
+    /// Check that two payloads have identical ordered resource records.
+    ///
+    /// To check a rebuild, compare it with the PSV0 from a known-good
+    /// container for the same DXIL module. This does not read or validate DXIL.
+    pub fn check_resource_bindings(&self, expected: &Self) -> Result<(), ResourceBindingMismatch> {
+        if self.resources != expected.resources {
+            return Err(ResourceBindingMismatch);
+        }
+        Ok(())
+    }
+
     pub fn signatures(&self) -> Option<&SignatureData> {
         self.signatures.as_ref()
     }
@@ -389,6 +512,46 @@ impl Psv0 {
             }),
             trailing_bytes: Vec::new(),
         })
+    }
+
+    /// Build compute PSV0 with explicitly supplied bindings. Other metadata
+    /// has the same restrictions as [`Self::build_compute`].
+    ///
+    /// Keep bindings in DXIL module order within each class. The builder
+    /// groups them in DXC order: CBV, sampler, SRV, then UAV. V0 and V1 use
+    /// 16-byte records; later versions add the kind and flags (24 bytes).
+    pub fn build_compute_with_resources(
+        thread_group_size: [u32; 3],
+        version: RuntimeVersion,
+        entry_name: &str,
+        bindings: &[ComputeResourceBinding],
+    ) -> Result<Self, BuildError> {
+        let mut psv = Self::build_compute(thread_group_size, version, entry_name)?;
+        let has_kind = !matches!(version, RuntimeVersion::V0 | RuntimeVersion::V1);
+        let mut records = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            if binding.first_register > binding.last_register {
+                return Err(BuildError::InvalidResourceRange);
+            }
+            let (resource_type, resource_kind, flags) = binding.kind.fields()?;
+            records.push((
+                binding.kind.class_order(),
+                ResourceBinding {
+                    resource_type,
+                    space: binding.space,
+                    lower_bound: binding.first_register,
+                    upper_bound: binding.last_register,
+                    info1: has_kind.then_some(ResourceBindingInfo1 {
+                        resource_kind,
+                        flags,
+                    }),
+                    extension: Vec::new(),
+                },
+            ));
+        }
+        records.sort_by_key(|(class, _)| *class);
+        psv.resources = records.into_iter().map(|(_, record)| record).collect();
+        Ok(psv)
     }
 
     /// Encode the complete part payload, including extensions and trailing bytes.

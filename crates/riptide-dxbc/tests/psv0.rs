@@ -1,12 +1,148 @@
 use riptide_dxbc::{
     Container,
-    psv0::{BuildError, Psv0, RuntimeVersion},
+    psv0::{
+        BuildError, ComputeResourceBinding, ComputeResourceKind, Psv0, ResourceViewKind,
+        RuntimeVersion,
+    },
 };
+
+const RESOURCE_FIXTURE: &[u8] = include_bytes!("fixtures/cs_resources/cs_6_0.dxbc");
+const BINDINGS: [ComputeResourceBinding; 4] = [
+    ComputeResourceBinding {
+        kind: ComputeResourceKind::Uav {
+            kind: ResourceViewKind::StructuredBuffer,
+            has_counter: false,
+            used_by_atomic64: false,
+        },
+        space: 3,
+        first_register: 2,
+        last_register: 2,
+    },
+    ComputeResourceBinding {
+        kind: ComputeResourceKind::Srv(ResourceViewKind::Texture2D),
+        space: 2,
+        first_register: 3,
+        last_register: 4,
+    },
+    ComputeResourceBinding {
+        kind: ComputeResourceKind::Sampler,
+        space: 2,
+        first_register: 1,
+        last_register: 1,
+    },
+    ComputeResourceBinding {
+        kind: ComputeResourceKind::ConstantBuffer,
+        space: 1,
+        first_register: 7,
+        last_register: 7,
+    },
+];
 
 fn payload(container: &[u8]) -> &[u8] {
     let parsed = Container::parse(container).unwrap();
     let part = parsed.parts.iter().find(|p| p.fourcc == *b"PSV0").unwrap();
     &container[part.data_range.clone()]
+}
+
+fn build_resource_fixture(bindings: &[ComputeResourceBinding]) -> Result<Psv0, BuildError> {
+    Psv0::build_compute_with_resources([4, 2, 1], RuntimeVersion::V4, "main", bindings)
+}
+
+#[test]
+fn builds_the_same_compute_resource_records_as_dxc() {
+    let built = build_resource_fixture(&BINDINGS).unwrap();
+    let bytes = built.to_bytes();
+    assert_eq!(bytes, payload(RESOURCE_FIXTURE));
+    assert_eq!(Psv0::parse(&bytes).unwrap(), built);
+    assert_eq!(repack_resource_fixture(&built), RESOURCE_FIXTURE);
+}
+
+fn repack_resource_fixture(psv: &Psv0) -> Vec<u8> {
+    Container::parse(RESOURCE_FIXTURE)
+        .unwrap()
+        .replace_part(*b"PSV0", &psv.to_bytes())
+        .unwrap()
+}
+
+#[test]
+fn rejects_stale_compute_resource_records() {
+    use riptide_dxbc::psv0::ResourceBindingMismatch;
+
+    let expected = Psv0::parse(payload(RESOURCE_FIXTURE)).unwrap();
+    let rebuilt = build_resource_fixture(&BINDINGS).unwrap();
+    assert_eq!(rebuilt.check_resource_bindings(&expected), Ok(()));
+
+    let removed_uav = build_resource_fixture(&BINDINGS[1..]).unwrap();
+    assert_eq!(
+        removed_uav.check_resource_bindings(&expected),
+        Err(ResourceBindingMismatch)
+    );
+
+    let mut bindings = BINDINGS;
+    bindings[1].last_register = 3;
+    let shortened_srv_range = build_resource_fixture(&bindings).unwrap();
+    assert_eq!(
+        shortened_srv_range.check_resource_bindings(&expected),
+        Err(ResourceBindingMismatch)
+    );
+}
+
+#[test]
+fn rejects_invalid_compute_resource_ranges() {
+    let mut invalid = BINDINGS[1];
+    invalid.last_register = invalid.first_register - 1;
+    assert_eq!(
+        build_resource_fixture(&[invalid]),
+        Err(BuildError::InvalidResourceRange)
+    );
+}
+
+#[test]
+fn rejects_invalid_compute_resource_record_stride() {
+    use riptide_dxbc::psv0::{ErrorKind, ParseError};
+
+    let mut bad = payload(RESOURCE_FIXTURE).to_vec();
+    let stride_offset = 4 + RuntimeVersion::V4.size() as usize + 4;
+    bad[stride_offset..stride_offset + 4].copy_from_slice(&12u32.to_le_bytes());
+    assert_eq!(
+        Psv0::parse(&bad),
+        Err(ParseError {
+            kind: ErrorKind::ResourceStride,
+            offset: stride_offset,
+        })
+    );
+}
+
+#[test]
+fn builds_legacy_compute_resource_record_widths() {
+    for version in [RuntimeVersion::V0, RuntimeVersion::V1, RuntimeVersion::V2] {
+        let built =
+            Psv0::build_compute_with_resources([4, 2, 1], version, "main", &BINDINGS).unwrap();
+        let bytes = built.to_bytes();
+        let stride = 4 + version.size() as usize + 4;
+        let width = if version == RuntimeVersion::V2 {
+            24
+        } else {
+            16
+        };
+        assert_eq!(bytes[stride..stride + 4], u32::to_le_bytes(width));
+        assert_eq!(Psv0::parse(&bytes).unwrap(), built);
+    }
+}
+
+#[test]
+#[ignore = "writes inputs for the pinned dxv cross-check"]
+fn write_resource_dxv_inputs() {
+    use std::{env, fs, path::PathBuf};
+
+    let dir = PathBuf::from(env::var_os("RIPTIDE_PSV0_EVIDENCE_DIR").unwrap());
+    fs::create_dir_all(&dir).unwrap();
+    for (name, bindings) in [("rebuilt", BINDINGS.as_slice()), ("stale", &BINDINGS[1..])] {
+        let psv = build_resource_fixture(bindings).unwrap();
+        let bytes = repack_resource_fixture(&psv);
+        Container::parse(&bytes).unwrap().verify_checksum().unwrap();
+        fs::write(dir.join(format!("{name}.dxbc")), bytes).unwrap();
+    }
 }
 
 #[test]
