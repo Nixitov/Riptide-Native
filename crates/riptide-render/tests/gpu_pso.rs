@@ -6,10 +6,11 @@ use std::ptr::{NonNull, null, null_mut};
 
 use riptide_pack::{Pack, PackBuilder, PackMiss, PipelineKey, Stage};
 use riptide_render::pso::{
-    ComputePipelineDesc, ComputeState, GraphicsPipelineDesc, PipelineDevice, PipelineKind,
-    PsoError, RootSignatureDesc, build_and_create,
+    ComputePipelineDesc, ComputeState, Format, GraphicsPipelineDesc, GraphicsState,
+    MAX_RENDER_TARGETS, PipelineDevice, PipelineKind, PsoError, RootSignatureDesc, StencilOpDesc,
+    build_and_create,
 };
-use windows_sys::Win32::Foundation::{E_NOTIMPL, LUID};
+use windows_sys::Win32::Foundation::LUID;
 use windows_sys::core::{GUID, HRESULT};
 
 const IID_DEVICE: GUID = GUID::from_u128(0x189819f1_1db6_4b57_be54_1821339b85f7);
@@ -19,6 +20,7 @@ const IID_FACTORY4: GUID = GUID::from_u128(0x1bc6ea02_ef36_464f_bf0c_21ca39e5168
 const IID_ADAPTER1: GUID = GUID::from_u128(0x29038f61_3839_4626_91fd_086879011a05);
 const D3D_FEATURE_LEVEL_12_0: u32 = 0xc000;
 const D3D_ROOT_SIGNATURE_VERSION_1_0: u32 = 1;
+const DXGI_FORMAT_R8G8B8A8_UNORM: Format = Format(28);
 const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 
 #[repr(C)]
@@ -38,6 +40,146 @@ struct NativeComputeDesc {
     node_mask: u32,
     cached_pso: *const c_void,
     cached_pso_len: usize,
+    flags: u32,
+}
+
+// Match the PC D3D12 descriptors in d3d12.h. In particular, BOOL is i32,
+// and pointers and SIZE_T fields must have their native alignment.
+#[repr(C)]
+#[derive(Default)]
+struct NativeShaderBytecode {
+    bytes: *const u8,
+    len: usize,
+}
+
+impl NativeShaderBytecode {
+    fn from_slice(bytes: Option<&[u8]>) -> Self {
+        bytes.map_or_else(Self::default, |bytes| Self {
+            bytes: bytes.as_ptr(),
+            len: bytes.len(),
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct NativeStreamOutputDesc {
+    declarations: *const c_void,
+    num_entries: u32,
+    buffer_strides: *const u32,
+    num_strides: u32,
+    rasterized_stream: u32,
+}
+
+#[repr(C)]
+struct NativeRenderTargetBlendDesc {
+    blend_enable: i32,
+    logic_op_enable: i32,
+    src_blend: u32,
+    dest_blend: u32,
+    blend_op: u32,
+    src_blend_alpha: u32,
+    dest_blend_alpha: u32,
+    blend_op_alpha: u32,
+    logic_op: u32,
+    render_target_write_mask: u8,
+}
+
+#[repr(C)]
+struct NativeBlendDesc {
+    alpha_to_coverage_enable: i32,
+    independent_blend_enable: i32,
+    render_target: [NativeRenderTargetBlendDesc; MAX_RENDER_TARGETS],
+}
+
+#[repr(C)]
+struct NativeRasterizerDesc {
+    fill_mode: u32,
+    cull_mode: u32,
+    front_counter_clockwise: i32,
+    depth_bias: i32,
+    depth_bias_clamp: f32,
+    slope_scaled_depth_bias: f32,
+    depth_clip_enable: i32,
+    multisample_enable: i32,
+    antialiased_line_enable: i32,
+    forced_sample_count: u32,
+    conservative_raster: u32,
+}
+
+#[repr(C)]
+struct NativeStencilOpDesc {
+    stencil_fail_op: u32,
+    stencil_depth_fail_op: u32,
+    stencil_pass_op: u32,
+    stencil_func: u32,
+}
+
+impl From<StencilOpDesc> for NativeStencilOpDesc {
+    fn from(desc: StencilOpDesc) -> Self {
+        Self {
+            stencil_fail_op: desc.stencil_fail_op,
+            stencil_depth_fail_op: desc.stencil_depth_fail_op,
+            stencil_pass_op: desc.stencil_pass_op,
+            stencil_func: desc.stencil_func,
+        }
+    }
+}
+
+#[repr(C)]
+struct NativeDepthStencilDesc {
+    depth_enable: i32,
+    depth_write_mask: u32,
+    depth_func: u32,
+    stencil_enable: i32,
+    stencil_read_mask: u8,
+    stencil_write_mask: u8,
+    front_face: NativeStencilOpDesc,
+    back_face: NativeStencilOpDesc,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct NativeInputLayoutDesc {
+    elements: *const c_void,
+    num_elements: u32,
+}
+
+#[repr(C)]
+struct NativeSampleDesc {
+    count: u32,
+    quality: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct NativeCachedPipelineState {
+    blob: *const c_void,
+    len: usize,
+}
+
+#[repr(C)]
+struct NativeGraphicsDesc {
+    root_signature: *mut c_void,
+    vs: NativeShaderBytecode,
+    ps: NativeShaderBytecode,
+    ds: NativeShaderBytecode,
+    hs: NativeShaderBytecode,
+    gs: NativeShaderBytecode,
+    stream_output: NativeStreamOutputDesc,
+    blend_state: NativeBlendDesc,
+    sample_mask: u32,
+    rasterizer_state: NativeRasterizerDesc,
+    depth_stencil_state: NativeDepthStencilDesc,
+    input_layout: NativeInputLayoutDesc,
+    ib_strip_cut_value: u32,
+    primitive_topology_type: u32,
+    num_render_targets: u32,
+    rtv_formats: [u32; MAX_RENDER_TARGETS],
+    dsv_format: u32,
+    sample_desc: NativeSampleDesc,
+    node_mask: u32,
+    cached_pso: NativeCachedPipelineState,
     flags: u32,
 }
 
@@ -117,7 +259,7 @@ impl Drop for ComPtr {
     }
 }
 
-/// Test adapter for an empty root signature and a compute pipeline only.
+/// Test adapter for an empty root signature, compute, and graphics with no input layout.
 struct GpuDevice(ComPtr);
 
 impl PipelineDevice for GpuDevice {
@@ -165,9 +307,89 @@ impl PipelineDevice for GpuDevice {
 
     fn create_graphics_pipeline(
         &mut self,
-        _desc: &GraphicsPipelineDesc<'_, ComPtr>,
+        desc: &GraphicsPipelineDesc<'_, ComPtr>,
     ) -> Result<ComPtr, ComError> {
-        Err(ComError(E_NOTIMPL))
+        assert!(desc.ms.is_none() && desc.input_layout.is_empty());
+        let blend = desc.blend_state;
+        let raster = desc.rasterizer_state;
+        let depth = desc.depth_stencil_state;
+        let native = NativeGraphicsDesc {
+            root_signature: desc.root_signature.raw(),
+            vs: NativeShaderBytecode::from_slice(desc.vs),
+            ps: NativeShaderBytecode::from_slice(desc.ps),
+            ds: NativeShaderBytecode::default(),
+            hs: NativeShaderBytecode::default(),
+            gs: NativeShaderBytecode::default(),
+            stream_output: NativeStreamOutputDesc::default(),
+            blend_state: NativeBlendDesc {
+                alpha_to_coverage_enable: blend.alpha_to_coverage_enable.into(),
+                independent_blend_enable: blend.independent_blend_enable.into(),
+                render_target: blend
+                    .render_target
+                    .map(|target| NativeRenderTargetBlendDesc {
+                        blend_enable: target.blend_enable.into(),
+                        logic_op_enable: target.logic_op_enable.into(),
+                        src_blend: target.src_blend,
+                        dest_blend: target.dest_blend,
+                        blend_op: target.blend_op,
+                        src_blend_alpha: target.src_blend_alpha,
+                        dest_blend_alpha: target.dest_blend_alpha,
+                        blend_op_alpha: target.blend_op_alpha,
+                        logic_op: target.logic_op,
+                        render_target_write_mask: target.render_target_write_mask,
+                    }),
+            },
+            sample_mask: desc.sample_mask,
+            rasterizer_state: NativeRasterizerDesc {
+                fill_mode: raster.fill_mode,
+                cull_mode: raster.cull_mode,
+                front_counter_clockwise: raster.front_counter_clockwise.into(),
+                depth_bias: raster.depth_bias,
+                depth_bias_clamp: raster.depth_bias_clamp,
+                slope_scaled_depth_bias: raster.slope_scaled_depth_bias,
+                depth_clip_enable: raster.depth_clip_enable.into(),
+                multisample_enable: raster.multisample_enable.into(),
+                antialiased_line_enable: raster.antialiased_line_enable.into(),
+                forced_sample_count: raster.forced_sample_count,
+                conservative_raster: raster.conservative_raster,
+            },
+            depth_stencil_state: NativeDepthStencilDesc {
+                depth_enable: depth.depth_enable.into(),
+                depth_write_mask: depth.depth_write_mask,
+                depth_func: depth.depth_func,
+                stencil_enable: depth.stencil_enable.into(),
+                stencil_read_mask: depth.stencil_read_mask,
+                stencil_write_mask: depth.stencil_write_mask,
+                front_face: depth.front_face.into(),
+                back_face: depth.back_face.into(),
+            },
+            input_layout: NativeInputLayoutDesc::default(),
+            ib_strip_cut_value: 0, // D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED
+            primitive_topology_type: desc.primitive_topology_type as u32,
+            num_render_targets: desc.num_render_targets,
+            rtv_formats: desc.rtv_formats.map(|format| format.0),
+            dsv_format: desc.dsv_format.0,
+            sample_desc: NativeSampleDesc {
+                count: desc.sample_desc.count,
+                quality: desc.sample_desc.quality,
+            },
+            node_mask: desc.node_mask,
+            cached_pso: NativeCachedPipelineState::default(),
+            flags: desc.flags,
+        };
+        type CreateGraphics = unsafe extern "system" fn(
+            *mut c_void,
+            *const NativeGraphicsDesc,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT;
+        // SAFETY: MinGW d3d12.h puts CreateGraphicsPipelineState at slot 10 of
+        // ID3D12DeviceVtbl. The device owns that interface, and the shader
+        // slices and root signature stay live through the call.
+        unsafe {
+            let create = self.0.method::<CreateGraphics>(10);
+            ComPtr::receive(|out| create(self.0.raw(), &native, &IID_PIPELINE_STATE, out))
+        }
     }
 
     fn create_compute_pipeline(
@@ -221,18 +443,16 @@ fn device_adapter(device: &ComPtr) -> AdapterDesc1 {
     }
 }
 
-#[test]
-#[ignore = "requires a real D3D12 GPU"]
-fn gpu_compute_pso_from_pack() {
+fn real_device(test_name: &str) -> Option<GpuDevice> {
     // SAFETY: a null adapter requests the default adapter, as in the swapchain test.
     let device = ComPtr::receive(|out| unsafe {
         D3D12CreateDevice(null_mut(), D3D_FEATURE_LEVEL_12_0, &IID_DEVICE, out)
     });
-    let mut device = match device {
+    let device = match device {
         Ok(device) => GpuDevice(device),
         Err(error) => {
-            println!("skip gpu_compute_pso_from_pack: D3D12CreateDevice failed: {error}");
-            return;
+            println!("skip {test_name}: D3D12CreateDevice failed: {error}");
+            return None;
         }
     };
     let adapter = device_adapter(&device.0);
@@ -243,14 +463,22 @@ fn gpu_compute_pso_from_pack() {
         .unwrap_or(128);
     let name = String::from_utf16_lossy(&adapter.description[..end]);
     if adapter.flags & DXGI_ADAPTER_FLAG_SOFTWARE != 0 {
-        println!("skip gpu_compute_pso_from_pack: {name} is a software adapter");
-        return;
+        println!("skip {test_name}: {name} is a software adapter");
+        return None;
     }
     println!(
         "adapter: {name} ({:04x}:{:04x})",
         adapter.vendor_id, adapter.device_id
     );
+    Some(device)
+}
 
+#[test]
+#[ignore = "requires a real D3D12 GPU"]
+fn gpu_compute_pso_from_pack() {
+    let Some(mut device) = real_device("gpu_compute_pso_from_pack") else {
+        return;
+    };
     let source = include_bytes!("fixtures/gpu_pso_cs.hlsl");
     let dxil = include_bytes!("fixtures/gpu_pso_cs.dxil");
     let mut builder = PackBuilder::default();
@@ -283,4 +511,65 @@ fn gpu_compute_pso_from_pack() {
         other => panic!("expected a named pack miss, got {other:?}"),
     }
     println!("pack miss: {error}");
+}
+
+#[test]
+#[ignore = "requires a real D3D12 GPU"]
+fn gpu_graphics_pso_from_pack() {
+    let Some(mut device) = real_device("gpu_graphics_pso_from_pack") else {
+        return;
+    };
+    let vs_source = include_bytes!("fixtures/gpu_pso_vs.hlsl");
+    let vs_dxil = include_bytes!("fixtures/gpu_pso_vs.dxil");
+    let ps_source = include_bytes!("fixtures/gpu_pso_ps.hlsl");
+    let ps_dxil = include_bytes!("fixtures/gpu_pso_ps.dxil");
+    let mut builder = PackBuilder::default();
+    let vs = builder
+        .add(Stage::Vs, vs_source, b"vs_6_0 main", vs_dxil.to_vec())
+        .unwrap();
+    let ps = builder
+        .add(Stage::Ps, ps_source, b"ps_6_0 main", ps_dxil.to_vec())
+        .unwrap();
+    // Use a nonempty, invalid blob so it reaches the device.
+    let corrupt_vs = builder
+        .add(Stage::Vs, vs_source, b"corrupt", b"invalid DXIL".to_vec())
+        .unwrap();
+    let (bytes, _) = builder.build().unwrap();
+    let mut pack = Pack::parse(&bytes).unwrap();
+    let root = RootSignatureDesc::default();
+    let state = GraphicsState {
+        rtv_formats: &[DXGI_FORMAT_R8G8B8A8_UNORM],
+        ..GraphicsState::default()
+    };
+    let kind = PipelineKind::Graphics(&state);
+
+    // The adapter returns Ok only if both COM outputs are non-null.
+    let _created = build_and_create(&mut device, &mut pack, &[vs, ps], &root, kind)
+        .expect("create a root signature and graphics PSO from the pack");
+    println!(
+        "created a root signature and graphics PSO from {} VS + {} PS pack bytes",
+        vs_dxil.len(),
+        ps_dxil.len()
+    );
+
+    let missing = PipelineKey::derive(Stage::Vs, vs_source, b"missing");
+    let error = build_and_create(&mut device, &mut pack, &[missing, ps], &root, kind).unwrap_err();
+    match &error {
+        PsoError::PackMiss(miss) => assert_eq!(
+            *miss,
+            PackMiss {
+                key: missing.hash,
+                stage: Stage::Vs,
+            },
+        ),
+        other => panic!("expected a named pack miss, got {other:?}"),
+    }
+    println!("pack miss: {error}");
+
+    let error =
+        build_and_create(&mut device, &mut pack, &[corrupt_vs, ps], &root, kind).unwrap_err();
+    let PsoError::Pipeline(error) = error else {
+        panic!("expected CreateGraphicsPipelineState to reject the corrupt VS, got {error:?}");
+    };
+    println!("CreateGraphicsPipelineState rejected the corrupt VS: {error}");
 }
