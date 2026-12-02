@@ -5,6 +5,7 @@
 //! `SignatureClaim` in `bind.rs` is a build-time test failure, not a silent
 //! name match.
 
+pub(crate) mod bind_cache;
 pub mod d3d12_xs;
 pub mod dstorage;
 pub mod files;
