@@ -1,5 +1,7 @@
 //! Offline statistics for accepted host presents, not scanout.
 
+pub mod n5;
+
 use std::fmt;
 
 use thiserror::Error;
