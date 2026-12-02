@@ -1,5 +1,6 @@
 //! Host D3D12 rendering and presentation.
 
+pub mod barrier;
 pub mod pso;
 
 #[cfg(any(windows, test))]
