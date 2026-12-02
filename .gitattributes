@@ -3,3 +3,4 @@ crates/riptide-pack/tests/fixtures/*.txt text eol=lf
 crates/riptide-render/tests/fixtures/*.dxil binary
 crates/riptide-dxbc/tests/fixtures/*.dxbc binary
 crates/riptide-dxil-writer/tests/golden/** text eol=lf
+crates/riptide-verify/tests/fixtures/*.bc binary

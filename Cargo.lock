@@ -259,6 +259,14 @@ name = "riptide-texture"
 version = "0.0.0"
 
 [[package]]
+name = "riptide-verify"
+version = "0.0.0"
+dependencies = [
+ "riptide-dxbc",
+ "riptide-dxil",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"

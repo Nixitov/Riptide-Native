@@ -138,47 +138,8 @@ impl Container {
     pub fn parse(bytes: &[u8]) -> Result<Self, ParseError> {
         use ErrorKind::*;
 
-        if field::<4>(bytes, 0)? != *b"DXBC" {
-            return Err(ContainerMagic.at(0));
-        }
-        if bytes.len() < HEADER_SIZE {
-            return Err(Truncated.at(bytes.len()));
-        }
-        let size = word(bytes, 24)? as usize;
-        if !(HEADER_SIZE..=bytes.len()).contains(&size) {
-            return Err(ContainerSize.at(24));
-        }
-        let bytes = &bytes[..size];
-        let count = word(bytes, 28)? as usize;
-        if count == 0 || count > (size - HEADER_SIZE) / 4 {
-            return Err(PartCount.at(28));
-        }
-        let table_end = HEADER_SIZE + count * 4;
-        let mut parts = Vec::new();
-        let mut occupied = Vec::new();
-        for at in (HEADER_SIZE..table_end).step_by(4) {
-            let start = word(bytes, at)? as usize;
-            if !(table_end..=size - PART_HEADER_SIZE).contains(&start) {
-                return Err(PartOffset.at(at));
-            }
-            let data_start = start + PART_HEADER_SIZE;
-            let data_size = word(bytes, start + 4)? as usize;
-            if data_size > size - data_start {
-                return Err(PartSize.at(start + 4));
-            }
-            let end = data_start + data_size;
-            push(&mut occupied, (start..end, at), at)?;
-            push(
-                &mut parts,
-                Part {
-                    fourcc: field(bytes, start)?,
-                    header_offset: start,
-                    data_range: data_start..end,
-                },
-                at,
-            )?;
-        }
-        reject_overlap(&mut occupied, PartOverlap)?;
+        let (bytes, parts) = parse_layout(bytes)?;
+        let size = bytes.len();
 
         let mut programs = parts.iter().filter(|p| p.fourcc == *b"DXIL");
         let dxil = programs.next().ok_or_else(|| MissingDxil.at(28))?;
@@ -236,6 +197,18 @@ impl Container {
         })
     }
 
+    /// Read only the part layout, even if a part's contents are invalid.
+    /// The same bounds as `parse` apply to the header, table and part ranges.
+    pub fn parse_parts(bytes: &[u8]) -> Result<Vec<Part>, ParseError> {
+        parse_layout(bytes).map(|(_, parts)| parts)
+    }
+
+    /// Compute the DXC retail checksum without parsing any parts. Pass exactly
+    /// the declared container bytes. Returns `None` if the header is too short.
+    pub fn retail_checksum(bytes: &[u8]) -> Option<[u8; 16]> {
+        (bytes.len() >= HEADER_SIZE).then(|| checksum::retail(&bytes[CHECKSUM_END..]))
+    }
+
     /// Check the original bytes with DXC's retail checksum. `parse` does not
     /// call this method: console containers may use a different checksum.
     pub fn verify_checksum(&self) -> Result<(), ChecksumMismatch> {
@@ -253,6 +226,53 @@ impl Container {
     pub fn to_bytes(&self) -> Vec<u8> {
         self.bytes.clone()
     }
+}
+
+fn parse_layout(bytes: &[u8]) -> Result<(&[u8], Vec<Part>), ParseError> {
+    use ErrorKind::*;
+
+    if field::<4>(bytes, 0)? != *b"DXBC" {
+        return Err(ContainerMagic.at(0));
+    }
+    if bytes.len() < HEADER_SIZE {
+        return Err(Truncated.at(bytes.len()));
+    }
+    let size = word(bytes, 24)? as usize;
+    if !(HEADER_SIZE..=bytes.len()).contains(&size) {
+        return Err(ContainerSize.at(24));
+    }
+    let bytes = &bytes[..size];
+    let count = word(bytes, 28)? as usize;
+    if count == 0 || count > (size - HEADER_SIZE) / 4 {
+        return Err(PartCount.at(28));
+    }
+    let table_end = HEADER_SIZE + count * 4;
+    let mut parts = Vec::new();
+    let mut occupied = Vec::new();
+    for at in (HEADER_SIZE..table_end).step_by(4) {
+        let start = word(bytes, at)? as usize;
+        if !(table_end..=size - PART_HEADER_SIZE).contains(&start) {
+            return Err(PartOffset.at(at));
+        }
+        let data_start = start + PART_HEADER_SIZE;
+        let data_size = word(bytes, start + 4)? as usize;
+        if data_size > size - data_start {
+            return Err(PartSize.at(start + 4));
+        }
+        let end = data_start + data_size;
+        push(&mut occupied, (start..end, at), at)?;
+        push(
+            &mut parts,
+            Part {
+                fourcc: field(bytes, start)?,
+                header_offset: start,
+                data_range: data_start..end,
+            },
+            at,
+        )?;
+    }
+    reject_overlap(&mut occupied, PartOverlap)?;
+    Ok((bytes, parts))
 }
 
 fn parse_xdat(

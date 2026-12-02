@@ -1,0 +1,15 @@
+[package]
+name = "riptide-verify"
+description = "Check a DXBC container against its DXIL module"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+riptide-dxbc = { path = "../riptide-dxbc" }
+riptide-dxil = { path = "../riptide-dxil" }
+
+[lints]
+workspace = true
