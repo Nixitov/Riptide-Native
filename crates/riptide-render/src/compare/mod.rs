@@ -66,7 +66,7 @@ pub fn diff_image(a: Image<'_>, b: Image<'_>) -> Result<RgbaImage, CompareError>
         let (pixels_b, _) = rb.as_chunks::<4>();
         for (pa, pb) in pixels_a.iter().zip(pixels_b) {
             if pa == pb {
-                data.extend_from_slice(pa);
+                data.extend_from_slice(&[pa[0], pa[1], pa[2], 255]);
             } else {
                 data.extend(
                     pa[..3]

@@ -11,6 +11,7 @@ fn raw_frames_report_one_line_and_use_the_requested_exit_codes() {
     fs::create_dir_all(&dir).unwrap();
     let a = dir.join("a.raw");
     let b = dir.join("b.raw");
+    let diff = dir.join("diff.png");
     fs::write(&a, [0, 0, 0, 0, 100, 0, 0, 0, 0]).unwrap();
     fs::write(&b, [0, 0, 0, 0, 200, 210, 0, 0, 0, 0]).unwrap();
 
@@ -41,6 +42,14 @@ fn raw_frames_report_one_line_and_use_the_requested_exit_codes() {
             "exact=true hash_a={hash} hash_b={hash} psnr_db=inf differing_pixels=0 diff_bbox=none\n"
         ),
     );
+    assert_summary(
+        run(&[options.as_slice(), &["--diff", diff.to_str().unwrap()]].concat()),
+        0,
+        &format!(
+            "exact=true hash_a={hash} hash_b={hash} psnr_db=inf differing_pixels=0 diff_bbox=none\n"
+        ),
+    );
+    assert!(!diff.exists(), "an exact match must not create a diff file");
 
     fs::write(&b, [255, 255, 255, 255, 200, 210, 255, 255, 255, 255]).unwrap();
     let hash_b = blake3::hash(&[255; 8]);
@@ -48,6 +57,12 @@ fn raw_frames_report_one_line_and_use_the_requested_exit_codes() {
         "exact=false hash_a={hash} hash_b={hash_b} psnr_db=0.000000 differing_pixels=2 diff_bbox=0,0,1,2\n"
     );
     assert_summary(run(&options), 1, &summary);
+    assert_summary(
+        run(&[options.as_slice(), &["--diff", diff.to_str().unwrap()]].concat()),
+        1,
+        &summary,
+    );
+    assert_eq!(&fs::read(&diff).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
     assert_summary(
         run(&[options.as_slice(), &["--threshold-db", "0"]].concat()),
         0,
