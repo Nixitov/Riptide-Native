@@ -6,7 +6,7 @@ use object::read::pe::{
 };
 
 use crate::layout::{self, dir};
-use crate::{MACHINE_AMD64, PeError};
+use crate::{FunctionRange, MACHINE_AMD64, PeError, pdata};
 
 /// Everything we need to know about a PE32+ image, extracted in one pass.
 #[derive(Debug, Clone)]
@@ -32,6 +32,7 @@ pub struct ImageInfo {
     pub has_exception_table: bool,
     pub has_load_config: bool,
     pub codeview: Option<CodeViewInfo>,
+    function_ranges: Vec<FunctionRange>,
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +193,7 @@ impl ImageInfo {
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
         let exports = parse_exports(&file, opt.image_base())?;
         let tls = parse_tls(&file, data, opt.image_base())?;
+        let function_ranges = pdata::parse(&file, opt.size_of_image(), opt.size_of_headers())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -222,7 +224,22 @@ impl ImageInfo {
             has_exception_table: dir_present(dir::EXCEPTION),
             has_load_config: dir_present(dir::LOAD_CONFIG),
             codeview,
+            function_ranges,
         })
+    }
+
+    /// Returns the exception table ranges in ascending order by start RVA.
+    pub fn function_ranges(&self) -> &[FunctionRange] {
+        &self.function_ranges
+    }
+
+    /// Finds the exception table range that contains `rva`, if any.
+    pub fn range_containing(&self, rva: u32) -> Option<&FunctionRange> {
+        let i = self
+            .function_ranges
+            .partition_point(|range| range.begin <= rva);
+        let range = self.function_ranges.get(i.checked_sub(1)?)?;
+        (rva < range.end).then_some(range)
     }
 
     pub fn is_dll(&self) -> bool {
@@ -441,11 +458,13 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
 mod tests {
     use super::*;
 
-    /// The test binary itself is a real MSVC-linked PE32+ image.
+    /// The Windows x86-64 test binary itself is a PE32+ image.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     fn own_image() -> Vec<u8> {
         std::fs::read(std::env::current_exe().unwrap()).unwrap()
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn parses_own_test_binary() {
         let info = ImageInfo::parse(&own_image()).unwrap();
@@ -465,6 +484,7 @@ mod tests {
         assert!(info.tls.is_some());
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn rva_to_file_offset_maps_entry_point() {
         let data = own_image();
@@ -473,6 +493,7 @@ mod tests {
         assert!(off < data.len());
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn rva_to_file_offset_rejects_offsets_past_4_gib() {
         let mut info = ImageInfo::parse(&own_image()).unwrap();
@@ -488,11 +509,12 @@ mod tests {
     fn rejects_garbage_without_panicking() {
         assert!(ImageInfo::parse(b"").is_err());
         assert!(ImageInfo::parse(b"MZ not really").is_err());
-        let mut truncated = own_image();
+        let mut truncated = synthetic_image(&[]);
         truncated.truncate(0x200);
         assert!(ImageInfo::parse(&truncated).is_err());
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn rejects_iat_outside_image() {
         let mut data = own_image();
