@@ -23,8 +23,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_POINTERS, RtlCaptureStackBackTrace, SetUnhandledExceptionFilter,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
-    PAGE_NOACCESS, VirtualProtect, VirtualQuery,
+    MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
+    PAGE_GUARD, PAGE_NOACCESS, VirtualProtect, VirtualQuery,
 };
 
 const STATUS_BREAKPOINT: i32 = 0x8000_0003_u32 as i32;
@@ -117,14 +117,26 @@ fn memory_kind(address: usize) -> String {
     }
 }
 
-fn readable(address: usize) -> bool {
+fn readable_len(address: usize, len: usize) -> usize {
+    let end = address.saturating_add(len);
+    let mut cursor = address;
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
-    // SAFETY: plain query of our own process address space.
-    if unsafe { VirtualQuery(address as *const _, &mut info, size) } == 0 {
-        return false;
+    while cursor < end {
+        // SAFETY: plain query of our own process address space.
+        if unsafe { VirtualQuery(cursor as *const _, &mut info, size) } == 0
+            || info.State != MEM_COMMIT
+            || info.Protect & (PAGE_NOACCESS | PAGE_GUARD | PAGE_EXECUTE) != 0
+        {
+            break;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if region_end <= cursor {
+            break;
+        }
+        cursor = region_end.min(end);
     }
-    info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+    cursor - address
 }
 
 fn runner_range() -> (usize, usize) {
@@ -150,11 +162,11 @@ fn rsi_owner(rsi: usize) -> String {
 }
 
 fn dump_rsi(rsi: usize) {
-    if !readable(rsi) || !readable(rsi.saturating_add(BREAKPOINT_DUMP - 1)) {
+    if readable_len(rsi, BREAKPOINT_DUMP) != BREAKPOINT_DUMP {
         eprintln!("BREAKPOINT rsi={rsi:#x} unreadable");
         return;
     }
-    // SAFETY: readable checked the whole range.
+    // SAFETY: readable_len checked all pages covered by the slice.
     let bytes = unsafe { std::slice::from_raw_parts(rsi as *const u8, BREAKPOINT_DUMP) };
     for row in 0..BREAKPOINT_DUMP / 16 {
         let at = row * 16;
@@ -222,10 +234,11 @@ fn dump_paths_at(
     label: &str,
     seen: &mut std::collections::HashSet<String>,
 ) {
-    if len == 0 || !readable(address) || !readable(address.saturating_add(len - 1)) {
+    let len = readable_len(address, len);
+    if len == 0 {
         return;
     }
-    // SAFETY: readable checked the whole range.
+    // SAFETY: the slice covers only the readable prefix.
     let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, len) };
     scan_paths(bytes, label, seen);
 }
@@ -686,4 +699,51 @@ fn run(exe: &Path, cache: &Path, no_entry: bool, runner_hash: Option<String>) ->
         .map_err(|_| anyhow::anyhow!("title-main thread panicked"))??;
     println!("entry returned {code}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::readable_len;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+
+    #[test]
+    fn readable_len_stops_at_an_uncommitted_page() {
+        // SAFETY: GetSystemInfo writes to a valid output structure.
+        let page = unsafe {
+            let mut info: SYSTEM_INFO = std::mem::zeroed();
+            GetSystemInfo(&mut info);
+            info.dwPageSize as usize
+        };
+        // SAFETY: reserve three pages and commit only the first and last pages.
+        let base = unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 3 * page, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!base.is_null());
+            for offset in [0, 2 * page] {
+                let address = base.cast::<u8>().wrapping_add(offset).cast();
+                assert_eq!(
+                    VirtualAlloc(address, page, MEM_COMMIT, PAGE_READWRITE),
+                    address
+                );
+            }
+            base
+        };
+
+        let prefix = readable_len(base as usize, 3 * page);
+        let middle = base.cast::<u8>().wrapping_add(page).cast();
+        // SAFETY: the middle page is still reserved within this allocation.
+        assert_eq!(
+            unsafe { VirtualAlloc(middle, page, MEM_COMMIT, PAGE_READONLY) },
+            middle
+        );
+        let across_readable_regions = readable_len(base as usize, 3 * page);
+        // SAFETY: release the full reservation using its base and a size of zero.
+        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+        assert_eq!(readable_len(base as usize, page), 0);
+        assert_eq!(prefix, page);
+        assert_eq!(across_readable_regions, 3 * page);
+    }
 }
