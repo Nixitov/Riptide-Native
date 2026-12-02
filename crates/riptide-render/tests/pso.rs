@@ -37,10 +37,10 @@ impl PipelineDevice for FakeDevice<'_> {
         &mut self,
         desc: &RootSignatureDesc<'_>,
     ) -> Result<Self::RootSignature, Self::Error> {
+        self.creates.push(Create::RootSignature);
         if let Some(expected) = self.expected_root_signature {
             assert_eq!(desc, expected);
         }
-        self.creates.push(Create::RootSignature);
         Ok(77)
     }
 
@@ -48,9 +48,6 @@ impl PipelineDevice for FakeDevice<'_> {
         &mut self,
         desc: &GraphicsPipelineDesc<'_, Self::RootSignature>,
     ) -> Result<Self::Pipeline, Self::Error> {
-        if let Some(expected) = &self.expected_graphics {
-            assert_eq!(desc, expected);
-        }
         self.creates.push(Create::Graphics {
             root_signature: *desc.root_signature,
             vs: desc.vs.map(<[u8]>::to_vec),
@@ -59,6 +56,9 @@ impl PipelineDevice for FakeDevice<'_> {
             rtv_formats: desc.rtv_formats,
             dsv_format: desc.dsv_format,
         });
+        if let Some(expected) = &self.expected_graphics {
+            assert_eq!(desc, expected);
+        }
         Ok(120)
     }
 
@@ -66,13 +66,13 @@ impl PipelineDevice for FakeDevice<'_> {
         &mut self,
         desc: &ComputePipelineDesc<'_, Self::RootSignature>,
     ) -> Result<Self::Pipeline, Self::Error> {
-        if let Some(expected) = &self.expected_compute {
-            assert_eq!(desc, expected);
-        }
         self.creates.push(Create::Compute {
             root_signature: *desc.root_signature,
             cs: desc.cs.to_vec(),
         });
+        if let Some(expected) = &self.expected_compute {
+            assert_eq!(desc, expected);
+        }
         Ok(121)
     }
 }
@@ -219,6 +219,7 @@ fn creates_vertex_pixel_graphics_with_the_pack_blobs_and_graphics_state() {
 
     assert_eq!(handles.root_signature, 77);
     assert_eq!(handles.pipeline, 120);
+    // Create the root signature once, then create one graphics PSO with it.
     assert_eq!(
         device.creates,
         [
@@ -275,6 +276,7 @@ fn creates_compute_with_the_pack_blob_and_compute_state() {
 
     assert_eq!(handles.root_signature, 77);
     assert_eq!(handles.pipeline, 121);
+    // Create the root signature once, then create one compute PSO with it.
     assert_eq!(
         device.creates,
         [
@@ -431,20 +433,79 @@ fn propagates_the_pack_miss_without_creating_anything() {
 }
 
 #[test]
-fn rejects_missing_required_stages() {
-    let (bytes, keys) = pack_bytes([(Stage::Ps, b"pixel")]);
-    assert_rejected(
-        &bytes,
-        &keys,
-        PipelineKind::Graphics(&GraphicsState::default()),
-        PsoError::MissingVertexOrMesh,
-    );
-    assert_rejected(
-        &bytes,
-        &[],
-        PipelineKind::Compute(ComputeState::default()),
-        PsoError::MissingCompute,
-    );
+fn rejects_invalid_shader_inputs_before_device_calls() {
+    let (bytes, [vs, ps, cs, empty_cs, second_cs]) = pack_bytes([
+        (Stage::Vs, b"vertex"),
+        (Stage::Ps, b"pixel"),
+        (Stage::Cs, b"compute"),
+        (Stage::Cs, b""),
+        (Stage::Cs, b"other compute"),
+    ]);
+    let wrong_stage = PipelineKey {
+        stage: Stage::Ps,
+        hash: cs.hash,
+    };
+    let state = GraphicsState::default();
+    let graphics = PipelineKind::Graphics(&state);
+    let compute = PipelineKind::Compute(ComputeState::default());
+
+    // Zero numthreads on any axis: ComputeState has no such field, and bytecode is opaque here.
+    // Missing root signature: the builder requires a description, and each PSO has a reference.
+    // The rule for an omitted PS is pending in #285.
+    let cases: [(_, &[_], _, _); 5] = [
+        (
+            "Graphics requires a VS or MS",
+            &[ps],
+            graphics,
+            PsoError::MissingVertexOrMesh,
+        ),
+        (
+            "Compute requires a CS",
+            &[],
+            compute,
+            PsoError::MissingCompute,
+        ),
+        (
+            "A pack entry must match the requested stage as well as the hash",
+            &[vs, wrong_stage],
+            graphics,
+            PsoError::PackMiss(PackMiss {
+                stage: Stage::Ps,
+                key: cs.hash,
+            }),
+        ),
+        (
+            "A shader blob must not be empty",
+            &[empty_cs],
+            compute,
+            PsoError::EmptyBytecode {
+                stage: Stage::Cs,
+                key: empty_cs.hash,
+            },
+        ),
+        (
+            "A second shader for the same stage must not replace the first",
+            &[cs, second_cs],
+            compute,
+            PsoError::DuplicateStage {
+                stage: Stage::Cs,
+                key: second_cs.hash,
+            },
+        ),
+    ];
+    for (rule, keys, kind, error) in cases {
+        let mut pack = Pack::parse(&bytes).unwrap();
+        let mut device = FakeDevice::default();
+        let result = build_and_create(
+            &mut device,
+            &mut pack,
+            keys,
+            &RootSignatureDesc::default(),
+            kind,
+        );
+        assert_eq!(result, Err(error), "{rule}");
+        assert!(device.creates.is_empty(), "{rule}: {:?}", device.creates);
+    }
 }
 
 #[test]
@@ -457,34 +518,6 @@ fn rejects_mixed_compute_and_graphics_in_either_pipeline_kind() {
     ] {
         assert_rejected(&bytes, &keys, kind, PsoError::MixedStages);
     }
-}
-
-#[test]
-fn rejects_empty_or_duplicate_bytecode_with_the_stage_and_key() {
-    let (bytes, [empty, cs, second_cs]) = pack_bytes([
-        (Stage::Cs, b""),
-        (Stage::Cs, b"compute"),
-        (Stage::Cs, b"other compute"),
-    ]);
-    let kind = PipelineKind::Compute(ComputeState::default());
-    assert_rejected(
-        &bytes,
-        &[empty],
-        kind,
-        PsoError::EmptyBytecode {
-            stage: empty.stage,
-            key: empty.hash,
-        },
-    );
-    assert_rejected(
-        &bytes,
-        &[cs, second_cs],
-        kind,
-        PsoError::DuplicateStage {
-            stage: second_cs.stage,
-            key: second_cs.hash,
-        },
-    );
 }
 
 #[test]
