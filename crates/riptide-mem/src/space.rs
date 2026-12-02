@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use crate::MemError;
 use crate::address::{FRAMES_PER_PAGE, MAX_ADDRESS, PAGE_SIZE, PageNumber, page_base};
+use crate::budget::{check_increase, check_release};
+use crate::{BudgetResource, MemError, MemoryBudget, MemoryUsage, ResourceUsage};
 
 /// The state of one 64 KiB virtual page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +36,10 @@ pub struct AddressSpace {
     free_frames: Vec<u64>,
     backing: Vec<Option<Vec<u8>>>,
     free_backing: Vec<usize>,
+    budget: MemoryBudget,
+    alias_pages: u64,
+    staging_bytes: u64,
+    shader_directory_entries: u64,
 }
 
 impl Default for AddressSpace {
@@ -44,9 +49,14 @@ impl Default for AddressSpace {
 }
 
 impl AddressSpace {
-    /// An empty space. The physical page numbers start where the reference did,
-    /// `0x10_0000`, but the value is opaque to the title.
+    /// An empty space with the default budget.
     pub fn new() -> Self {
+        Self::with_budget(MemoryBudget::default_profile())
+    }
+
+    /// An empty space with the selected budget. Physical page numbers start at
+    /// `0x10_0000`, but the value is opaque to the title.
+    pub fn with_budget(budget: MemoryBudget) -> Self {
         Self {
             regions: BTreeMap::new(),
             pages: HashMap::new(),
@@ -55,7 +65,67 @@ impl AddressSpace {
             free_frames: Vec::new(),
             backing: Vec::new(),
             free_backing: Vec::new(),
+            budget,
+            alias_pages: 0,
+            staging_bytes: 0,
+            shader_directory_entries: 0,
         }
+    }
+
+    /// Current counts and caps for N4/N5 logs.
+    pub fn usage(&self) -> MemoryUsage {
+        let usage = |in_use, cap| ResourceUsage { in_use, cap };
+        MemoryUsage {
+            profile: self.budget.profile,
+            physical_pages: usage(self.physical.len() as u64, self.budget.physical_pages),
+            alias_pages: usage(self.alias_pages, self.budget.alias_pages),
+            staging_bytes: usage(self.staging_bytes, self.budget.staging_bytes),
+            shader_directory_entries: usage(
+                self.shader_directory_entries,
+                self.budget.shader_directory_entries,
+            ),
+        }
+    }
+
+    /// N2 staging consumers reserve bytes here before allocating or uploading.
+    /// This is accounting only; it does not allocate a buffer.
+    pub fn reserve_staging(&mut self, bytes: u64) -> Result<(), MemError> {
+        self.staging_bytes = check_increase(
+            BudgetResource::StagingBytes,
+            bytes,
+            self.staging_bytes,
+            self.budget.staging_bytes,
+        )?;
+        Ok(())
+    }
+
+    /// Returns staging bytes to the budget. An over-release changes nothing.
+    pub fn release_staging(&mut self, bytes: u64) -> Result<(), MemError> {
+        self.staging_bytes =
+            check_release(BudgetResource::StagingBytes, bytes, self.staging_bytes)?;
+        Ok(())
+    }
+
+    /// N3 shader directory consumers reserve entries here before allocating them.
+    /// This is accounting only; it does not allocate a directory.
+    pub fn reserve_directory_entries(&mut self, n: u64) -> Result<(), MemError> {
+        self.shader_directory_entries = check_increase(
+            BudgetResource::ShaderDirectoryEntries,
+            n,
+            self.shader_directory_entries,
+            self.budget.shader_directory_entries,
+        )?;
+        Ok(())
+    }
+
+    /// Returns directory entries to the budget. An over-release changes nothing.
+    pub fn release_directory_entries(&mut self, n: u64) -> Result<(), MemError> {
+        self.shader_directory_entries = check_release(
+            BudgetResource::ShaderDirectoryEntries,
+            n,
+            self.shader_directory_entries,
+        )?;
+        Ok(())
     }
 
     /// Reserves a page-aligned range. Pages become `Reserved`; no backing yet.
@@ -143,6 +213,12 @@ impl AddressSpace {
     /// Allocates `n` physical pages. The numbers are opaque but keep the console
     /// shape: a 4 KiB frame number, multiple of 16, 21-bit index.
     pub fn allocate_physical(&mut self, n: usize) -> Result<Vec<PageNumber>, MemError> {
+        check_increase(
+            BudgetResource::PhysicalPages,
+            n as u64,
+            self.physical.len() as u64,
+            self.budget.physical_pages,
+        )?;
         let mut numbers = Vec::with_capacity(n);
         for _ in 0..n {
             let frame = if let Some(frame) = self.free_frames.pop() {
@@ -197,6 +273,7 @@ impl AddressSpace {
     }
 
     /// Maps physical pages at `address`, replacing any mapping already there.
+    /// The alias cap applies to the final mappings of the whole request.
     pub fn map(&mut self, address: u64, pages: &[PageNumber]) -> Result<(), MemError> {
         if pages.is_empty() {
             return Ok(());
@@ -215,12 +292,14 @@ impl AddressSpace {
                 return Err(MemError::UnknownPhysicalPage(page));
             }
         }
+        self.check_alias_budget(&targets, pages)?;
         for &page in &targets {
             self.unmap_page(page)?;
         }
         for (&page, &physical) in targets.iter().zip(pages) {
             self.pages.insert(page, PageState::Mapped { physical });
             if let Some(entry) = self.physical.get_mut(&physical) {
+                self.alias_pages += u64::from(entry.refcount > 0);
                 entry.refcount += 1;
             }
         }
@@ -353,10 +432,43 @@ impl AddressSpace {
             .and_then(|(&start, &end)| (page < end).then_some((start, end)))
     }
 
+    fn check_alias_budget(&self, targets: &[u64], pages: &[PageNumber]) -> Result<(), MemError> {
+        let cap = self.budget.alias_pages;
+        // A new mapping can add at most one alias. Only project exact refcounts
+        // when that upper bound does not fit.
+        if pages.len() as u64 <= cap - self.alias_pages {
+            return Ok(());
+        }
+        let mut refs = HashMap::new();
+        let mut projected = self.alias_pages;
+        for target in targets {
+            if let Some(PageState::Mapped { physical }) = self.pages.get(target) {
+                let count = refs
+                    .entry(*physical)
+                    .or_insert(self.physical[physical].refcount);
+                projected -= u64::from(*count > 1);
+                *count -= 1;
+            }
+        }
+        for page in pages {
+            let count = refs.entry(*page).or_insert(self.physical[page].refcount);
+            projected += u64::from(*count > 0);
+            *count += 1;
+        }
+        check_increase(
+            BudgetResource::AliasPages,
+            projected.saturating_sub(self.alias_pages),
+            self.alias_pages,
+            cap,
+        )?;
+        Ok(())
+    }
+
     fn unmap_page(&mut self, page: u64) -> Result<(), MemError> {
         match self.pages.get(&page).copied() {
             Some(PageState::Mapped { physical }) => {
                 if let Some(entry) = self.physical.get_mut(&physical) {
+                    self.alias_pages -= u64::from(entry.refcount > 1);
                     entry.refcount = entry.refcount.saturating_sub(1);
                 }
                 self.pages.remove(&page);

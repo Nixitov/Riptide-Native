@@ -2,14 +2,20 @@
 
 use std::fmt;
 
-use crate::PageNumber;
+use crate::{BudgetResource, PageNumber};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemError {
     EmptyRange,
-    UnalignedRange { start: u64, end: u64 },
+    UnalignedRange {
+        start: u64,
+        end: u64,
+    },
     OutOfAddressSpace(u64),
-    OverlappingReservation { start: u64, end: u64 },
+    OverlappingReservation {
+        start: u64,
+        end: u64,
+    },
     NotReserved(u64),
     NotMapped(u64),
     AlreadyCommitted(u64),
@@ -17,7 +23,23 @@ pub enum MemError {
     CommittedPage(u64),
     MappedPage(u64),
     UnknownPhysicalPage(PageNumber),
-    PhysicalPageBusy { page: PageNumber, refs: u32 },
+    PhysicalPageBusy {
+        page: PageNumber,
+        refs: u32,
+    },
+    /// The increase (net of any replacements) would exceed this cap.
+    BudgetExceeded {
+        resource: BudgetResource,
+        requested: u64,
+        in_use: u64,
+        cap: u64,
+    },
+    /// The caller tried to release more than was reserved.
+    BudgetUnderflow {
+        resource: BudgetResource,
+        released: u64,
+        in_use: u64,
+    },
     PageNumberZero,
     PageNumberNotAligned(u64),
     PageNumberOutOfRange(u64),
@@ -67,6 +89,23 @@ impl fmt::Display for MemError {
                     page.frame()
                 )
             }
+            MemError::BudgetExceeded {
+                resource,
+                requested,
+                in_use,
+                cap,
+            } => write!(
+                f,
+                "{resource} budget exceeded: requested {requested}, in use {in_use}, cap {cap}"
+            ),
+            MemError::BudgetUnderflow {
+                resource,
+                released,
+                in_use,
+            } => write!(
+                f,
+                "cannot release {released} {resource} with only {in_use} in use"
+            ),
             MemError::PageNumberZero => write!(f, "page number 0 is unused"),
             MemError::PageNumberNotAligned(frame) => {
                 write!(f, "frame {frame} is not a multiple of 16")

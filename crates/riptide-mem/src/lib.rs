@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+mod budget;
 mod error;
 mod space;
 
@@ -28,5 +29,6 @@ pub use address::{
     FRAME_SIZE, FRAMES_PER_PAGE, MAX_ADDRESS, MAX_PAGE_INDEX, PAGE_SIZE, PageNumber, page_base,
     page_offset,
 };
+pub use budget::{BudgetResource, MemoryBudget, MemoryUsage, Profile, ResourceUsage};
 pub use error::MemError;
 pub use space::{AddressSpace, PageState};
