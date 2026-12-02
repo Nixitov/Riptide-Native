@@ -1,9 +1,52 @@
 //! Device-free directory tests with synthetic data.
 
+use std::io::{self, Write};
+
 use riptide_mem::{
     AddressSpace, BudgetResource, BuildReport, Directory, DirectoryBuildError, MemError,
     MemoryBudget, PAGE_SIZE, PageState,
 };
+
+/// A writer that returns an error after exactly `fail_after` bytes.
+struct FailingWriter {
+    buf: Vec<u8>,
+    fail_after: usize,
+}
+
+impl FailingWriter {
+    fn new(fail_after: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            fail_after,
+        }
+    }
+}
+
+impl Write for FailingWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let remaining = self.fail_after.saturating_sub(self.buf.len());
+        if remaining == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "synthetic write failure",
+            ));
+        }
+        let n = data.len().min(remaining);
+        self.buf.extend_from_slice(&data[..n]);
+        if n < data.len() {
+            Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "synthetic write failure",
+            ))
+        } else {
+            Ok(n)
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 const ENTRIES: u64 = 1 << 21;
 const LIMIT: u64 = 1 << 37;
@@ -178,4 +221,68 @@ fn low_memory_charges_all_entries_before_allowing_another_build() {
     space.release_directory_entries(ENTRIES).unwrap();
     assert_eq!(space.usage().shader_directory_entries.in_use, 0);
     assert!(Directory::build(&mut space).is_ok());
+}
+
+#[test]
+fn write_to_is_byte_identical_to_serialize_for_holes_and_aliases() {
+    // Build a layout with two backed pages (one alias) and a hole in between.
+    let mut space = AddressSpace::new();
+    let mapped = 1_u64 << 32;
+    let alias = mapped + 2 * PAGE_SIZE; // one hole between mapped and alias
+    for base in [mapped, alias] {
+        space.reserve(base..base + PAGE_SIZE).unwrap();
+    }
+    let physical = space.allocate_physical(1).unwrap();
+    space.map(mapped, &physical).unwrap();
+    space.alias(alias, mapped, PAGE_SIZE).unwrap();
+
+    let directory = Directory::build(&mut space).unwrap();
+    let via_serialize = directory.serialize();
+    let mut via_write_to = Vec::new();
+    directory.write_to(&mut via_write_to).unwrap();
+
+    assert_eq!(via_write_to, via_serialize);
+}
+
+#[test]
+fn write_to_is_byte_identical_to_serialize_for_full_16_mib_directory() {
+    let mut space = AddressSpace::new();
+    space.reserve(0..PAGE_SIZE).unwrap();
+    space.commit(0..PAGE_SIZE).unwrap();
+    space.reserve(LIMIT - PAGE_SIZE..LIMIT).unwrap();
+    space.commit(LIMIT - PAGE_SIZE..LIMIT).unwrap();
+
+    let directory = Directory::build(&mut space).unwrap();
+    let via_serialize = directory.serialize();
+    let mut via_write_to = Vec::new();
+    directory.write_to(&mut via_write_to).unwrap();
+
+    assert_eq!(via_write_to.len(), 16 * 1024 * 1024);
+    assert_eq!(via_write_to, via_serialize);
+}
+
+#[test]
+fn write_to_propagates_writer_error_at_chunk_boundary() {
+    // The fixed stack buffer is 4096 bytes; fail exactly at that boundary.
+    let mut space = AddressSpace::new();
+    space.reserve(0..PAGE_SIZE).unwrap();
+    space.commit(0..PAGE_SIZE).unwrap();
+    let directory = Directory::build(&mut space).unwrap();
+
+    let mut writer = FailingWriter::new(4096);
+    let err = directory.write_to(&mut writer).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+}
+
+#[test]
+fn write_to_propagates_writer_error_mid_chunk() {
+    // Fail mid-way through the first chunk (100 bytes in).
+    let mut space = AddressSpace::new();
+    space.reserve(0..PAGE_SIZE).unwrap();
+    space.commit(0..PAGE_SIZE).unwrap();
+    let directory = Directory::build(&mut space).unwrap();
+
+    let mut writer = FailingWriter::new(100);
+    let err = directory.write_to(&mut writer).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
 }

@@ -134,14 +134,41 @@ impl Directory {
         self.report
     }
 
+    /// Streams entries in virtual page order as pairs of little-endian `u32`s:
+    /// `(backing + 1, page base offset)` or `(0, 0)` for a hole.
+    ///
+    /// Uses a fixed 4 KiB stack buffer; each full buffer is flushed before
+    /// the next is filled. Returns the first [`std::io::Error`] encountered.
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        const BUF_SIZE: usize = 4096;
+        let mut buf = [0u8; BUF_SIZE];
+        let mut pos = 0usize;
+
+        for [id, offset] in &self.entries {
+            // Each entry is 8 bytes; BUF_SIZE is a multiple of 8, so an entry
+            // never straddles a buffer boundary.
+            buf[pos..pos + 4].copy_from_slice(&id.to_le_bytes());
+            buf[pos + 4..pos + 8].copy_from_slice(&offset.to_le_bytes());
+            pos += 8;
+            if pos == BUF_SIZE {
+                w.write_all(&buf)?;
+                pos = 0;
+            }
+        }
+        if pos > 0 {
+            w.write_all(&buf[..pos])?;
+        }
+        Ok(())
+    }
+
     /// Writes entries in virtual page order as pairs of little-endian `u32`s:
     /// `(backing + 1, page base offset)` or `(0, 0)` for a hole.
+    ///
+    /// Equivalent to `write_to` into a `Vec<u8>`.
     pub fn serialize(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.entries.len() * 8);
-        for [id, offset] in &self.entries {
-            bytes.extend_from_slice(&id.to_le_bytes());
-            bytes.extend_from_slice(&offset.to_le_bytes());
-        }
+        self.write_to(&mut bytes)
+            .expect("Vec<u8> write is infallible");
         bytes
     }
 }
