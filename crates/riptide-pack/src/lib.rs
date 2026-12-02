@@ -34,7 +34,10 @@
 //! the caller must supply their canonical encoding.
 
 pub mod cache;
+pub mod census;
+pub mod report;
 pub use cache::TranslationCache;
+pub use census::{Census, CensusError};
 
 use std::{
     cmp::Ordering,

@@ -1,0 +1,227 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use riptide_pack::{
+    Census, CensusError, Pack, PipelineKey, Stage,
+    report::{MissReason, PipelineOutcome, StageMiss, build_pack},
+};
+
+const FIXTURE: &str = include_str!("fixtures/pack-build.census");
+const VERTEX_HASH: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("pack-build-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn blobs(&self) -> PathBuf {
+        let path = self.0.join("blobs");
+        fs::create_dir(&path).unwrap();
+        for (digit, blob) in [
+            ("1", b"DXIL-vs".as_slice()),
+            ("2", b"DXIL-cs".as_slice()),
+            ("4", b"DXIL-ms".as_slice()),
+            ("5", b"".as_slice()),
+        ] {
+            fs::write(path.join(digit.repeat(64)), blob).unwrap();
+        }
+        path
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn census_parses_the_fixture_and_names_invalid_lines() {
+    Census::parse(FIXTURE).unwrap();
+
+    let valid = format!("pipeline draw graphics\r\nstage VS {VERTEX_HASH} -\r\n");
+    for (input, expected) in [
+        (
+            "pipeline draw".to_owned(),
+            CensusError::MalformedLine { line: 1 },
+        ),
+        (
+            format!("pipeline draw graphics\nstage FS {VERTEX_HASH} -"),
+            CensusError::UnknownStage {
+                line: 2,
+                stage: "FS".to_owned(),
+            },
+        ),
+        (
+            format!("{valid}pipeline draw compute"),
+            CensusError::DuplicatePipelineId {
+                line: 3,
+                id: "draw".to_owned(),
+            },
+        ),
+        (
+            "pipeline draw graphics\nstage VS 123 -".to_owned(),
+            CensusError::BadHash { line: 2 },
+        ),
+        (
+            format!("{valid}stage VS {VERTEX_HASH} -"),
+            CensusError::DuplicateStage {
+                line: 3,
+                stage: Stage::Vs,
+            },
+        ),
+        (
+            format!("pipeline draw graphics\nstage VS {VERTEX_HASH} az"),
+            CensusError::BadFlags { line: 2 },
+        ),
+        (
+            "pipeline draw graphics\n# no stage rows".to_owned(),
+            CensusError::EmptyPipeline {
+                line: 1,
+                id: "draw".to_owned(),
+            },
+        ),
+    ] {
+        assert_eq!(Census::parse(&input).unwrap_err(), expected, "{input}");
+    }
+}
+
+#[test]
+fn pack_build_is_deterministic_and_reports_each_pipeline_and_stage() {
+    let dir = TestDir::new("library");
+    let blobs = dir.blobs();
+    let first_path = dir.0.join("first.hsh");
+    let second_path = dir.0.join("second.hsh");
+    let first = build_pack(&Census::parse(FIXTURE).unwrap(), &blobs, &first_path).unwrap();
+    let second = build_pack(&Census::parse(FIXTURE).unwrap(), &blobs, &second_path).unwrap();
+    let bytes = fs::read(first_path).unwrap();
+    assert_eq!(bytes, fs::read(second_path).unwrap());
+    assert_eq!(first.root_hash, second.root_hash);
+    assert_eq!(
+        first.render_without_timing(),
+        second.render_without_timing()
+    );
+    assert_eq!(first.pack_size_bytes, bytes.len());
+    let mut pack = Pack::parse(&bytes).unwrap();
+    assert_eq!(first.root_hash, pack.root_hash());
+    let vertex = PipelineKey::derive(Stage::Vs, &[0x11; 32], &[0xaa, 0x00]);
+    assert_eq!(pack.resolve(vertex).unwrap(), b"DXIL-vs");
+
+    let miss = |stage, reason| PipelineOutcome::Miss {
+        reasons: vec![StageMiss { stage, reason }],
+    };
+    let expected = [
+        ("dispatch", PipelineOutcome::Hit),
+        ("dispatch_alias", PipelineOutcome::Hit),
+        ("draw", miss(Stage::Ps, MissReason::BlobMissing)),
+        ("empty", miss(Stage::Cs, MissReason::EmptyBlob)),
+        ("hull", miss(Stage::Hs, MissReason::UnsupportedStage)),
+        ("mesh", miss(Stage::As, MissReason::UnsupportedStage)),
+    ];
+    assert_eq!(
+        first
+            .pipelines
+            .iter()
+            .map(|row| (row.id.as_str(), &row.outcome))
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|(id, outcome)| (*id, outcome))
+            .collect::<Vec<_>>()
+    );
+    for pipeline in &first.pipelines {
+        for &key in &pipeline.keys {
+            let missed = match &pipeline.outcome {
+                PipelineOutcome::Hit => false,
+                PipelineOutcome::Miss { reasons } => {
+                    reasons.iter().any(|miss| miss.stage == key.stage)
+                }
+            };
+            assert_eq!(
+                pack.resolve(key).is_err(),
+                missed,
+                "{} {key:?}",
+                pipeline.id
+            );
+        }
+    }
+    for stage in Stage::ALL {
+        let row = first.coverage.get(stage);
+        let expected = match stage {
+            Stage::Vs => (1, 2, 0),
+            Stage::Ps | Stage::Hs | Stage::As => (0, 0, 1),
+            Stage::Cs => (1, 2, 1),
+            Stage::Ms => (1, 1, 0),
+            Stage::Gs | Stage::Ds => (0, 0, 0),
+        };
+        assert_eq!((row.entries, row.hits, row.misses), expected, "{stage:?}");
+    }
+    let report = first.render_without_timing();
+    assert!(report.contains("GS 0 0 0 no entries"));
+    assert!(report.contains("DS 0 0 0 no entries"));
+    assert!(report.contains("HS 0 0 1 no entries"));
+    assert!(report.contains("draw graphics Miss PS:BlobMissing"));
+}
+
+#[test]
+fn cli_writes_the_pack_and_report_on_misses_but_fails_on_invalid_input() {
+    let dir = TestDir::new("cli");
+    let blobs = dir.blobs();
+    let census = dir.0.join("input.census");
+    let pack_path = dir.0.join("output.hsh");
+    let report_path = dir.0.join("report.txt");
+    fs::write(&census, FIXTURE).unwrap();
+    let build = |out: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pack-build"));
+        cmd.arg("--census")
+            .arg(&census)
+            .arg("--blobs")
+            .arg(&blobs)
+            .arg("--out")
+            .arg(out);
+        cmd
+    };
+    let result = build(&pack_path)
+        .arg("--report")
+        .arg(&report_path)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert!(result.stdout.is_empty());
+    let report = fs::read_to_string(report_path).unwrap();
+    assert!(report.contains("dispatch compute Hit"));
+    assert!(report.contains("mesh mesh Miss AS:UnsupportedStage"));
+    assert!(report.contains("load time ns: "));
+    let bytes = fs::read(&pack_path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    assert!(report.contains(blake3::Hash::from_bytes(pack.root_hash()).to_hex().as_str()));
+
+    let stdout_path = dir.0.join("stdout.hsh");
+    let result = build(&stdout_path).output().unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("PS:BlobMissing")
+    );
+    assert_eq!(bytes, fs::read(stdout_path).unwrap());
+
+    fs::write(&census, "pipeline broken compute\nstage CS bad -").unwrap();
+    let invalid_path = dir.0.join("invalid.hsh");
+    let result = build(&invalid_path).output().unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("line 2: bad source hash")
+    );
+    assert!(!invalid_path.exists());
+}
