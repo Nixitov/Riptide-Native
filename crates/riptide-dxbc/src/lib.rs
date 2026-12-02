@@ -4,6 +4,8 @@
 //! parser reads the 16-byte DXBC digest but does not verify the checksum.
 #![forbid(unsafe_code)]
 
+pub mod scan;
+
 use std::fmt;
 use std::ops::Range;
 
