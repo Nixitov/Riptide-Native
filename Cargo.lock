@@ -214,6 +214,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "riptide-render"
+version = "0.0.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
