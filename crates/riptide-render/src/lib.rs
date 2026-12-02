@@ -3,6 +3,7 @@
 pub mod barrier;
 pub mod indirect;
 pub mod indirect_exec;
+pub mod present_stats;
 pub mod pso;
 
 #[cfg(any(windows, test))]
