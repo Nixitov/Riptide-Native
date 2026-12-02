@@ -29,6 +29,25 @@ so in `NEXT.md`; never launch the title while another session holds the measurem
 lock (`C:\Users\Nix\Desktop\play-riptide.ps1` and the tools in `public-v082\tools`
 document it).
 
+## Linux (Proton) local runs
+
+Install the repository's Rust toolchain, the `x86_64-pc-windows-gnu` Rust target,
+a MinGW-w64 cross linker, and Proton Experimental. The script uses Bash, GNU
+coreutils, `setsid`, `pgrep`, and Bubblewrap (`bwrap`). Headless runs also need
+Xvfb, `xvfb-run`, and `xauth`. If you cannot use Bubblewrap, pass `--no-sandbox`.
+Use a dedicated Wine prefix with `G:` and `T:` free and `Z:` mapped to `/`. The
+script initializes a new prefix if needed. Give each run a new cache directory
+outside the checkout.
+
+```bash
+tools/run-bounded-proton.sh --exe "$TITLE_DIR/game_scarlett_master.exe" \
+    --prefix "$HOME/.local/share/riptide/proton-prefix" \
+    --cache "$HOME/.cache/riptide/run-1" --real-device --headless
+```
+
+Run only one title instance at a time. Label these results **local Proton**.
+They do not count as the gated run in [PROCESS.md](PROCESS.md).
+
 ## Picking a task
 
 1. Read `NEXT.md`, `PROCESS.md` and `docs/STATUS.md`.
