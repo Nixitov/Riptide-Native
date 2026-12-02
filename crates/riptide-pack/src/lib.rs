@@ -33,6 +33,9 @@
 //! `u64`. If flags contain a pipeline descriptor, defines, or a build version,
 //! the caller must supply their canonical encoding.
 
+pub mod cache;
+pub use cache::TranslationCache;
+
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, btree_map::Entry},
