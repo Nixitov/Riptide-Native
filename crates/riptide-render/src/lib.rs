@@ -1,6 +1,7 @@
 //! Host D3D12 rendering and presentation.
 
 pub mod barrier;
+pub mod compare;
 pub mod indirect;
 pub mod indirect_exec;
 pub mod present_stats;
