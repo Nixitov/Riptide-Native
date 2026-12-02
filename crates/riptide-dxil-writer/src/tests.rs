@@ -236,3 +236,53 @@ fn bench_write() {
         );
     }
 }
+
+// --- Finding 3: a function with body=true but no blocks panics at lib.rs:753 ---
+
+/// Build a module with a body function that has no blocks (the random-input
+/// reproducer for finding 3 of issue #181).
+fn module_with_empty_function() -> Module {
+    let mut m = Module::default();
+    let void = m.void();
+    let fty = m.func_ty(void, vec![]);
+    // body: true but we never call new_block(), so self.blocks is empty.
+    m.function("empty_body", fty, None, true);
+    m
+}
+
+#[test]
+fn try_write_rejects_empty_function() {
+    let m = module_with_empty_function();
+    let err = m.try_write(Target::host()).unwrap_err();
+    assert!(
+        matches!(err, WriteError::EmptyFunction { .. }),
+        "expected EmptyFunction, got {err:?}"
+    );
+    if let WriteError::EmptyFunction { name } = err {
+        assert_eq!(name, "empty_body");
+    }
+}
+
+// --- Finding 4: Module::call with a non-function value panics at lib.rs:470 ---
+
+/// Build a module and attempt a call whose target is a constant, not a function;
+/// returns the first error that `try_call` produces.
+fn bad_call_error() -> WriteError {
+    let mut m = Module::default();
+    let void = m.void();
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+    // A constant is not a V::Func; try_call must reject it.
+    let not_a_func = m.i32(42);
+    m.try_call(b, not_a_func, vec![]).unwrap_err()
+}
+
+#[test]
+fn try_call_rejects_non_function() {
+    let err = bad_call_error();
+    assert!(
+        matches!(err, WriteError::CallTargetNotFunction),
+        "expected CallTargetNotFunction, got {err:?}"
+    );
+}

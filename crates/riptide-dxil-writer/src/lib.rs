@@ -9,6 +9,33 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::fmt;
+
+/// An error returned by [`Module::try_write`] or [`Module::try_call`] when the
+/// module contains IR the writer cannot serialise.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WriteError {
+    /// A function that was declared with a body has no basic blocks. Every
+    /// body function must have at least one block.
+    EmptyFunction { name: String },
+    /// [`Module::try_call`] was given a value that is not a [`V::Func`].
+    CallTargetNotFunction,
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyFunction { name } => {
+                write!(f, "function `{name}` has a body but no basic blocks")
+            }
+            Self::CallTargetNotFunction => {
+                write!(f, "call target is not a function value")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WriteError {}
 
 /// Target strings to write verbatim in the module block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,14 +492,27 @@ impl Module {
         let ty = self.type_of(aggregate);
         self.push(block, ty, Op::InsertValue(aggregate, value, indices))
     }
+    /// Call function `f` with `args` in `block`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `f` is not a [`V::Func`] value. Use [`Module::try_call`]
+    /// for a fallible version that returns [`WriteError::CallTargetNotFunction`].
     pub fn call(&mut self, block: usize, f: V, args: Vec<V>) -> V {
+        self.try_call(block, f, args)
+            .expect("call of a non-function")
+    }
+
+    /// Fallible call instruction: returns [`WriteError::CallTargetNotFunction`]
+    /// when `f` is not a [`V::Func`] value.
+    pub fn try_call(&mut self, block: usize, f: V, args: Vec<V>) -> Result<V, WriteError> {
         let V::Func(i) = f else {
-            panic!("call of a non-function")
+            return Err(WriteError::CallTargetNotFunction);
         };
         let TypeDef::Func(ret, _) = self.types[self.funcs[i as usize].ty.0 as usize] else {
             unreachable!()
         };
-        self.push(block, ret, Op::Call(i, args))
+        Ok(self.push(block, ret, Op::Call(i, args)))
     }
     /// A phi at the top of `block`; incoming values come with [`Module::set_phi`].
     pub fn phi(&mut self, block: usize, ty: Ty) -> V {
@@ -609,7 +649,33 @@ impl Module {
     /// Build the entry block first and terminate each reachable block. Pass
     /// only handles from this module; only phi operands can refer to later
     /// instructions in the serialized block order.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a body function with no blocks ([`WriteError::EmptyFunction`]).
+    /// Use [`Module::try_write`] for a fallible version.
     pub fn write(&self, target: Target<'_>) -> Vec<u8> {
+        self.try_write(target).expect("module is not writable")
+    }
+
+    /// Fallible write: returns a named [`WriteError`] instead of panicking
+    /// when the module contains IR the writer cannot serialise.
+    ///
+    /// Current error cases:
+    /// - [`WriteError::EmptyFunction`]: a body function has no basic blocks.
+    pub fn try_write(&self, target: Target<'_>) -> Result<Vec<u8>, WriteError> {
+        // Validate before writing: catch cases that would panic mid-write.
+        for f in &self.funcs {
+            if f.body && self.blocks.is_empty() {
+                return Err(WriteError::EmptyFunction {
+                    name: f.name.clone(),
+                });
+            }
+        }
+        Ok(self.write_unchecked(target))
+    }
+
+    fn write_unchecked(&self, target: Target<'_>) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         // The first block header starts with 21 0C: ENTER_SUBBLOCK (2 bits),
