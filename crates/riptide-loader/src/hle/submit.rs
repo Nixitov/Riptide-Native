@@ -114,7 +114,7 @@ pub(crate) struct Recorder<L = fn(&str)> {
 }
 
 impl<L: Fn(&str)> Recorder<L> {
-    fn new(log: L) -> Self {
+    pub(crate) fn new(log: L) -> Self {
         Self {
             lists: Mutex::default(),
             tags: Mutex::default(),
