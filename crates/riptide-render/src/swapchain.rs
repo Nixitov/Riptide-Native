@@ -3,18 +3,22 @@ use std::cell::OnceCell;
 use std::ffi::c_void;
 use std::ptr::{NonNull, null, null_mut};
 use std::time::Instant;
+use thiserror::Error;
 use windows_sys::Win32::Foundation::{E_INVALIDARG, E_POINTER, HWND};
 use windows_sys::core::{GUID, HRESULT, IID_IUnknown};
 
 const IID_IDXGI_FACTORY2: GUID = GUID::from_u128(0x50c83a1c_e072_4c48_87b0_3630fa36a6d0);
 const IID_IDXGI_SWAPCHAIN3: GUID = GUID::from_u128(0x94d99bdb_f1f8_4ab0_b236_7da0170edab1);
 const IID_ID3D12_RESOURCE: GUID = GUID::from_u128(0x696442be_a72e_4059_bc79_5b5c98040fad);
+const DXGI_ERROR_DEVICE_REMOVED: HRESULT = 0x887a_0005_u32 as HRESULT;
+const DXGI_ERROR_DEVICE_RESET: HRESULT = 0x887a_0007_u32 as HRESULT;
 
 // Host COM slots in the order declared by dxgi1_2.h, dxgi1_4.h and d3d12.h.
 mod pc {
     pub const QUERY_INTERFACE: usize = 0;
     pub const RELEASE: usize = 2;
     pub const GET_DEVICE: usize = 7; // ID3D12DeviceChild
+    pub const GET_DEVICE_REMOVED_REASON: usize = 37; // ID3D12Device
     pub const MAKE_WINDOW_ASSOCIATION: usize = 8; // IDXGIFactory
     pub const CREATE_SWAPCHAIN_FOR_HWND: usize = 15; // IDXGIFactory2
     pub const PRESENT: usize = 8; // IDXGISwapChain
@@ -129,10 +133,44 @@ pub struct PresentResult {
     pub frame: Option<PresentFrame>,
 }
 
+/// A failed host `Present`.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PresentError {
+    /// DXGI reported removal or reset. The device supplies a separate reason.
+    #[error("Present failed ({present_hr:#010x}); device removal reason: {reason_hr:#010x}")]
+    DeviceRemoved {
+        /// The original DXGI `Present` HRESULT.
+        present_hr: HRESULT,
+        /// The HRESULT from `ID3D12Device::GetDeviceRemovedReason`.
+        reason_hr: HRESULT,
+    },
+    /// Any other failure, with its original HRESULT.
+    #[error("Present failed ({0:#010x})")]
+    Other(HRESULT),
+}
+
+impl PresentError {
+    /// Returns the original DXGI `Present` HRESULT.
+    pub fn present_hr(&self) -> HRESULT {
+        match *self {
+            Self::DeviceRemoved { present_hr, .. } | Self::Other(present_hr) => present_hr,
+        }
+    }
+
+    /// Returns the removal reason for device removal or reset.
+    pub fn reason_hr(&self) -> Option<HRESULT> {
+        match *self {
+            Self::DeviceRemoved { reason_hr, .. } => Some(reason_hr),
+            Self::Other(_) => None,
+        }
+    }
+}
+
 /// An IDXGISwapChain3 for one HWND and one direct D3D12 queue.
 pub struct Swapchain {
     buffers: Vec<OnceCell<BackBuffer>>, // Drop these references before the chain.
     chain: ComPtr,
+    device: *mut c_void, // Borrowed ID3D12Device; see `new`'s safety contract.
     pacing: FramePacing,
 }
 
@@ -216,6 +254,7 @@ impl Swapchain {
         Ok(Self {
             buffers: (0..desc.buffer_count).map(|_| OnceCell::new()).collect(),
             chain: chain1.query(&IID_IDXGI_SWAPCHAIN3)?,
+            device,
             pacing: FramePacing::default(),
         })
     }
@@ -246,13 +285,32 @@ impl Swapchain {
 
     /// Calls DXGI `Present` with the interval in vertical blanks and the
     /// supplied DXGI_PRESENT flags. This reports submission, not scanout.
-    pub fn present(&mut self, sync_interval: u32, flags: u32) -> Result<PresentResult, HRESULT> {
+    /// On device removal or reset, the error also reports the device's reason.
+    pub fn present(
+        &mut self,
+        sync_interval: u32,
+        flags: u32,
+    ) -> Result<PresentResult, PresentError> {
         type Present = unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT;
+        type GetDeviceRemovedReason = unsafe extern "system" fn(*mut c_void) -> HRESULT;
         let chain = self.chain.as_raw();
         // SAFETY: IDXGISwapChain3 includes IDXGISwapChain::Present.
-        let status = check(unsafe {
-            host_method::<Present>(chain, pc::PRESENT)(chain, sync_interval, flags)
-        })?;
+        let status =
+            unsafe { host_method::<Present>(chain, pc::PRESENT)(chain, sync_interval, flags) };
+        if matches!(status, DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET) {
+            // SAFETY: the constructor requires a live ID3D12Device for the
+            // lifetime of the swapchain.
+            let reason_hr = unsafe {
+                host_method::<GetDeviceRemovedReason>(self.device, pc::GET_DEVICE_REMOVED_REASON)(
+                    self.device,
+                )
+            };
+            return Err(PresentError::DeviceRemoved {
+                present_hr: status,
+                reason_hr,
+            });
+        }
+        let status = check(status).map_err(PresentError::Other)?;
         let frame = self
             .pacing
             .record(status, sync_interval, flags, Instant::now());

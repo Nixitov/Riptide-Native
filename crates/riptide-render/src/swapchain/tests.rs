@@ -1,6 +1,7 @@
 use super::*;
+use std::cell::Cell;
 use std::mem::ManuallyDrop;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, S_OK, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, S_OK, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, IsWindowVisible, WS_OVERLAPPEDWINDOW,
@@ -20,6 +21,122 @@ const GET_PARENT: usize = 6; // IDXGIObject
 const GET_DESC1: usize = 18; // IDXGISwapChain1
 const D3D_FEATURE_LEVEL_12_0: u32 = 0xc000;
 const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+
+#[repr(C)]
+struct FakeCom {
+    vtable: *const usize,
+    status: Cell<HRESULT>,
+    reason_queries: Cell<u32>,
+}
+
+unsafe extern "system" fn fake_present(
+    chain: *mut c_void,
+    _sync_interval: u32,
+    _flags: u32,
+) -> HRESULT {
+    // SAFETY: the test supplies a live FakeCom as the swapchain.
+    unsafe { &*chain.cast::<FakeCom>() }.status.get()
+}
+
+unsafe extern "system" fn fake_get_device_removed_reason(device: *mut c_void) -> HRESULT {
+    // SAFETY: the test supplies a live FakeCom as the device.
+    let device = unsafe { &*device.cast::<FakeCom>() };
+    device.reason_queries.set(device.reason_queries.get() + 1);
+    device.status.get()
+}
+
+unsafe extern "system" fn fake_release(_object: *mut c_void) -> u32 {
+    0 // The fixture owns the fake objects on the stack.
+}
+
+fn with_fake_swapchain(reason: HRESULT, test: impl FnOnce(&mut Swapchain, &FakeCom, &FakeCom)) {
+    let mut chain_vtable = [0; 9];
+    chain_vtable[2] = fake_release as *const () as usize;
+    chain_vtable[8] = fake_present as *const () as usize;
+    let chain = FakeCom {
+        vtable: chain_vtable.as_ptr(),
+        status: Cell::new(S_OK),
+        reason_queries: Cell::new(0),
+    };
+    let mut device_vtable = [0; 38];
+    device_vtable[37] = fake_get_device_removed_reason as *const () as usize;
+    let device = FakeCom {
+        vtable: device_vtable.as_ptr(),
+        status: Cell::new(reason),
+        reason_queries: Cell::new(0),
+    };
+    let mut swapchain = Swapchain {
+        buffers: Vec::new(),
+        chain: ComPtr(NonNull::from(&chain).cast()),
+        device: NonNull::from(&device).cast().as_ptr(),
+        pacing: FramePacing::default(),
+    };
+    test(&mut swapchain, &chain, &device);
+}
+
+fn assert_device_failure(present_hr: HRESULT, reason_hr: HRESULT) {
+    with_fake_swapchain(reason_hr, |swapchain, chain, device| {
+        let first = swapchain.present(1, 0).unwrap().frame.unwrap();
+        assert_eq!(device.reason_queries.get(), 0);
+
+        chain.status.set(present_hr);
+        let error = swapchain.present(1, 0).unwrap_err();
+        assert_eq!(
+            error,
+            PresentError::DeviceRemoved {
+                present_hr,
+                reason_hr
+            }
+        );
+        assert_eq!(error.present_hr(), present_hr);
+        assert_eq!(error.reason_hr(), Some(reason_hr));
+        assert_eq!(device.reason_queries.get(), 1);
+
+        chain.status.set(S_OK);
+        let next = swapchain.present(1, 0).unwrap().frame.unwrap();
+        assert_eq!(next.origin_token, first.origin_token + 1);
+        assert_eq!(device.reason_queries.get(), 1);
+    });
+}
+
+#[test]
+fn removed_present_queries_device_once() {
+    assert_device_failure(0x887a_0005_u32 as HRESULT, 0x887a_0006_u32 as HRESULT);
+}
+
+#[test]
+fn reset_present_queries_device_once() {
+    assert_device_failure(0x887a_0007_u32 as HRESULT, S_OK);
+}
+
+#[test]
+fn success_occlusion_and_other_failure_do_not_query_device() {
+    const DXGI_STATUS_OCCLUDED: HRESULT = 0x087a_0001;
+    with_fake_swapchain(E_FAIL, |swapchain, chain, device| {
+        let first = swapchain.present(1, 0).unwrap();
+        assert_eq!(first.status, S_OK);
+        let first = first.frame.unwrap();
+        assert_eq!(device.reason_queries.get(), 0);
+
+        chain.status.set(DXGI_STATUS_OCCLUDED);
+        let occluded = swapchain.present(1, 0).unwrap();
+        assert_eq!(occluded.status, DXGI_STATUS_OCCLUDED);
+        assert_eq!(occluded.frame, None);
+        assert_eq!(device.reason_queries.get(), 0);
+
+        chain.status.set(E_FAIL);
+        let error = swapchain.present(1, 0).unwrap_err();
+        assert_eq!(error, PresentError::Other(E_FAIL));
+        assert_eq!(error.present_hr(), E_FAIL);
+        assert_eq!(error.reason_hr(), None);
+        assert_eq!(device.reason_queries.get(), 0);
+
+        chain.status.set(S_OK);
+        let next = swapchain.present(1, 0).unwrap().frame.unwrap();
+        assert_eq!(next.origin_token, first.origin_token + 1);
+        assert_eq!(device.reason_queries.get(), 0);
+    });
+}
 
 #[repr(C)]
 struct QueueDesc {
@@ -213,7 +330,7 @@ fn gpu_swapchain_present_resize_and_release() {
                 .as_raw()
                 .is_null()
         );
-        let present = must(swapchain.present(1, 0), "Present");
+        let present = swapchain.present(1, 0).unwrap();
         assert_eq!(present.status, S_OK);
         let sample = present.frame.expect("missing accepted present");
         assert_eq!(sample.origin_token, frame);
