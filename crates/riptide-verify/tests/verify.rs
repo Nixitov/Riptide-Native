@@ -1,16 +1,125 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, process::Command};
 
 use riptide_dxbc::{
     Container, ErrorKind,
     psv0::{Psv0, RuntimeVersion},
 };
-use riptide_verify::{DiagnosticKind, verify};
+use riptide_dxil_writer::{Module, Target, Term};
+use riptide_verify::{ArgumentShape, CallClass, CallSite, DiagnosticKind, calls, verify};
 
 const CS: &[u8] = include_bytes!("../../riptide-dxbc/tests/fixtures/cs_6_0.dxbc");
 const VS: &[u8] = include_bytes!("../../riptide-dxbc/tests/fixtures/vs_6_0.dxbc");
 const PS: &[u8] = include_bytes!("../../riptide-dxbc/tests/fixtures/ps_6_0.dxbc");
 const CONTROL_60: &[u8] = include_bytes!("fixtures/control-sm60.bc");
 const CONTROL_65: &[u8] = include_bytes!("fixtures/control-sm65.bc");
+
+#[test]
+fn reports_exact_dxc_call_counts_and_types() {
+    let load = ("dx.op.loadInput.f32", 4, ["i32", "i32", "i32", "i8", "i32"]);
+    let store = (
+        "dx.op.storeOutput.f32",
+        4,
+        ["i32", "i32", "i32", "i8", "float"],
+    );
+    for (bytes, expected) in [(CS, &[][..]), (VS, &[load, store][..]), (PS, &[store][..])] {
+        let report = calls(bytes).unwrap();
+        assert_eq!(report.len(), expected.len());
+        for (site, (symbol, count, types)) in report.iter().zip(expected) {
+            assert_eq!(site.symbol, *symbol);
+            assert_eq!(site.class, CallClass::DxOp);
+            assert_eq!(site.count, *count);
+            let [arguments] = site.arguments.as_slice() else {
+                panic!("expected one argument shape: {site:?}");
+            };
+            assert_eq!(arguments.types, types.as_slice());
+            assert_eq!(arguments.count, *count);
+        }
+    }
+}
+
+#[test]
+fn reports_no_declarations_for_the_writer_control() {
+    let bytes = repack(CONTROL_60, Some(RuntimeVersion::V0));
+    assert!(calls(&bytes).unwrap().is_empty());
+}
+
+#[test]
+fn reports_console_calls_and_unused_declarations() {
+    let mut module = Module::default();
+    let void = module.void();
+    let i32_ty = module.int(32);
+    let main_ty = module.func_ty(void, vec![]);
+    let test_ty = module.func_ty(void, vec![i32_ty, i32_ty, i32_ty]);
+    module.function("unused", test_ty, None, false);
+    let console = module.function("xbox.TestOp", test_ty, None, false);
+    module.function("main", main_ty, None, true);
+    let one = module.i32(1);
+    let two = module.i32(2);
+    let zero = module.i32(0);
+    let block = module.new_block();
+    module.call(block, console, vec![one, two, zero]);
+    module.call(block, console, vec![two, zero, one]);
+    module.terminate(block, Term::Ret);
+    let cs = module.md_str("cs");
+    let six = module.i32(6);
+    let six = module.md_value(six);
+    let zero = module.md_value(zero);
+    let one = module.md_value(one);
+    let model = module.md_node(vec![Some(cs), Some(six), Some(zero)]);
+    module.named_md("dx.shaderModel", vec![model]);
+    let version = module.md_node(vec![Some(one), Some(zero)]);
+    module.named_md("dx.version", vec![version]);
+    module.named_md("dx.valver", vec![version]);
+    let bytes = repack(&module.write(Target::host()), Some(RuntimeVersion::V0));
+
+    assert_eq!(
+        calls(&bytes).unwrap(),
+        [
+            CallSite {
+                symbol: "xbox.TestOp".into(),
+                class: CallClass::Xbox,
+                count: 2,
+                arguments: vec![ArgumentShape {
+                    types: vec!["i32".into(); 3],
+                    count: 2,
+                }],
+            },
+            CallSite {
+                symbol: "unused".into(),
+                class: CallClass::Other,
+                count: 0,
+                arguments: vec![],
+            },
+        ]
+    );
+
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("verify-calls-{}.dxbc", std::process::id()));
+    fs::write(&path, &bytes).unwrap();
+    let binary = env!("CARGO_BIN_EXE_riptide-verify");
+    let default = Command::new(binary).arg(&path).output().unwrap();
+    let with_calls = Command::new(binary)
+        .arg("--calls")
+        .arg(&path)
+        .output()
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(default.status.success());
+    assert!(with_calls.status.success(), "{with_calls:?}");
+    assert!(default.stderr.is_empty());
+    assert!(with_calls.stderr.is_empty());
+    let baseline = format!("{}\n", verify(&bytes).unwrap());
+    assert_eq!(default.stdout, baseline.as_bytes());
+    let extra = std::str::from_utf8(&with_calls.stdout)
+        .unwrap()
+        .strip_prefix(&baseline)
+        .unwrap();
+    assert_eq!(
+        extra,
+        "calls:\n  xbox.TestOp [console]: 2 calls\n    (i32, i32, i32) x2\n  unused: 0 calls\n"
+    );
+    print!("{extra}");
+}
 
 fn repack(bitcode: &[u8], psv_version: Option<RuntimeVersion>) -> Vec<u8> {
     let template = Container::parse(CS).unwrap();
@@ -273,6 +382,7 @@ fn reports_independent_errors_together() {
     set_word(&mut bytes, base + 4, 1);
     bytes[base + 8] = b'!';
     bytes.push(0);
+    assert_eq!(calls(&bytes).unwrap_err(), verify(&bytes).unwrap_err());
     assert_eq!(
         kinds(&bytes),
         [

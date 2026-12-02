@@ -2,8 +2,11 @@
 
 #![forbid(unsafe_code)]
 
+mod call_sites;
+
 use std::fmt;
 
+pub use call_sites::{ArgumentShape, CallClass, CallSite, calls, verify_with_calls};
 use riptide_dxbc::{Container as Dxbc, ErrorKind, psv0::RuntimeVersion};
 use riptide_dxil::{ConstKind, MdDef, Module, TyId, TypeDef};
 
@@ -106,6 +109,10 @@ impl fmt::Display for Diagnostic {
 /// Independent problems are reported together. If a structure cannot be read
 /// safely, checks that depend on it are skipped.
 pub fn verify(bytes: &[u8]) -> Result<Report, Vec<Diagnostic>> {
+    verify_module(bytes).map(|(report, _)| report)
+}
+
+fn verify_module(bytes: &[u8]) -> Result<(Report, Module), Vec<Diagnostic>> {
     use DiagnosticKind::*;
 
     let mut errors = Vec::new();
@@ -174,7 +181,7 @@ pub fn verify(bytes: &[u8]) -> Result<Report, Vec<Diagnostic>> {
             None
         }
     };
-    if let Some(module) = &module
+    if let Some((module, _)) = &module
         && let Some(model) = &module.shader_model
         && model.stage == "cs"
         && !parts.iter().any(|part| part.fourcc == *b"PSV0")
@@ -198,7 +205,7 @@ pub fn verify(bytes: &[u8]) -> Result<Report, Vec<Diagnostic>> {
         let size = word(payload, 0);
         let expected = module
             .as_ref()
-            .and_then(|m| m.validator_version)
+            .and_then(|(summary, _)| summary.validator_version)
             .map(|(major, minor)| {
                 (
                     (major, minor),
@@ -235,28 +242,31 @@ pub fn verify(bytes: &[u8]) -> Result<Report, Vec<Diagnostic>> {
     // A good layout guarantees enough bytes for the checksum. A missing
     // module always produces a diagnostic in read_program or above.
     match (module, checksum) {
-        (Some(module), Some(checksum)) if errors.is_empty() => Ok(Report {
-            size: bytes.len(),
-            parts: parts
-                .into_iter()
-                .map(|part| PartReport {
-                    fourcc: part.fourcc,
-                    offset: part.header_offset,
-                    size: part.data_range.len(),
-                    contains_bitcode: bytes[part.data_range]
-                        .windows(BITCODE_MAGIC.len())
-                        .any(|window| window == BITCODE_MAGIC),
-                    standard_compute_part: standard_compute_part(part.fourcc),
-                })
-                .collect(),
-            module,
-            checksum,
-        }),
+        (Some((module, parsed)), Some(checksum)) if errors.is_empty() => Ok((
+            Report {
+                size: bytes.len(),
+                parts: parts
+                    .into_iter()
+                    .map(|part| PartReport {
+                        fourcc: part.fourcc,
+                        offset: part.header_offset,
+                        size: part.data_range.len(),
+                        contains_bitcode: bytes[part.data_range]
+                            .windows(BITCODE_MAGIC.len())
+                            .any(|window| window == BITCODE_MAGIC),
+                        standard_compute_part: standard_compute_part(part.fourcc),
+                    })
+                    .collect(),
+                module,
+                checksum,
+            },
+            parsed,
+        )),
         _ => Err(errors),
     }
 }
 
-fn read_program(program: &[u8], errors: &mut Vec<Diagnostic>) -> Option<ModuleSummary> {
+fn read_program(program: &[u8], errors: &mut Vec<Diagnostic>) -> Option<(ModuleSummary, Module)> {
     use DiagnosticKind::*;
 
     let Some(header) = program.first_chunk::<PROGRAM_HEADER_SIZE>() else {
@@ -370,14 +380,15 @@ fn read_program(program: &[u8], errors: &mut Vec<Diagnostic>) -> Option<ModuleSu
         .iter()
         .filter(|f| f.declaration && f.name.starts_with("xbox."))
         .count();
-    Some(ModuleSummary {
-        triple: (!module.triple.is_empty()).then_some(module.triple),
+    let summary = ModuleSummary {
+        triple: (!module.triple.is_empty()).then(|| module.triple.clone()),
         dxil_version: dxil,
         validator_version,
         shader_model,
         entry_points,
         xbox_declarations,
-    })
+    };
+    Some((summary, module))
 }
 
 fn named<'a>(module: &'a Module, name: &str) -> &'a [u32] {

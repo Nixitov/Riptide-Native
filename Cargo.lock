@@ -267,6 +267,7 @@ version = "0.0.0"
 dependencies = [
  "riptide-dxbc",
  "riptide-dxil",
+ "riptide-dxil-writer",
 ]
 
 [[package]]

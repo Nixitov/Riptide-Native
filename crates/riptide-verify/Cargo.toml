@@ -11,5 +11,8 @@ publish.workspace = true
 riptide-dxbc = { path = "../riptide-dxbc" }
 riptide-dxil = { path = "../riptide-dxil" }
 
+[dev-dependencies]
+riptide-dxil-writer = { path = "../riptide-dxil-writer" }
+
 [lints]
 workspace = true
