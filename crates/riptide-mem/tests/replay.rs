@@ -1,5 +1,5 @@
 use riptide_mem::replay::{Mode, OperationError, Replay, ReplayError};
-use riptide_mem::{MemoryBudget, PageState, Profile};
+use riptide_mem::{MemError, MemoryBudget, PageState, Profile};
 
 const FIXTURE: &str = include_str!("fixtures/xmem.events");
 
@@ -121,4 +121,115 @@ fn models_commit_placeholder_replacement_and_frees() {
     assert_eq!(replay.space().query(0x30000), PageState::Reserved);
     assert_eq!(replay.space().usage().physical_pages.in_use, 0);
     assert_eq!(replay.report().single_page_maps, 0);
+}
+
+// Adapted from withdrawn #244 (commit 42ccf10); replay-specific coverage is
+// not duplicated by #260's AddressSpace conformance tests.
+#[test]
+fn replay_budget_failures_are_named_and_room_is_reused_after_release() {
+    let mut budget = MemoryBudget::low_memory();
+    budget.physical_pages = 1;
+    budget.alias_pages = 0;
+    let mut replay = Replay::new(budget);
+    replay
+        .run(
+            &b"1 0 XMemVirtualAlloc at=0x10000 size=0x20000 kind=0x2000 flags=0\n\
+              2 0 XMemAllocatePhysicalPages pages=80"[..],
+            Mode::Strict,
+        )
+        .unwrap();
+    let before = replay.space().usage();
+    let error = replay
+        .run(&b"3 0 XMemAllocatePhysicalPages pages=96"[..], Mode::Strict)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ReplayError::Operation {
+            error: OperationError::Memory(MemError::BudgetExceeded {
+                resource: riptide_mem::BudgetResource::PhysicalPages,
+                requested: 1,
+                in_use: 1,
+                cap: 1,
+            }),
+            ..
+        }
+    ));
+    assert_eq!(replay.space().usage(), before);
+    replay
+        .run(
+            &b"4 0 XMemMapPhysicalPages address=0x10000 n=1 pages=80"[..],
+            Mode::Strict,
+        )
+        .unwrap();
+    let before_map = replay.space().usage();
+    let error = replay
+        .run(
+            &b"5 0 XMemMapPhysicalPages address=0x20000 n=1 pages=80"[..],
+            Mode::Strict,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ReplayError::Operation {
+            error: OperationError::Memory(MemError::BudgetExceeded {
+                resource: riptide_mem::BudgetResource::AliasPages,
+                requested: 1,
+                in_use: 0,
+                cap: 0,
+            }),
+            ..
+        }
+    ));
+    assert_eq!(replay.space().usage(), before_map);
+    assert!(matches!(
+        replay.space().query(0x20000),
+        PageState::Reserved
+    ));
+    replay
+        .run(
+            &b"6 0 XMemMapPhysicalPages address=0x10000 n=1 pages=null\n\
+              7 0 XMemFreePhysicalPages pages=80\n\
+              8 0 XMemAllocatePhysicalPages pages=96"[..],
+            Mode::Strict,
+        )
+        .unwrap();
+    assert_eq!(replay.space().usage().physical_pages.in_use, 1);
+}
+
+#[test]
+fn scatter_budget_failure_keeps_prefix_and_leaves_failing_entry_unchanged() {
+    let mut budget = MemoryBudget::low_memory();
+    budget.alias_pages = 0;
+    let mut replay = Replay::new(budget);
+    replay
+        .run(
+            &b"1 0 XMemVirtualAlloc at=0x10000 size=0x30000 kind=0x2000 flags=0\n\
+              2 0 XMemAllocatePhysicalPages pages=80,96\n\
+              3 0 XMemMapPhysicalPages address=0x10000 n=1 pages=80"[..],
+            Mode::Strict,
+        )
+        .unwrap();
+    let before = replay.space().usage();
+    let error = replay
+        .run(
+            &b"4 0 XMemMapPhysicalPagesScatter n=2 addresses=0x20000,0x30000 pages=96,80"[..],
+            Mode::Strict,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ReplayError::Operation {
+            error: OperationError::Memory(MemError::BudgetExceeded {
+                resource: riptide_mem::BudgetResource::AliasPages,
+                ..
+            }),
+            ..
+        }
+    ));
+    assert!(matches!(
+        replay.space().query(0x20000),
+        PageState::Mapped { .. }
+    ));
+    assert_eq!(replay.space().usage(), before);
+    assert_eq!(replay.space().query(0x30000), PageState::Reserved);
 }
