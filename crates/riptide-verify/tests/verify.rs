@@ -57,6 +57,30 @@ fn sign(bytes: &mut [u8]) {
     bytes[4..20].copy_from_slice(&checksum);
 }
 
+fn with_parts(bytes: &[u8], retain: impl Fn([u8; 4]) -> bool) -> Vec<u8> {
+    let parts = Container::parse_parts(bytes).unwrap();
+    let kept: Vec<_> = parts.iter().filter(|part| retain(part.fourcc)).collect();
+    let table_end = 32 + kept.len() * 4;
+    let mut output = bytes[..32].to_vec();
+    output.resize(table_end, 0);
+    for (index, part) in kept.iter().enumerate() {
+        let offset = output.len();
+        output[32 + index * 4..36 + index * 4].copy_from_slice(&(offset as u32).to_le_bytes());
+        output.extend_from_slice(&part.fourcc);
+        output.extend_from_slice(&(part.data_range.len() as u32).to_le_bytes());
+        output.extend_from_slice(&bytes[part.data_range.clone()]);
+    }
+    let size = output.len() as u32;
+    set_word(&mut output, 24, size);
+    set_word(&mut output, 28, kept.len() as u32);
+    sign(&mut output);
+    output
+}
+
+fn without_psv0(bytes: &[u8]) -> Vec<u8> {
+    with_parts(bytes, |fourcc| fourcc != *b"PSV0")
+}
+
 fn stale_size_too_large() -> Vec<u8> {
     // Keep the DXC template's old word after replacing it with the shorter writer bitcode.
     let mut bytes = repack(CONTROL_60, Some(RuntimeVersion::V0));
@@ -160,6 +184,49 @@ fn fixtures_and_rebuilt_control_verify_clean() {
             .collect();
         assert_eq!(bitcode, [*b"STAT", *b"DXIL"]);
     }
+}
+
+#[test]
+fn missing_psv0_is_an_error_only_for_compute_dxil() {
+    for (bytes, stage) in [(CS, "cs"), (VS, "vs"), (PS, "ps")] {
+        let missing = without_psv0(bytes);
+        let result = verify(&missing);
+        if stage == "cs" {
+            let errors = result.unwrap_err();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].kind, DiagnosticKind::Psv0Missing);
+            assert!(errors[0].message.contains("cs"));
+            assert!(errors[0].message.contains("DXIL"));
+            assert!(errors[0].message.contains("STAT"));
+        } else {
+            let report = result.unwrap();
+            assert_eq!(report.module.shader_model.unwrap().stage, stage);
+        }
+    }
+    let without_dxil = with_parts(CS, |fourcc| fourcc != *b"DXIL");
+    let errors = verify(&without_dxil).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| { error.kind == DiagnosticKind::Container(ErrorKind::MissingDxil) })
+    );
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.kind != DiagnosticKind::Psv0Missing)
+    );
+}
+
+#[test]
+fn stat_only_and_hash_only_compute_containers_still_need_psv0() {
+    for optional_part in [*b"STAT", *b"HASH"] {
+        let bytes = with_parts(CS, |fourcc| fourcc == *b"DXIL" || fourcc == optional_part);
+        let errors = verify(&bytes).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, DiagnosticKind::Psv0Missing);
+        assert!(errors[0].message.contains("DXIL"));
+    }
+    assert!(verify(CS).is_ok());
 }
 
 #[test]
@@ -271,6 +338,17 @@ fn write_dxv_inputs() {
         ("stale-size-too-large", stale_size_too_large()),
         ("stale-size-too-small", stale_size_too_small()),
         ("stale-psv0", stale_psv0()),
+        ("cs-no-psv0", without_psv0(CS)),
+        ("vs-no-psv0", without_psv0(VS)),
+        ("ps-no-psv0", without_psv0(PS)),
+        (
+            "dxil-stat-only",
+            with_parts(CS, |fourcc| fourcc == *b"DXIL" || fourcc == *b"STAT"),
+        ),
+        (
+            "dxil-hash-only",
+            with_parts(CS, |fourcc| fourcc == *b"DXIL" || fourcc == *b"HASH"),
+        ),
     ] {
         fs::write(dir.join(format!("{name}.dxbc")), bytes).unwrap();
     }

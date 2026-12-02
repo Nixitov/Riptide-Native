@@ -9,6 +9,27 @@ module. It does not replace `dxv` or test PSO creation. These tests use syntheti
 shaders only. The `STAT` bitcode marker is a finding, not an error. The verifier
 uses the DXC retail checksum; a different console checksum is not a match.
 
+The corrected host ladder from the #49 PSO investigation is: `DXIL` only ->
+`E_FAIL`; `DXIL + PSV0` -> accepted; `DXIL + PSV0 + STAT/HASH` -> accepted.
+
+The missing-PSV0 test inputs are rebuilt from the three DXC fixture parts with
+the part table, container size, offsets, and retail checksum updated. The
+single-part variants retain `DXIL` plus only the named optional part.
+
+| Test input | Verifier output |
+| --- | --- |
+| DXC `cs_6_0`, with PSV0 | OK: 2060 B, 7 parts, `cs 6.0` |
+| DXC `cs_6_0`, without PSV0 | `Psv0Missing`: compute stage `cs`; parts `SFI0, ISG1, OSG1, STAT, HASH, DXIL` |
+| DXC `vs_6_0`, without PSV0 | OK: 2664 B, 6 parts, `vs 6.0` |
+| DXC `ps_6_0`, without PSV0 | OK: 2408 B, 6 parts, `ps 6.0` |
+| Compute `DXIL + STAT`, no PSV0 | `Psv0Missing`: compute stage `cs`; parts `STAT, DXIL` |
+| Compute `DXIL + HASH`, no PSV0 | `Psv0Missing`: compute stage `cs`; parts `HASH, DXIL` |
+
+`tools/dxil-validate.sh` on the PSV0-less compute fixture reported
+`error: Missing part 'Pipeline State Validation' required by module.`, then
+`Validation failed.` (exit 1). This is additional `dxv` evidence, not an
+independent host test.
+
 ## Reproduce
 
 The test inputs use the existing DXC fixtures and two versions of the

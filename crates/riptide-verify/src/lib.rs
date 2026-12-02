@@ -83,6 +83,7 @@ pub enum DiagnosticKind {
     ShaderModelMetadata,
     ValidatorVersionMetadata,
     PsvRuntimeInfoSize,
+    Psv0Missing,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -155,6 +156,7 @@ pub fn verify(bytes: &[u8]) -> Result<Report, Vec<Diagnostic>> {
     let mut programs = parts.iter().filter(|p| p.fourcc == *b"DXIL");
     let module = match (programs.next(), programs.next()) {
         (Some(program), None) => read_program(&bytes[program.data_range.clone()], &mut errors),
+        // Containers without DXIL are outside the PSV0-missing rule.
         (None, _) => {
             push(
                 &mut errors,
@@ -172,6 +174,25 @@ pub fn verify(bytes: &[u8]) -> Result<Report, Vec<Diagnostic>> {
             None
         }
     };
+    if let Some(module) = &module
+        && let Some(model) = &module.shader_model
+        && model.stage == "cs"
+        && !parts.iter().any(|part| part.fourcc == *b"PSV0")
+    {
+        let part_names = parts
+            .iter()
+            .map(|part| String::from_utf8_lossy(&part.fourcc).into_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        push(
+            &mut errors,
+            Psv0Missing,
+            format!(
+                "The compute stage {} has no PSV0 part; container parts: {part_names}.",
+                model.stage
+            ),
+        );
+    }
     for part in parts.iter().filter(|part| part.fourcc == *b"PSV0") {
         let payload = &bytes[part.data_range.clone()];
         let size = word(payload, 0);
