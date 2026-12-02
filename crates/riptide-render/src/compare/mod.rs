@@ -3,6 +3,7 @@
 pub mod cli;
 
 use blake3::{Hash, Hasher};
+use std::io::Write;
 use thiserror::Error;
 
 const CHANNELS: usize = 4;
@@ -33,6 +34,143 @@ pub enum CompareError {
         a: (usize, usize),
         b: (usize, usize),
     },
+    #[error("image is too large for PNG")]
+    PngTooLarge,
+    #[error("PNG write failed: {0}")]
+    PngWrite(String),
+}
+
+/// Owned row-major RGBA8 pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RgbaImage {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<u8>,
+}
+
+/// Build a visual difference. Changed pixels use the absolute RGB difference
+/// amplified by four (saturating), with alpha forced to 255; unchanged pixels
+/// retain their original RGBA value. Thus highlights are exactly differing pixels.
+pub fn diff_image(a: Image<'_>, b: Image<'_>) -> Result<RgbaImage, CompareError> {
+    compare(a, b)?;
+    let row = a
+        .width
+        .checked_mul(CHANNELS)
+        .ok_or(CompareError::Overflow)?;
+    let size = row.checked_mul(a.height).ok_or(CompareError::Overflow)?;
+    let mut data = Vec::with_capacity(size);
+    let aa = rows(a, row)?;
+    let bb = rows(b, row)?;
+    for (ra, rb) in aa.zip(bb) {
+        let (pixels_a, _) = ra.as_chunks::<4>();
+        let (pixels_b, _) = rb.as_chunks::<4>();
+        for (pa, pb) in pixels_a.iter().zip(pixels_b) {
+            if pa == pb {
+                data.extend_from_slice(pa);
+            } else {
+                data.extend(
+                    pa[..3]
+                        .iter()
+                        .zip(&pb[..3])
+                        .map(|(x, y)| x.abs_diff(*y).saturating_mul(4)),
+                );
+                data.push(255);
+            }
+        }
+    }
+    Ok(RgbaImage {
+        width: a.width,
+        height: a.height,
+        data,
+    })
+}
+
+/// Write a minimal RGBA8 PNG using stored DEFLATE blocks.
+pub fn write_png(image: &RgbaImage, mut writer: impl Write) -> Result<(), CompareError> {
+    if image.width == 0 || image.height == 0 {
+        return Err(CompareError::ZeroSize);
+    }
+    let w = u32::try_from(image.width).map_err(|_| CompareError::PngTooLarge)?;
+    let h = u32::try_from(image.height).map_err(|_| CompareError::PngTooLarge)?;
+    let row = image
+        .width
+        .checked_mul(4)
+        .ok_or(CompareError::PngTooLarge)?;
+    let expected = row
+        .checked_mul(image.height)
+        .ok_or(CompareError::PngTooLarge)?;
+    if image.data.len() != expected {
+        return Err(CompareError::ShortBuffer {
+            len: image.data.len(),
+            min: expected,
+        });
+    }
+    let raw_len = expected
+        .checked_add(image.height)
+        .ok_or(CompareError::PngTooLarge)?;
+    let mut raw = Vec::with_capacity(raw_len);
+    for pixels in image.data.chunks_exact(row) {
+        raw.push(0);
+        raw.extend_from_slice(pixels);
+    }
+    let mut z = vec![0x78, 0x01];
+    let mut offset = 0;
+    while offset < raw.len() {
+        let n = (raw.len() - offset).min(65535);
+        z.push(if offset + n == raw.len() { 1 } else { 0 });
+        z.extend_from_slice(&(n as u16).to_le_bytes());
+        z.extend_from_slice(&(!(n as u16)).to_le_bytes());
+        z.extend_from_slice(&raw[offset..offset + n]);
+        offset += n;
+    }
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+    writer
+        .write_all(b"\x89PNG\r\n\x1a\n")
+        .map_err(|e| CompareError::PngWrite(e.to_string()))?;
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png_chunk(&mut writer, b"IHDR", &ihdr)?;
+    png_chunk(&mut writer, b"IDAT", &z)?;
+    png_chunk(&mut writer, b"IEND", &[])?;
+    Ok(())
+}
+
+fn png_chunk(w: &mut impl Write, kind: &[u8; 4], data: &[u8]) -> Result<(), CompareError> {
+    let len = u32::try_from(data.len()).map_err(|_| CompareError::PngTooLarge)?;
+    w.write_all(&len.to_be_bytes())
+        .and_then(|_| w.write_all(kind))
+        .and_then(|_| w.write_all(data))
+        .map_err(|e| CompareError::PngWrite(e.to_string()))?;
+    let mut crc_data = Vec::with_capacity(4 + data.len());
+    crc_data.extend_from_slice(kind);
+    crc_data.extend_from_slice(data);
+    w.write_all(&crc32(&crc_data).to_be_bytes())
+        .map_err(|e| CompareError::PngWrite(e.to_string()))?;
+    Ok(())
+}
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for chunk in data.chunks(5552) {
+        for byte in chunk {
+            a += u32::from(*byte);
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb88320 & (0_u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
 }
 
 #[derive(Debug, PartialEq)]

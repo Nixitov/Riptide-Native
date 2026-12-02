@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::{fmt, fs};
 
-use super::{Image, compare};
+use super::{Image, compare, diff_image, write_png};
 
 const USAGE: &str = "usage: frame_compare <a.raw> <b.raw> --width W --height H --pitch P \
                      [--pitch-b P2] [--threshold-db T]";
@@ -68,8 +68,13 @@ where
     let b = PathBuf::from(iter.next().ok_or(USAGE)?);
     let (mut width, mut height, mut pitch, mut pitch_b) = (None, None, None, None);
     let mut threshold_db: Option<f64> = None;
+    let mut diff_path: Option<PathBuf> = None;
     while let Some(flag) = iter.next() {
         let value = iter.next().ok_or(USAGE)?;
+        if flag == "--diff" && diff_path.is_none() {
+            diff_path = Some(PathBuf::from(value));
+            continue;
+        }
         let value = value.to_str().ok_or(USAGE)?;
         match flag.to_str() {
             Some("--width") if width.is_none() => width = Some(value.parse().map_err(|_| USAGE)?),
@@ -123,6 +128,17 @@ where
     } else {
         1
     };
+    if code == 1
+        && let Some(path) = diff_path
+    {
+        let image = diff_image(
+            image(&data_a, pitch),
+            image(&data_b, pitch_b.unwrap_or(pitch)),
+        )
+        .map_err(|e| e.to_string())?;
+        let file = fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_png(&image, file).map_err(|e| e.to_string())?;
+    }
     Ok(code)
 }
 

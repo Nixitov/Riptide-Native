@@ -1,4 +1,4 @@
-use riptide_render::compare::{CompareError, Image, compare};
+use riptide_render::compare::{CompareError, Image, compare, diff_image, write_png};
 
 #[test]
 fn exact_match_ignores_padding_and_trailing_bytes() {
@@ -119,4 +119,44 @@ fn malformed_images_and_mismatched_dimensions_are_named_errors() {
             b: (2, 1)
         })
     );
+}
+
+#[test]
+fn diff_image_highlights_changed_pixels_and_writes_png() {
+    let a = [1, 2, 3, 255, 10, 20, 30, 255];
+    let b = [1, 2, 3, 255, 15, 10, 30, 255];
+    let image = |data| Image {
+        width: 2,
+        height: 1,
+        pitch: 8,
+        data,
+    };
+    let diff = diff_image(image(&a), image(&b)).unwrap();
+    assert_eq!(&diff.data[..4], &a[..4]);
+    assert_eq!(&diff.data[4..], &[20, 40, 0, 255]);
+    let mut png = Vec::new();
+    write_png(&diff, &mut png).unwrap();
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    assert!(png.windows(4).any(|w| w == b"IHDR"));
+}
+
+#[test]
+fn identical_diff_keeps_source_pixels() {
+    let a = [4, 5, 6, 7];
+    let diff = diff_image(
+        Image {
+            width: 1,
+            height: 1,
+            pitch: 4,
+            data: &a,
+        },
+        Image {
+            width: 1,
+            height: 1,
+            pitch: 4,
+            data: &a,
+        },
+    )
+    .unwrap();
+    assert_eq!(diff.data, a);
 }
