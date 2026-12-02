@@ -13,9 +13,9 @@ compiled ahead of time, instead of translating every D3D12 call per frame.
 
 > **Status: N0 complete; nothing renders yet.** The title boots with our loader and
 > creates its own host `ID3D12Device`, real queues, fences, allocators, command lists,
-> descriptor heaps and resources. It creates **49 real host compute PSOs** through the
-> shader probe (**48** on the default path), and has **0 draws, 0 binds, 0 presents**.
-> The next wall is the *following* shader's console intrinsics (packed half min/max).
+> descriptor heaps and resources. It creates **49 real host compute PSOs on the default
+> path** — no probe environment — and has **0 draws, 0 binds, 0 presents**. The next
+> wall is the *following* shader's console intrinsics (packed half min/max).
 
 This is **not** a fork of the Riptide translator. It is the successor project the
 translator's measurements argue for. The translator stays where it is; this repository
@@ -110,7 +110,7 @@ flowchart LR
 | **N0** boot with our loader | **done** | real host `ID3D12Device` + direct queue; 581 command lists created/closed |
 | **N1** native page allocator / XMem | **active** | 36,025/36,025 page-directory entries; 13 XMem exports; pool cursor + trace replay |
 | **N2** ring heap placement | **un-parked** | 0x283 pool sub-block cursor, 1,024 callbacks; replay harness; ring placement not complete |
-| **N3** renderer entry + AOT pack | **active** | 49 real host PSOs with the shader probe (48 default); 10 MiB descriptor shadow; byte-equal descriptors; pack + cache + PSO builder |
+| **N3** renderer entry + AOT pack | **active** | 49 real host PSOs on the default path (container rebuilt in the loader); 10 MiB descriptor shadow; byte-equal descriptors; pack + cache + PSO builder |
 | **N4** offline zero-error replay | **prep** | detiling, indirect decode/execute, barrier tracker modules with tests |
 | **N5** live swapchain | **prep** | `riptide-render` host swapchain; ignored GPU test is leak-free; not wired |
 | **N6** polish | **not started** | 1440p internal, RT on, 30-40 fps, 8 GB target |
@@ -121,7 +121,7 @@ Snapshot **2026-12-03**:
 
 | number | value |
 |---|---|
-| real host compute PSOs created | **49** with the shader probe (**48** default) |
+| real host compute PSOs created | **49** (default path, no probe) |
 | draws / binds / presents | **0 / 0 / 0** |
 | tests | **135 loader + 6 reader** |
 | PRs merged since 2026-12-02 | **82** |
