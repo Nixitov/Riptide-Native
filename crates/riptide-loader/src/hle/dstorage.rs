@@ -1,33 +1,36 @@
-//! `XCRDAPI.dll`: the console DirectStorage factory.
-//!
-//! The title calls `DStorageGetFactory` during boot and treats a failed or null
-//! factory as fatal. This module returns a real static COM object with the console's
-//! 16-slot factory table. `QueryInterface`, `AddRef`, `Release` and
-//! `SetStagingBufferSize` behave; every file, status-array and queue method returns a
-//! named failure and is logged, never fabricated. See ADR 0010: this is a boot
-//! instrument, not the streaming layer.
-//!
-//! Behavioural reference: `victory-hle/src/modules/dstorage.rs:38-64, 258-275`.
+//! `XCRDAPI.dll`: the console DirectStorage factory, queues and status arrays.
+//! One worker reads host files and writes CPU memory. Unsupported request kinds
+//! fail by name. The factory ABI follows the reference translator's
+//! `dstorage.rs:38-64, 261-278`.
 
 use std::collections::HashSet;
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::ffi::{c_char, c_void};
+use std::fs::File;
+use std::os::windows::fs::FileExt;
+use std::os::windows::io::FromRawHandle;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, OPEN_EXISTING};
+use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 
+use super::xasync::{E_ABORT, E_PENDING};
 use super::{HleExport, HleModule};
 
 pub const S_OK: i32 = 0;
 pub const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 pub const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
 pub const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
+const E_OUTOFMEMORY: i32 = 0x8007_000e_u32 as i32;
+const END_OF_FILE: i32 = 0x8007_0026_u32 as i32;
+const INVALID_DATA: i32 = 0x8007_000d_u32 as i32;
 const SLOTS: usize = 16;
 
 /// The factory interface the title asks for.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Guid {
     data1: u32,
     data2: u16,
@@ -71,24 +74,68 @@ unsafe impl Sync for VTable {}
 
 static VTABLE: OnceLock<VTable> = OnceLock::new();
 static OBJECT: OnceLock<Object> = OnceLock::new();
-static MISSING: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+type Slot = (&'static str, u8, Option<Guid>);
+type Missing = (&'static str, Option<u64>);
+static CALLED: Mutex<Option<HashSet<Slot>>> = Mutex::new(None);
+static MISSING: Mutex<Option<HashSet<Missing>>> = Mutex::new(None);
 static STAGING_SIZE: AtomicU32 = AtomicU32::new(0);
 
-fn note_missing(method: &'static str) {
-    let first = MISSING
-        .get_or_init(|| Mutex::new(HashSet::new()))
+type Out = *mut *mut c_void;
+
+fn caller() -> String {
+    // Include enough frames for the request decoder and log helpers in debug builds.
+    let mut frames = [std::ptr::null_mut(); 12];
+    // SAFETY: this buffer has room for the requested number of stack frames.
+    let count = unsafe {
+        RtlCaptureStackBackTrace(
+            0,
+            frames.len() as u32,
+            frames.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    for frame in &frames[..count as usize] {
+        let from = crate::boot::describe(*frame as usize);
+        if !from.starts_with("0x") {
+            return from;
+        }
+    }
+    "unknown".into()
+}
+
+#[inline]
+fn note_slot(interface: &'static str, slot: u8, iid: Option<Guid>) {
+    if CALLED
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(method);
-    if first {
-        let caller = crate::thunks::caller();
-        let from = if crate::boot::describe(caller).starts_with("0x") {
-            "unknown".to_string()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert((interface, slot, iid))
+    {
+        let from = caller();
+        tracing::info!(interface, slot, ?iid, from = %from, "DSTORAGE");
+    }
+}
+
+#[inline]
+fn note_missing(method: &'static str) {
+    note_missing_kind(method, None);
+}
+
+#[inline]
+fn note_missing_kind(method: &'static str, kind: Option<u64>) {
+    if MISSING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert((method, kind))
+    {
+        let from = caller();
+        if let Some(kind) = kind {
+            eprintln!("MISSING-DSTORAGE {method} kind={kind:#x} from {from} -> failure");
         } else {
-            crate::boot::describe(caller)
-        };
-        eprintln!("MISSING-DSTORAGE {method} from {from} -> failure");
-        tracing::error!(method, from = %from, "MISSING-DSTORAGE");
+            eprintln!("MISSING-DSTORAGE {method} from {from} -> failure");
+        }
+        tracing::error!(method, ?kind, from = %from, "MISSING-DSTORAGE");
     }
 }
 
@@ -97,6 +144,8 @@ extern "system" fn query_interface(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> i32 {
+    // SAFETY: the title passes a GUID (null tolerated).
+    note_slot("Factory", 0, unsafe { iid.as_ref().copied() });
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(std::ptr::null_mut()) };
@@ -111,15 +160,18 @@ extern "system" fn query_interface(
 }
 
 extern "system" fn add_ref(_this: *const Object) -> u32 {
+    note_slot("Factory", 1, None);
     1
 }
 
 extern "system" fn release(_this: *const Object) -> u32 {
+    note_slot("Factory", 2, None);
     0
 }
 
-/// The one factory method that is real: it records the staging-buffer size.
+/// Records the title's staging-buffer size; it does not perform I/O.
 extern "system" fn set_staging_buffer_size(_this: *const Object, size: u32) -> i32 {
+    note_slot("Factory", 8, None);
     STAGING_SIZE.store(size, Ordering::Relaxed);
     tracing::info!(size, "DStorage SetStagingBufferSize");
     S_OK
@@ -149,36 +201,33 @@ missing_method!(
     "CreateQueue (legacy slot 3)",
     MISSING_HRESULT
 );
-missing_method!(create_status_array, "CreateStatusArray", MISSING_HRESULT);
-missing_method!(set_cpu_affinity, "SetCpuAffinity", MISSING_HRESULT);
-missing_method!(set_debug_flags, "SetDebugFlags", MISSING_HRESULT);
-missing_method!(missing_nine, "Slot9", MISSING_HRESULT);
-missing_method!(create_queue, "CreateQueue", MISSING_HRESULT);
-missing_method!(missing_eleven, "Slot11", MISSING_HRESULT);
-missing_method!(missing_twelve, "Slot12", MISSING_HRESULT);
-missing_method!(missing_thirteen, "Slot13", MISSING_HRESULT);
-missing_method!(missing_fourteen, "Slot14", MISSING_HRESULT);
-missing_method!(missing_fifteen, "Slot15", MISSING_HRESULT);
+missing_method!(
+    set_cpu_affinity,
+    "Factory.SetCpuAffinity (slot 6)",
+    MISSING_HRESULT
+);
+missing_method!(
+    set_debug_flags,
+    "Factory.SetDebugFlags (slot 7)",
+    MISSING_HRESULT
+);
+missing_method!(missing_nine, "Factory.Slot9", MISSING_HRESULT);
+missing_method!(missing_eleven, "Factory.Slot11", MISSING_HRESULT);
+missing_method!(missing_twelve, "Factory.Slot12", MISSING_HRESULT);
+missing_method!(missing_thirteen, "Factory.Slot13", MISSING_HRESULT);
+missing_method!(missing_fourteen, "Factory.Slot14", MISSING_HRESULT);
+missing_method!(missing_fifteen, "Factory.Slot15", MISSING_HRESULT);
 
-/// One opened file. The handle is real; the vtable is IUnknown plus named failures
-/// until a queue/read method is implemented.
+/// The opened file's object starts with the ABI table (`dstorage.rs:487-496`).
+/// Accepted requests retain the host file so Release can free the COM object.
+#[repr(C)]
 struct FileObject {
-    /// The object's first word; the title reads it, Rust does not.
-    #[allow(dead_code)]
     vtable: *const usize,
-    handle: HANDLE,
+    file: Arc<File>,
     refs: AtomicU32,
 }
 
-// SAFETY: the handle is process-wide; the object has no interior mutability besides
-// the reference count.
-unsafe impl Send for FileObject {}
-// SAFETY: as above.
-unsafe impl Sync for FileObject {}
-
 struct FileVTable([usize; 8]);
-// SAFETY: function addresses only.
-unsafe impl Sync for FileVTable {}
 static FILE_VTABLE: OnceLock<FileVTable> = OnceLock::new();
 
 extern "system" fn file_query(
@@ -186,6 +235,8 @@ extern "system" fn file_query(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> i32 {
+    // SAFETY: the title passes a GUID (null tolerated).
+    note_slot("File", 0, unsafe { iid.as_ref().copied() });
     if !out.is_null() {
         // SAFETY: checked non-null.
         unsafe { out.write(std::ptr::null_mut()) };
@@ -200,17 +251,19 @@ extern "system" fn file_query(
 }
 
 extern "system" fn file_add_ref(this: *const FileObject) -> u32 {
+    note_slot("File", 1, None);
     // SAFETY: one of our file objects.
     unsafe { &*this }.refs.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 extern "system" fn file_release(this: *const FileObject) -> u32 {
+    note_slot("File", 2, None);
     // SAFETY: one of our file objects.
     let object = unsafe { &*this };
-    let remaining = object.refs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+    let remaining = object.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if remaining == 0 {
-        // SAFETY: the handle came from CreateFileW and is owned by this object.
-        unsafe { CloseHandle(object.handle) };
+        // SAFETY: the final reference to a box created by OpenFile.
+        drop(unsafe { Box::from_raw(this.cast_mut()) });
     }
     remaining
 }
@@ -232,9 +285,9 @@ macro_rules! missing_file {
     };
 }
 
-missing_file!(file_missing_3, "File.GetFileInfo");
-missing_file!(file_missing_4, "File.Read");
-missing_file!(file_missing_5, "File.Close");
+missing_file!(file_missing_3, "File.GetFileInfo (slot 3)");
+missing_file!(file_missing_4, "File.Read (slot 4)");
+missing_file!(file_missing_5, "File.Close (slot 5)");
 missing_file!(file_missing_6, "File.Slot6");
 missing_file!(file_missing_7, "File.Slot7");
 
@@ -276,6 +329,9 @@ extern "system" fn open_file(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> i32 {
+    // SAFETY: the title passes a GUID (null tolerated).
+    let iid = unsafe { iid.as_ref().copied() };
+    note_slot("Factory.OpenFile", 4, iid);
     if out.is_null() || path.is_null() {
         return E_INVALIDARG;
     }
@@ -307,9 +363,11 @@ extern "system" fn open_file(
         );
         return from_win32(&error);
     }
-    let object = Box::leak(Box::new(FileObject {
+    // SAFETY: the valid handle is uniquely owned after CreateFileW.
+    let file = unsafe { File::from_raw_handle(handle) };
+    let object = Box::into_raw(Box::new(FileObject {
         vtable: file_vtable().0.as_ptr(),
-        handle,
+        file: Arc::new(file),
         refs: AtomicU32::new(1),
     }));
     tracing::info!(
@@ -318,12 +376,574 @@ extern "system" fn open_file(
         share = FILE_SHARE_READ,
         disposition = OPEN_EXISTING,
         flags = 0u32,
-        iid = ?unsafe { iid.as_ref() }.map(|iid| iid.to_string()),
-        "DStorage OpenFile"
+        "DStorage file opened"
     );
-    // SAFETY: checked non-null; writes our leaked file object.
-    unsafe { out.write(object as *mut FileObject as *mut c_void) };
+    // SAFETY: checked non-null; transfers the first object reference.
+    unsafe { out.write(object.cast()) };
     S_OK
+}
+
+/// Common COM header for the new objects (`dstorage.rs:69-102`).
+#[repr(C)]
+struct Instance<T> {
+    base: Object,
+    refs: AtomicU32,
+    state: T,
+}
+
+impl<T> Instance<T> {
+    fn create(table: &'static [usize], state: T) -> *mut c_void {
+        Box::into_raw(Box::new(Self {
+            base: Object {
+                vtable: table.as_ptr(),
+            },
+            refs: AtomicU32::new(1),
+            state,
+        }))
+        .cast()
+    }
+}
+
+trait ComState {
+    const INTERFACE: &'static str;
+    const QUERY: &'static str;
+}
+
+extern "system" fn instance_query<T: ComState>(
+    _this: *mut Instance<T>,
+    iid: *const Guid,
+    out: Out,
+) -> i32 {
+    // SAFETY: a GUID and writable out slot from the ABI (both nullable).
+    note_slot(T::INTERFACE, 0, unsafe { iid.as_ref().copied() });
+    if !out.is_null() {
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    note_missing(T::QUERY);
+    E_NOINTERFACE
+}
+
+extern "system" fn instance_add_ref<T: ComState>(this: *mut Instance<T>) -> u32 {
+    note_slot(T::INTERFACE, 1, None);
+    // SAFETY: the caller holds a live reference.
+    unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+extern "system" fn instance_release<T: ComState>(this: *mut Instance<T>) -> u32 {
+    note_slot(T::INTERFACE, 2, None);
+    // SAFETY: the caller holds a live reference.
+    let remaining = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if remaining == 0 {
+        // SAFETY: the last reference to an Instance::create allocation.
+        drop(unsafe { Box::from_raw(this) });
+    }
+    remaining
+}
+
+struct StatusArray(Arc<[AtomicI32]>);
+
+impl ComState for StatusArray {
+    const INTERFACE: &'static str = "StatusArray";
+    const QUERY: &'static str = "StatusArray.QueryInterface (slot 0)";
+}
+
+type StatusRef = *mut Instance<StatusArray>;
+
+/// Factory slot 5 (`dstorage.rs:164-185, 261-278`).
+extern "system" fn create_status_array(
+    _factory: *const Object,
+    capacity: u32,
+    _name: *const c_char,
+    iid: *const Guid,
+    out: Out,
+) -> i32 {
+    // SAFETY: the title passes a GUID (null tolerated); the reference accepts any IID.
+    note_slot("Factory.CreateStatusArray", 5, unsafe {
+        iid.as_ref().copied()
+    });
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the caller supplies a writable out slot.
+    unsafe { out.write(std::ptr::null_mut()) };
+    let mut entries = Vec::new();
+    if entries.try_reserve_exact(capacity as usize).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    entries.resize_with(capacity as usize, || AtomicI32::new(S_OK));
+    let object = Instance::create(status_vtable(), StatusArray(entries.into()));
+    // SAFETY: checked non-null above.
+    unsafe { out.write(object) };
+    S_OK
+}
+
+fn status_entry(this: StatusRef, index: u32) -> i32 {
+    // SAFETY: the caller holds a live status array reference.
+    unsafe { &*this }
+        .state
+        .0
+        .get(index as usize)
+        .map_or(E_INVALIDARG, |entry| entry.load(Ordering::Acquire))
+}
+
+extern "system" fn is_complete(this: StatusRef, index: u32) -> bool {
+    note_slot("StatusArray.IsComplete", 3, None);
+    status_entry(this, index) != E_PENDING
+}
+
+extern "system" fn get_hresult(this: StatusRef, index: u32) -> i32 {
+    note_slot("StatusArray.GetHResult", 4, None);
+    status_entry(this, index)
+}
+
+/// The five-slot status interface has no Reset (`dstorage.rs:509-547`).
+fn status_vtable() -> &'static [usize; 5] {
+    static TABLE: OnceLock<[usize; 5]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        [
+            instance_query::<StatusArray> as *const () as usize,
+            instance_add_ref::<StatusArray> as *const () as usize,
+            instance_release::<StatusArray> as *const () as usize,
+            is_complete as *const () as usize,
+            get_hresult as *const () as usize,
+        ]
+    })
+}
+
+/// The console queue description (`dstorage.rs:187-196`). Capacity and
+/// priority are advisory in this slice; there is no implicit submission.
+#[repr(C)]
+struct QueueDesc {
+    source_type: u64,
+    capacity: u16,
+    priority: i8,
+    name: *const c_char,
+    unknown: u64,
+}
+
+/// Factory slot 10 (`dstorage.rs:198-231, 261-278`).
+extern "system" fn create_queue(
+    _factory: *const Object,
+    desc: *const QueueDesc,
+    iid: *const Guid,
+    out: Out,
+) -> i32 {
+    // SAFETY: the title passes a GUID (null tolerated); the reference accepts any IID.
+    note_slot("Factory.CreateQueue", 10, unsafe { iid.as_ref().copied() });
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the caller supplies a writable out slot.
+    unsafe { out.write(std::ptr::null_mut()) };
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let sender = match worker() {
+        Ok(sender) => sender,
+        Err(hr) => return hr,
+    };
+    let object = Instance::create(
+        queue_vtable(),
+        Queue {
+            sender,
+            first_error: Arc::new(AtomicI32::new(S_OK)),
+            state: Mutex::new(QueueState::default()),
+        },
+    );
+    // SAFETY: checked non-null above.
+    unsafe { out.write(object) };
+    S_OK
+}
+
+/// The console request has a bit mask, not the PC request's option fields.
+/// See the reference translator's `dstorage.rs:1218-1249`.
+#[repr(C)]
+struct Request {
+    options: u64,
+    destination: *mut u8,
+    page_offset: u64,
+    destination_size: u32,
+    source: *const c_void,
+    offset: u64,
+    source_size: u32,
+    intermediate_size: u32,
+    tag: u64,
+    name: *const c_char,
+}
+
+const _: () = {
+    use std::mem::offset_of;
+    assert!(size_of::<QueueDesc>() == 0x20 && offset_of!(QueueDesc, unknown) == 0x18);
+    assert!(size_of::<Request>() == 0x48 && offset_of!(Request, options) == 0);
+    assert!(offset_of!(Request, destination) == 0x08);
+    assert!(offset_of!(Request, page_offset) == 0x10);
+    assert!(offset_of!(Request, destination_size) == 0x18);
+    assert!(offset_of!(Request, source) == 0x20);
+    assert!(offset_of!(Request, offset) == 0x28);
+    assert!(offset_of!(Request, source_size) == 0x30);
+    assert!(offset_of!(Request, intermediate_size) == 0x34);
+    assert!(offset_of!(Request, tag) == 0x38);
+    assert!(offset_of!(Request, name) == 0x40);
+};
+
+const ZLIB: u64 = 1;
+const BCPACK: u64 = 0xf << 1;
+const PAGE_DESTINATION: u64 = 1 << 21;
+const MEMORY_SOURCE: u64 = 1 << 22;
+
+struct Read {
+    source: Arc<File>,
+    destination: NonNull<u8>,
+    offset: u64,
+    source_size: usize,
+    destination_size: usize,
+    zlib: bool,
+}
+
+// SAFETY: for accepted requests the title supplies a CPU destination and
+// keeps it writable, allocated, and free of concurrent accesses until
+// completion. Only the worker uses the pointer after enqueue.
+unsafe impl Send for Read {}
+
+impl Read {
+    /// Classify unsupported options before interpreting a source or destination.
+    #[inline]
+    fn decode(request: &Request) -> Result<Self, i32> {
+        let options = request.options;
+        let unsupported = options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE);
+        if options & BCPACK != 0 {
+            note_missing_kind("BCPack", Some((options & BCPACK) >> 1));
+        }
+        if options & PAGE_DESTINATION != 0 {
+            note_missing_kind("Page/GPU destination", Some(PAGE_DESTINATION));
+        }
+        if options & MEMORY_SOURCE != 0 {
+            note_missing_kind("Memory source", Some(MEMORY_SOURCE));
+        }
+        if unsupported != 0 {
+            note_missing_kind("Unsupported request options", Some(unsupported));
+        }
+        if options & !ZLIB != 0 {
+            return Err(E_NOTIMPL);
+        }
+        let destination = NonNull::new(request.destination).ok_or(E_INVALIDARG)?;
+        let zlib = options & ZLIB != 0;
+        if !zlib && request.source_size > request.destination_size {
+            return Err(E_INVALIDARG);
+        }
+        // SAFETY: this ABI request uses a live object for its file source.
+        let header = unsafe { request.source.cast::<Object>().as_ref() }.ok_or(E_INVALIDARG)?;
+        if header.vtable != file_vtable().0.as_ptr() {
+            return Err(E_INVALIDARG);
+        }
+        // SAFETY: the file vtable identifies our FileObject allocation.
+        let source = unsafe { &*request.source.cast::<FileObject>() };
+        Ok(Self {
+            source: Arc::clone(&source.file),
+            destination,
+            offset: request.offset,
+            source_size: request.source_size as usize,
+            destination_size: request.destination_size as usize,
+            zlib,
+        })
+    }
+
+    /// Read and decode the source before touching the destination. This also
+    /// permits a destination whose initial contents are not initialized.
+    /// See `dstorage.rs:1620-1680, 1791-1843` in the reference translator.
+    fn execute(&self) -> Result<(), i32> {
+        let mut source = Vec::new();
+        source
+            .try_reserve_exact(self.source_size)
+            .map_err(|_| E_OUTOFMEMORY)?;
+        source.resize(self.source_size, 0);
+        let mut done = 0;
+        while done < source.len() {
+            let offset = self.offset.checked_add(done as u64).ok_or(E_INVALIDARG)?;
+            match self.source.seek_read(&mut source[done..], offset) {
+                Ok(0) => return Err(END_OF_FILE),
+                Ok(n) => done += n,
+                Err(error) if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => {
+                    return Err(END_OF_FILE);
+                }
+                Err(error) => return Err(from_win32(&error)),
+            }
+        }
+        if self.zlib {
+            // One scratch byte lets the inflater distinguish a valid empty
+            // stream from insufficient space (`dstorage.rs:1682-1727`).
+            let mut output = Vec::new();
+            let len = self.destination_size.max(1);
+            output.try_reserve_exact(len).map_err(|_| E_OUTOFMEMORY)?;
+            output.resize(len, 0);
+            let (bytes, result) =
+                zlib_rs::decompress_slice(&mut output, &source, zlib_rs::InflateConfig::default());
+            if result != zlib_rs::ReturnCode::Ok || bytes.len() > self.destination_size {
+                return Err(INVALID_DATA);
+            }
+            self.write(bytes);
+        } else {
+            self.write(&source);
+        }
+        Ok(())
+    }
+
+    fn write(&self, contents: &[u8]) {
+        debug_assert!(contents.len() <= self.destination_size);
+        // SAFETY: per the enqueue ABI, this borrowed destination is writable
+        // for destination_size bytes, and it cannot alias the worker's buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                contents.as_ptr(),
+                self.destination.as_ptr(),
+                contents.len(),
+            )
+        };
+    }
+}
+
+struct Completion {
+    array: Arc<[AtomicI32]>,
+    index: usize,
+    published: bool,
+}
+
+impl Completion {
+    fn publish(mut self, result: i32) {
+        self.array[self.index].store(result, Ordering::Release);
+        self.published = true;
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        if !self.published {
+            self.array[self.index].store(E_ABORT, Ordering::Release);
+        }
+    }
+}
+
+enum Command {
+    Read(Result<Read, i32>),
+    Status(Completion),
+}
+
+struct Batch {
+    commands: Vec<Command>,
+    first_error: Arc<AtomicI32>,
+    finished: Option<mpsc::SyncSender<()>>,
+}
+
+fn worker() -> Result<&'static mpsc::Sender<Batch>, i32> {
+    static WORKER: OnceLock<Result<mpsc::Sender<Batch>, i32>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<Batch>();
+            std::thread::Builder::new()
+                .name("riptide-dstorage".into())
+                .spawn(move || {
+                    for batch in receiver {
+                        let mut first = batch.first_error.load(Ordering::Relaxed);
+                        for command in batch.commands {
+                            match command {
+                                Command::Read(read) => {
+                                    let result = read.and_then(|read| {
+                                        read.execute().inspect_err(|hr| {
+                                            let reason = match *hr {
+                                                END_OF_FILE => "END_OF_FILE",
+                                                INVALID_DATA => "INVALID_DATA",
+                                                _ => "host read",
+                                            };
+                                            tracing::warn!(
+                                                reason,
+                                                offset = read.offset,
+                                                hr = format_args!("{:#010x}", *hr as u32),
+                                                "DSTORAGE read failed"
+                                            );
+                                        })
+                                    });
+                                    if first == S_OK
+                                        && let Err(hr) = result
+                                    {
+                                        first = hr;
+                                    }
+                                }
+                                Command::Status(status) => {
+                                    // Publishes all preceding writes before the caller
+                                    // can observe completion with an Acquire load.
+                                    status.publish(first);
+                                    first = S_OK;
+                                }
+                            }
+                        }
+                        batch.first_error.store(first, Ordering::Relaxed);
+                        if let Some(finished) = batch.finished {
+                            let _ = finished.send(());
+                        }
+                    }
+                })
+                .map_err(|error| from_win32(&error))?;
+            Ok(sender)
+        })
+        .as_ref()
+        .map_err(|&hr| hr)
+}
+
+#[derive(Default)]
+struct QueueState {
+    closed: bool,
+    pending: Vec<Command>,
+}
+
+struct Queue {
+    sender: &'static mpsc::Sender<Batch>,
+    first_error: Arc<AtomicI32>,
+    state: Mutex<QueueState>,
+}
+
+impl ComState for Queue {
+    const INTERFACE: &'static str = "Queue";
+    const QUERY: &'static str = "Queue.QueryInterface (slot 0)";
+}
+
+impl Queue {
+    fn send(&self, commands: Vec<Command>, finished: Option<mpsc::SyncSender<()>>) {
+        // On disconnection, dropping the returned batch aborts its markers.
+        let _ = self.sender.send(Batch {
+            commands,
+            first_error: Arc::clone(&self.first_error),
+            finished,
+        });
+    }
+
+    fn stop(&self, drain: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        state.closed = true;
+        let mut pending = std::mem::take(&mut state.pending);
+        if !drain {
+            pending.clear();
+        }
+        let (done, wait) = mpsc::sync_channel(0);
+        self.send(pending, Some(done));
+        // No worker command acquires the queue lock. Holding it here means
+        // that another Close cannot return before this drain finishes.
+        let _ = wait.recv();
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // Release waits for submitted work, but does not start new reads.
+        self.stop(false);
+    }
+}
+
+type QueueRef = *mut Instance<Queue>;
+
+/// Copies the request into the FIFO (`dstorage.rs:1503-1509`).
+extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+    note_slot("Queue.EnqueueRequest", 3, None);
+    // SAFETY: the caller holds a live queue and optionally passes a request.
+    let queue = &unsafe { &*this }.state;
+    let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.closed {
+        let read = unsafe { request.as_ref() }
+            .ok_or(E_INVALIDARG)
+            .and_then(Read::decode);
+        state.pending.push(Command::Read(read));
+    }
+}
+
+/// Marks the entry pending and puts it after earlier requests
+/// (`dstorage.rs:1512-1533`).
+extern "system" fn enqueue_status(this: QueueRef, array: StatusRef, index: u32) {
+    note_slot("Queue.EnqueueStatus", 4, None);
+    // SAFETY: the caller holds a live queue and optionally a live status array.
+    let queue = &unsafe { &*this }.state;
+    let Some(array) = (unsafe { array.as_ref() }).map(|array| &array.state.0) else {
+        return;
+    };
+    let index = index as usize;
+    let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = array.get(index) else {
+        tracing::warn!(index, "DSTORAGE status index out of range");
+        return;
+    };
+    if entry
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |hr| {
+            (hr != E_PENDING).then_some(if state.closed { E_ABORT } else { E_PENDING })
+        })
+        .is_err()
+    {
+        tracing::warn!(index, "DSTORAGE status entry already pending");
+    } else if !state.closed {
+        state.pending.push(Command::Status(Completion {
+            array: Arc::clone(array),
+            index,
+            published: false,
+        }));
+    }
+}
+
+/// Sends the pending FIFO to the worker without waiting (`dstorage.rs:1594-1609`).
+extern "system" fn submit(this: QueueRef) {
+    note_slot("Queue.Submit", 6, None);
+    // SAFETY: the caller holds a live queue.
+    let queue = &unsafe { &*this }.state;
+    let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.closed && !state.pending.is_empty() {
+        queue.send(std::mem::take(&mut state.pending), None);
+    }
+}
+
+/// Explicit Close drains pending and submitted work before returning. The
+/// reference cancels unstarted work (`dstorage.rs:1611-1617, 1193-1216`).
+extern "system" fn close(this: QueueRef) {
+    note_slot("Queue.Close", 8, None);
+    // SAFETY: the caller holds a live queue.
+    unsafe { &*this }.state.stop(true);
+}
+
+missing_method!(
+    enqueue_signal,
+    "Queue.EnqueueSignal (slot 5)",
+    MISSING_HRESULT
+);
+missing_method!(
+    cancel_requests,
+    "Queue.CancelRequestsWithTag (slot 7)",
+    MISSING_HRESULT
+);
+missing_method!(get_error_event, "Queue.GetErrorEvent (slot 9)", 0);
+missing_method!(
+    retrieve_error_record,
+    "Queue.RetrieveErrorRecord (slot 10)",
+    MISSING_HRESULT
+);
+missing_method!(query_queue, "Queue.Query (slot 11)", MISSING_HRESULT);
+
+/// The exact 12-slot table (`dstorage.rs:2009-2024`).
+fn queue_vtable() -> &'static [usize; 12] {
+    static TABLE: OnceLock<[usize; 12]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        [
+            instance_query::<Queue> as *const () as usize,
+            instance_add_ref::<Queue> as *const () as usize,
+            instance_release::<Queue> as *const () as usize,
+            enqueue_request as *const () as usize,
+            enqueue_status as *const () as usize,
+            enqueue_signal as *const () as usize,
+            submit as *const () as usize,
+            cancel_requests as *const () as usize,
+            close as *const () as usize,
+            get_error_event as *const () as usize,
+            retrieve_error_record as *const () as usize,
+            query_queue as *const () as usize,
+        ]
+    })
 }
 
 fn vtable() -> &'static VTable {
@@ -350,20 +970,16 @@ fn vtable() -> &'static VTable {
 }
 
 extern "system" fn get_factory(iid: *const Guid, out: *mut *mut c_void) -> i32 {
+    // SAFETY: the title passes a GUID (null tolerated).
+    let iid = unsafe { iid.as_ref().copied() };
+    note_slot("DStorageGetFactory", 0, iid);
     if out.is_null() {
         return E_INVALIDARG;
     }
     // SAFETY: checked non-null; the caller passes room for a pointer.
     unsafe { out.write(std::ptr::null_mut()) };
-    if iid.is_null() {
+    if iid != Some(FACTORY) {
         note_missing("DStorageGetFactory");
-        return E_NOINTERFACE;
-    }
-    // SAFETY: checked non-null; an IID is 16 bytes.
-    let iid = unsafe { *iid };
-    if iid != FACTORY {
-        note_missing("DStorageGetFactory");
-        tracing::error!(iid = %iid, "DStorageGetFactory: unknown interface");
         return E_NOINTERFACE;
     }
     let object = OBJECT.get_or_init(|| Object {
@@ -477,13 +1093,381 @@ mod tests {
     }
 
     #[test]
-    fn the_export_has_a_claim() {
+    fn the_export_and_each_implemented_queue_and_status_slot_have_claims() {
         let module = module();
         assert_eq!(module.exports.len(), 1);
-        assert!(
-            crate::bind::claim(module.exports[0].name).is_some(),
-            "{} has no claim",
-            module.exports[0].name
+        for name in [
+            module.exports[0].name,
+            "DStorageFactory.CreateStatusArray",
+            "DStorageFactory.CreateQueue",
+            "DStorageQueue.AddRef",
+            "DStorageQueue.Release",
+            "DStorageQueue.EnqueueRequest",
+            "DStorageQueue.EnqueueStatus",
+            "DStorageQueue.Submit",
+            "DStorageQueue.Close",
+            "DStorageStatusArray.AddRef",
+            "DStorageStatusArray.Release",
+            "DStorageStatusArray.IsComplete",
+            "DStorageStatusArray.GetHResult",
+        ] {
+            assert!(crate::bind::claim(name).is_some(), "{name} has no claim");
+        }
+    }
+
+    // This fixture uses only the ABI at the vtable boundary and the console
+    // descriptor bytes. It does not call the queue or status implementations.
+    struct Com(*mut c_void);
+
+    impl Com {
+        fn slot<F: Copy>(&self, index: usize) -> F {
+            assert_eq!(size_of::<F>(), size_of::<usize>());
+            // SAFETY: each caller selects the console slot and its ABI type.
+            unsafe {
+                let table = *self.0.cast::<*const usize>();
+                std::mem::transmute_copy(&*table.add(index))
+            }
+        }
+    }
+
+    impl Drop for Com {
+        fn drop(&mut self) {
+            let release: extern "system" fn(*mut c_void) -> u32 = self.slot(2);
+            release(self.0);
+        }
+    }
+
+    struct Fixture(std::path::PathBuf);
+
+    impl Fixture {
+        fn new(bytes: &[u8]) -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "riptide-dstorage-{}-{}.bin",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, bytes).unwrap();
+            Self(path)
+        }
+
+        fn open(&self, factory: &Com) -> Com {
+            let path: Vec<u16> = self.0.as_os_str().encode_wide().chain([0]).collect();
+            let call: extern "system" fn(
+                *mut c_void,
+                *const u16,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32 = factory.slot(4);
+            let mut out = std::ptr::null_mut();
+            assert_eq!(
+                call(factory.0, path.as_ptr(), std::ptr::null(), &mut out),
+                S_OK
+            );
+            Com(out)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn factory() -> Com {
+        let mut out = std::ptr::null_mut();
+        assert_eq!(get_factory(&FACTORY, &mut out), S_OK);
+        Com(out)
+    }
+
+    fn new_queue(factory: &Com) -> Com {
+        new_queue_with_iid(factory, std::ptr::null())
+    }
+
+    fn new_queue_with_iid(factory: &Com, iid: *const Guid) -> Com {
+        let call: extern "system" fn(
+            *mut c_void,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32 = factory.slot(10);
+        // Source=0, capacity=128, priority=0, name=null, unknown=1.
+        let desc = [0u64, 128, 0, 1];
+        let mut out = std::ptr::null_mut();
+        assert_eq!(
+            call(factory.0, desc.as_ptr().cast(), iid, &mut out),
+            S_OK,
+            "CreateQueue at factory slot 10"
         );
+        Com(out)
+    }
+
+    fn new_status(factory: &Com, count: u32) -> Com {
+        new_status_with_iid(factory, count, std::ptr::null())
+    }
+
+    fn new_status_with_iid(factory: &Com, count: u32, iid: *const Guid) -> Com {
+        let call: extern "system" fn(
+            *mut c_void,
+            u32,
+            *const std::ffi::c_char,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32 = factory.slot(5);
+        let mut out = std::ptr::null_mut();
+        assert_eq!(
+            call(factory.0, count, c"test".as_ptr(), iid, &mut out),
+            S_OK,
+            "CreateStatusArray at factory slot 5"
+        );
+        Com(out)
+    }
+
+    fn enqueue(queue: &Com, file: &Com, dst: &mut [u8], options: u64, offset: u64, size: u32) {
+        let call: extern "system" fn(*mut c_void, *const c_void) = queue.slot(3);
+        // The console passes 0x48 bytes; all pointers passed as ABI words retain
+        // exposed provenance until the worker publishes completion.
+        let request = [
+            options,
+            dst.as_mut_ptr().expose_provenance() as u64,
+            0, // page offset
+            dst.len() as u64,
+            file.0.expose_provenance() as u64,
+            offset,
+            u64::from(size),
+            0, // tag
+            0, // name
+        ];
+        call(queue.0, request.as_ptr().cast());
+    }
+
+    fn enqueue_status(queue: &Com, status: &Com, index: u32) {
+        let call: extern "system" fn(*mut c_void, *mut c_void, u32) = queue.slot(4);
+        call(queue.0, status.0, index);
+    }
+
+    fn queue_call(queue: &Com, slot: usize) {
+        let call: extern "system" fn(*mut c_void) = queue.slot(slot);
+        call(queue.0);
+    }
+
+    fn complete(status: &Com, index: u32) -> bool {
+        let call: extern "system" fn(*mut c_void, u32) -> bool = status.slot(3);
+        call(status.0, index)
+    }
+
+    fn result(status: &Com, index: u32) -> i32 {
+        let call: extern "system" fn(*mut c_void, u32) -> i32 = status.slot(4);
+        call(status.0, index)
+    }
+
+    fn wait(status: &Com, index: u32) -> i32 {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !complete(status, index) {
+            assert!(std::time::Instant::now() < until, "status never completed");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        result(status, index)
+    }
+
+    #[test]
+    fn queue_and_status_creation_accept_a_nonnull_iid() {
+        let iid = Guid {
+            data1: 0x12345678,
+            data2: 0,
+            data3: 0,
+            data4: [0; 8],
+        };
+        let factory = factory();
+        let queue = new_queue_with_iid(&factory, &iid);
+        let status = new_status_with_iid(&factory, 1, &iid);
+        enqueue_status(&queue, &status, 0);
+        drop(queue);
+        assert_eq!(result(&status, 0), 0x8000_4004_u32 as i32);
+    }
+
+    #[test]
+    fn offset_read_publishes_status_only_after_writing() {
+        let mut dst = Box::new([0xa5; 6]);
+        let factory = factory();
+        let fixture = Fixture::new(b"0123456789");
+        let file = fixture.open(&factory);
+        let queue = new_queue(&factory);
+        let status = new_status(&factory, 1);
+
+        enqueue(&queue, &file, &mut dst[1..5], 0, 3, 4);
+        enqueue_status(&queue, &status, 0);
+        assert!(!complete(&status, 0));
+        assert_eq!(result(&status, 0), 0x8000_000a_u32 as i32);
+        assert_eq!(*dst, [0xa5; 6]);
+
+        drop(file); // The enqueued request must retain the host file.
+        queue_call(&queue, 6);
+        assert_eq!(wait(&status, 0), S_OK);
+        assert_eq!(*dst, [0xa5, b'3', b'4', b'5', b'6', 0xa5]);
+    }
+
+    fn zlib(bytes: &[u8]) -> Vec<u8> {
+        let mut buffer = vec![0; zlib_rs::compress_bound(bytes.len())];
+        let (packed, code) =
+            zlib_rs::compress_slice(&mut buffer, bytes, zlib_rs::DeflateConfig::new(6));
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        packed.to_vec()
+    }
+
+    #[test]
+    fn zlib_read_inflates_into_cpu_memory() {
+        let plain = b"one two three ".repeat(1000);
+        let packed = zlib(&plain);
+        let mut dst = vec![0xa5; plain.len() + 2];
+        let factory = factory();
+        let fixture = Fixture::new(&[b"prefix", packed.as_slice()].concat());
+        let file = fixture.open(&factory);
+        let queue = new_queue(&factory);
+        let status = new_status(&factory, 1);
+
+        enqueue(
+            &queue,
+            &file,
+            &mut dst[1..=plain.len()],
+            1,
+            6,
+            packed.len() as u32,
+        );
+        enqueue_status(&queue, &status, 0);
+        queue_call(&queue, 6);
+
+        assert_eq!(wait(&status, 0), S_OK);
+        assert_eq!(&dst[1..=plain.len()], plain);
+        assert_eq!((dst[0], dst[plain.len() + 1]), (0xa5, 0xa5));
+    }
+
+    #[test]
+    fn an_invalid_zlib_stream_and_a_short_destination_fail_without_writing() {
+        let mut invalid = [0xa5; 12];
+        let mut short = [0xa5; 8];
+        let mut empty: [u8; 0] = [];
+        let packed = zlib(b"this does not fit");
+        let empty_stream = zlib(b"");
+        let corrupt = b"not zlib";
+        let factory = factory();
+        let fixture = Fixture::new(&[corrupt, packed.as_slice(), empty_stream.as_slice()].concat());
+        let file = fixture.open(&factory);
+        let queue = new_queue(&factory);
+        let status = new_status(&factory, 4);
+
+        enqueue(&queue, &file, &mut invalid, 1, 0, corrupt.len() as u32);
+        enqueue_status(&queue, &status, 0);
+        enqueue(
+            &queue,
+            &file,
+            &mut short,
+            1,
+            corrupt.len() as u64,
+            packed.len() as u32,
+        );
+        enqueue_status(&queue, &status, 1);
+        enqueue(
+            &queue,
+            &file,
+            &mut empty,
+            1,
+            corrupt.len() as u64,
+            packed.len() as u32,
+        );
+        enqueue_status(&queue, &status, 2);
+        enqueue(
+            &queue,
+            &file,
+            &mut empty,
+            1,
+            (corrupt.len() + packed.len()) as u64,
+            empty_stream.len() as u32,
+        );
+        enqueue_status(&queue, &status, 3);
+        queue_call(&queue, 6);
+
+        for index in 0..3 {
+            assert_eq!(wait(&status, index), 0x8007_000d_u32 as i32);
+        }
+        assert_eq!(wait(&status, 3), S_OK);
+        assert_eq!(invalid, [0xa5; 12]);
+        assert_eq!(short, [0xa5; 8]);
+    }
+
+    #[test]
+    fn the_first_error_survives_submit_until_the_next_status_marker() {
+        let mut eof = [0xa5; 4];
+        let mut unsupported = [0xa5; 4];
+        let mut good = [0xa5; 4];
+        let factory = factory();
+        let fixture = Fixture::new(b"01234");
+        let file = fixture.open(&factory);
+        let queue = new_queue(&factory);
+        let status = new_status(&factory, 2);
+
+        enqueue(&queue, &file, &mut eof, 0, 3, 4);
+        queue_call(&queue, 6);
+        enqueue(&queue, &file, &mut unsupported, 2, 0, 4); // BCPack
+        enqueue_status(&queue, &status, 0);
+        enqueue(&queue, &file, &mut good, 0, 1, 4);
+        enqueue_status(&queue, &status, 1);
+        queue_call(&queue, 6);
+
+        assert_eq!(wait(&status, 0), 0x8007_0026_u32 as i32);
+        assert_eq!(wait(&status, 1), S_OK);
+        assert_eq!(eof, [0xa5; 4]);
+        assert_eq!(unsupported, [0xa5; 4]);
+        assert_eq!(&good, b"1234");
+    }
+
+    #[test]
+    fn unsupported_requests_fail_at_their_status_marker() {
+        let mut destinations = [[0xa5; 4]; 5];
+        let factory = factory();
+        let fixture = Fixture::new(b"data");
+        let file = fixture.open(&factory);
+        let queue = new_queue(&factory);
+        let status = new_status(&factory, 5);
+
+        // BCPack, page/GPU destination, memory source, unknown transform,
+        // and a repeated BCPack call (one log line for the kind).
+        for (index, options) in [2, 1 << 21, 1 << 22, 1 << 5, 2].into_iter().enumerate() {
+            enqueue(&queue, &file, &mut destinations[index], options, 0, 4);
+            enqueue_status(&queue, &status, index as u32);
+        }
+        queue_call(&queue, 6);
+
+        for index in 0..5 {
+            assert_eq!(wait(&status, index), E_NOTIMPL);
+        }
+        assert_eq!(destinations, [[0xa5; 4]; 5]);
+    }
+
+    #[test]
+    fn close_drains_pending_reads_before_returning_and_refuses_late_status() {
+        let mut dst = [0xa5; 4];
+        let mut bad = [0xa5; 4];
+        let factory = factory();
+        let fixture = Fixture::new(b"data");
+        let file = fixture.open(&factory);
+        let queue = new_queue(&factory);
+        let status = new_status(&factory, 3);
+
+        enqueue(&queue, &file, &mut dst, 0, 0, 4);
+        enqueue_status(&queue, &status, 0);
+        enqueue(&queue, &file, &mut bad, 0, 9, 4);
+        enqueue_status(&queue, &status, 1);
+        assert!(!complete(&status, 0));
+        queue_call(&queue, 8);
+
+        assert!(complete(&status, 0));
+        assert_eq!(result(&status, 0), S_OK);
+        assert_eq!(&dst, b"data");
+        assert!(complete(&status, 1));
+        assert_eq!(result(&status, 1), 0x8007_0026_u32 as i32);
+        assert_eq!(bad, [0xa5; 4]);
+        enqueue_status(&queue, &status, 2);
+        assert_eq!(result(&status, 2), 0x8000_4004_u32 as i32);
     }
 }

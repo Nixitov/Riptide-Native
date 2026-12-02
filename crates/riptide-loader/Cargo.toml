@@ -17,6 +17,7 @@ blake3.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+zlib-rs.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

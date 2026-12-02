@@ -85,5 +85,11 @@ crates/riptide-loader/src/hle/dstorage.rs
   IUnknown and SetStagingBufferSize are real; files, queues and status
   arrays are named failures until implemented (ADR 0010).
 
+crates/riptide-loader/src/hle/dstorage.rs (queue and status interfaces)
+  Source: ported from the reference translator's dstorage.rs (GPL-3.0-or-later)
+  Reference: dstorage.rs:164-231, 487-547, 1218-1249, 1503-1727, 2009-2024
+  Changes: one FIFO worker for file reads into CPU memory, with raw and zlib
+  support; unsupported request kinds return a named failure.
+
 No game files, game-derived binaries or assets are part of this repository.
 The title is supplied by the user at runtime. See CONTRIBUTING.md.
