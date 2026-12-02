@@ -20,6 +20,10 @@ pub enum WriteError {
     EmptyFunction { name: String },
     /// [`Module::try_call`] was given a value that is not a [`V::Func`].
     CallTargetNotFunction,
+    /// The type registered for function index `func` is not a function type.
+    /// This can only be observed when a [`Module`] is reconstructed from
+    /// parsed (possibly corrupt) bitcode and then lowered.
+    CalleeTypeNotFunction { func: u32 },
 }
 
 impl fmt::Display for WriteError {
@@ -30,6 +34,9 @@ impl fmt::Display for WriteError {
             }
             Self::CallTargetNotFunction => {
                 write!(f, "call target is not a function value")
+            }
+            Self::CalleeTypeNotFunction { func } => {
+                write!(f, "function {func}'s type is not a function type")
             }
         }
     }
@@ -503,14 +510,16 @@ impl Module {
             .expect("call of a non-function")
     }
 
-    /// Fallible call instruction: returns [`WriteError::CallTargetNotFunction`]
-    /// when `f` is not a [`V::Func`] value.
+    /// Fallible call instruction: returns a [`WriteError`] when `f` is not a
+    /// [`V::Func`] value ([`WriteError::CallTargetNotFunction`]) or when the
+    /// function's registered type is not a function type
+    /// ([`WriteError::CalleeTypeNotFunction`]).
     pub fn try_call(&mut self, block: usize, f: V, args: Vec<V>) -> Result<V, WriteError> {
         let V::Func(i) = f else {
             return Err(WriteError::CallTargetNotFunction);
         };
         let TypeDef::Func(ret, _) = self.types[self.funcs[i as usize].ty.0 as usize] else {
-            unreachable!()
+            return Err(WriteError::CalleeTypeNotFunction { func: i });
         };
         Ok(self.push(block, ret, Op::Call(i, args)))
     }

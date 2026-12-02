@@ -263,6 +263,37 @@ fn try_write_rejects_empty_function() {
     }
 }
 
+// --- Finding 5: try_call with a function whose type is not a function type ---
+
+/// Build a module where a function's type field is an integer type (not a
+/// function type), then attempt a call. This reproduces the case seen when
+/// a parsed (and possibly corrupt) DXIL module is lowered: the internal type
+/// table invariant `Func.ty → TypeDef::Func` is violated.
+fn module_with_non_func_type_function() -> (Module, V) {
+    let mut m = Module::default();
+    let void = m.void();
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+    // Register a function with an integer type instead of a function type.
+    // `function()` stores the Ty directly without validating it is a Func type.
+    let i32t = m.int(32);
+    let bad_func = m.function("bad", i32t, None, false);
+    m.terminate(b, Term::Ret);
+    (m, bad_func)
+}
+
+#[test]
+fn try_call_rejects_callee_with_non_function_type() {
+    let (mut m, bad_func) = module_with_non_func_type_function();
+    let b = m.new_block();
+    let err = m.try_call(b, bad_func, vec![]).unwrap_err();
+    assert!(
+        matches!(err, WriteError::CalleeTypeNotFunction { .. }),
+        "expected CalleeTypeNotFunction, got {err:?}"
+    );
+}
+
 // --- Finding 4: Module::call with a non-function value panics at lib.rs:470 ---
 
 /// Build a module and attempt a call whose target is a constant, not a function;
