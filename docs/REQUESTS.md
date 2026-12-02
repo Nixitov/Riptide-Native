@@ -636,3 +636,43 @@ not called a win until measured. The title still stops in initialisation before 
 so the copy path is implemented and unit-tested first.
 
 **Evidence.** `docs/evidence/2026-12-02/2026-12-02-loader-live-34.md`; ADR 0017.
+
+## 2026-12-02 - Bounded run: CreateCommandSignature (slot 41)
+
+**Question.** Approve one real-device run to check that the host creates all five
+command signatures and to identify the next failure?
+
+**Options and cost.**
+
+1. Run once with `tools/run-bounded.ps1 -RealDevice` (`RIPTIDE_D3D12_REAL=1`).
+   Cost: one Windows title process, up to 120 seconds, with the game lock held.
+   Use a new cache directory outside the repository.
+2. Do not run. No title process starts, but host creation and the next failure
+   remain unverified.
+
+**Recommendation.** Option 1, after approval and only when the game lock is free.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-bounded.ps1 `
+  -Exe $TitleExe -Cache $NewExternalCache -TimeoutSeconds 120 -RealDevice
+```
+
+**If no answer.** Do not launch. Keep the runtime result open.
+
+**Status.** Recommendation only; approval pending the coordinator. Ordering: the port
+currently stops at `+0x247af2d` (reached from `0x247942b`), before the slot 41 calls, and
+the translator run does not execute that assert. Until the port gets past it, this run
+cannot show a `D3D12-COMMAND-SIGNATURE` line.
+
+**Acceptance.** Capture five `D3D12-COMMAND-SIGNATURE slot=41` lines with
+`0x00000000 S_OK`. In call order, require these
+`(stride, console_type, host_type)` tuples:
+`(16, 0x0, 0x0)`, `(20, 0x1, 0x1)`, `(12, 0x69, 0x2)`,
+`(12, 0x2, 0x2)`, `(12, 0xa, 0xa)`. Check that initialization passes the assert
+at `+0x19f4f58`, or name the new first failure from the actual result and caller
+module and RVA. A refused signature is a failure, not a successful run.
+
+**ABI evidence.** The reference translator's `signature.rs:22-29` gives the
+console layout. Its `list.rs:2143-2149,2168-2180` maps single-pass dispatch
+(`0x69`) to `DISPATCH` (`0x2`) without a payload change. The PC `d3d12.h` enum
+keeps `DRAW=0`, `DRAW_INDEXED=1`, `DISPATCH=2`, and `DISPATCH_MESH=10`.

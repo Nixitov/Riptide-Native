@@ -127,6 +127,12 @@ const IID_ID3D12_COMMAND_ALLOCATOR: Guid = Guid {
     data3: 0x4b09,
     data4: [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24],
 };
+const IID_ID3D12_COMMAND_SIGNATURE: Guid = Guid {
+    data1: 0xc36a_797c,
+    data2: 0xec80,
+    data3: 0x4f0a,
+    data4: [0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1],
+};
 const IID_ID3D12_GRAPHICS_COMMAND_LIST: Guid = Guid {
     data1: 0x5b16_0d0f,
     data2: 0xac1b,
@@ -163,7 +169,7 @@ const IID_ID3D12_DEVICE13: Guid = Guid {
     data3: 0x40f7,
     data4: [0xa1, 0x18, 0x5c, 0x81, 0x6f, 0x45, 0x69, 0x5e],
 };
-const IID_ID3D12_DEVICE11: Guid = Guid {
+const IID_IDXGI_DEVICE: Guid = Guid {
     data1: 0x54ec_77fa,
     data2: 0x1377,
     data3: 0x44e6,
@@ -208,6 +214,10 @@ static DEVICE_VTABLE: OnceLock<DeviceVTable> = OnceLock::new();
 static DEVICE_MISSING: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
 
 fn note_missing(method: &'static str) {
+    note_missing_hr(method, E_NOTIMPL);
+}
+
+fn note_missing_hr(method: &'static str, hr: i32) {
     let first = DEVICE_MISSING
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
@@ -220,9 +230,13 @@ fn note_missing(method: &'static str) {
         } else {
             crate::boot::describe(caller)
         };
-        eprintln!("MISSING-D3D12 {method} from {from} -> E_NOTIMPL");
-        record_call(method, E_NOTIMPL as i64, String::new());
-        tracing::error!(method, from = %from, "MISSING-D3D12");
+        if hr == E_NOTIMPL {
+            eprintln!("MISSING-D3D12 {method} from {from} -> E_NOTIMPL");
+        } else {
+            eprintln!("MISSING-D3D12 {method} from {from} -> {:#010x}", hr as u32);
+        }
+        record_call(method, hr as i64, String::new());
+        tracing::error!(method, from = %from, hr, "MISSING-D3D12");
     }
 }
 
@@ -646,13 +660,9 @@ extern "system" fn device_query(
     let bytes = unsafe { *iid };
     let text = iid_text(&bytes);
     eprintln!("D3D12-DEVICE QueryInterface iid={text}");
-    let device11 = unsafe {
-        std::slice::from_raw_parts(
-            &IID_ID3D12_DEVICE11 as *const Guid as *const u8,
-            std::mem::size_of::<Guid>(),
-        )
-    };
-    if bytes == *device11.try_into().unwrap_or(&[0u8; 16]) {
+    // SAFETY: Guid is a C-layout 16-byte value with no padding.
+    let dxgi_device = unsafe { *std::ptr::from_ref(&IID_IDXGI_DEVICE).cast::<[u8; 16]>() };
+    if bytes == dxgi_device {
         if this.is_null() {
             return E_NOINTERFACE;
         }
@@ -664,19 +674,25 @@ extern "system" fn device_query(
             };
             let mut host_interface: *mut c_void = std::ptr::null_mut();
             // SAFETY: the host device, the standard IID and our out pointer.
-            let hr = unsafe { query(device.host, &IID_ID3D12_DEVICE11, &mut host_interface) };
+            let hr = unsafe { query(device.host, &IID_IDXGI_DEVICE, &mut host_interface) };
             if hr >= 0 && !host_interface.is_null() {
                 // SAFETY: checked non-null; the title receives the host interface.
                 unsafe { out.write(host_interface) };
-                record_call("Device.QueryInterface", hr as i64, format!("{text} host"));
+                record_call(
+                    "Device.QueryInterface",
+                    hr as i64,
+                    format!("IDXGIDevice {text} host"),
+                );
                 return hr;
             }
+            let hr = if hr < 0 { hr } else { E_NOINTERFACE };
+            note_missing_hr("Device.QueryInterface IDXGIDevice", hr);
             record_call(
                 "Device.QueryInterface",
                 hr as i64,
-                format!("{text} host-failed"),
+                format!("IDXGIDevice {text} host-failed"),
             );
-            return if hr < 0 { hr } else { E_NOINTERFACE };
+            return hr;
         }
     }
     record_call("Device.QueryInterface", E_NOINTERFACE as i64, text);
@@ -2426,6 +2442,173 @@ extern "system" fn create_command_allocator(
         queue_kind_name(host_type)
     );
     S_OK
+}
+
+/// The console and PC descriptors have the same shape, but type 0x69 is
+/// console-only. Reference translator `signature.rs:22-29`; `d3d12.h:8144-8171`.
+///
+/// Both are `0x18` bytes on x64: stride `+0x00`, count `+0x04`, argument
+/// pointer `+0x08`, node mask `+0x10`, then 4 bytes of tail padding. The host
+/// reads the node mask at `+0x10` too; it is not an extra console field.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CommandSignatureDesc {
+    byte_stride: u32,
+    count: u32,
+    arguments: *const [u32; 4],
+    node_mask: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<CommandSignatureDesc>() == 0x18);
+    assert!(std::mem::offset_of!(CommandSignatureDesc, arguments) == 0x08);
+    assert!(std::mem::offset_of!(CommandSignatureDesc, node_mask) == 0x10);
+};
+
+struct HostCommandSignature {
+    byte_stride: u32,
+    node_mask: u32,
+    console_kind: u32,
+    argument: [u32; 4],
+}
+
+/// Read the console descriptor and translate the five root-free, single-argument
+/// shapes used by the initializer. Does not access the host device.
+///
+/// SAFETY: Non-null inputs must point to readable ABI fields. The decoder only
+/// reads the selected type word, not the possibly uninitialized argument union.
+unsafe fn decode_command_signature(
+    desc: *const CommandSignatureDesc,
+) -> Result<HostCommandSignature, String> {
+    if desc.is_null() {
+        return Err("null description".into());
+    }
+    // SAFETY: checked non-null; the caller supplies the descriptor.
+    let desc = unsafe { desc.read_unaligned() };
+    if desc.count != 1 {
+        return Err(format!("argument count={} (expected 1)", desc.count));
+    }
+    if desc.arguments.is_null() {
+        return Err("null argument description".into());
+    }
+    // SAFETY: checked non-null, and the caller supplies one argument.
+    let console_kind = unsafe { desc.arguments.cast::<u32>().read_unaligned() };
+    // Reference translator `list.rs:2143-2149,2168-2180`, `indirect.rs:424-431`; PC
+    // `d3d12.h:8131-8143`. The observed single-pass dispatch uses plain group
+    // counts and no flags; keep its record layout and translate just the type.
+    let (host_kind, expected_stride) = match console_kind {
+        0 => (0, 16),        // DRAW
+        1 => (1, 20),        // DRAW_INDEXED
+        2 | 0x69 => (2, 12), // DISPATCH, including console single-pass
+        0xa => (0xa, 12),    // DISPATCH_MESH
+        _ => return Err(format!("unsupported argument type={console_kind:#x}")),
+    };
+    if desc.byte_stride != expected_stride {
+        return Err(format!(
+            "argument type={console_kind:#x} stride={} (expected {expected_stride})",
+            desc.byte_stride
+        ));
+    }
+    Ok(HostCommandSignature {
+        byte_stride: desc.byte_stride,
+        node_mask: desc.node_mask,
+        console_kind,
+        argument: [host_kind, 0, 0, 0],
+    })
+}
+
+/// Console device slot 41 (`+0x148`); same position as the PC method.
+const CREATE_COMMAND_SIGNATURE_SLOT: usize = 41;
+const CREATE_COMMAND_SIGNATURE_LABEL: &str = "Device.CreateCommandSignature";
+
+type HostCreateCommandSignature = extern "system" fn(
+    *mut c_void,
+    *const c_void,
+    *mut c_void,
+    *const Guid,
+    *mut *mut c_void,
+) -> i32;
+
+fn refuse_command_signature(reason: impl Into<String>, hr: i32) -> i32 {
+    let reason = reason.into();
+    eprintln!(
+        "D3D12-COMMAND-SIGNATURE REFUSED {CREATE_COMMAND_SIGNATURE_LABEL} slot=41 {reason} -> {:#010x}",
+        hr as u32
+    );
+    record_call(CREATE_COMMAND_SIGNATURE_LABEL, hr as i64, reason);
+    hr
+}
+
+extern "system" fn create_command_signature(
+    this: *mut DeviceObject,
+    desc: *const c_void,
+    root: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return refuse_command_signature("null output", E_INVALIDARG);
+    }
+    // SAFETY: checked non-null.
+    unsafe { out.write(std::ptr::null_mut()) };
+    if this.is_null() || iid.is_null() {
+        return refuse_command_signature("null device or IID", E_INVALIDARG);
+    }
+    // SAFETY: the title supplies the ABI descriptor and its referenced argument.
+    let signature = match unsafe { decode_command_signature(desc.cast()) } {
+        Ok(signature) => signature,
+        Err(reason) => return refuse_command_signature(reason, E_INVALIDARG),
+    };
+    if !root.is_null() {
+        return refuse_command_signature("root signatures are not supported", E_INVALIDARG);
+    }
+    // SAFETY: checked non-null; the title supplies the IID and live device.
+    let (iid, device) = unsafe { (iid.read_unaligned(), &*this) };
+    if iid != IID_ID3D12_COMMAND_SIGNATURE {
+        return refuse_command_signature("unsupported interface", E_NOINTERFACE);
+    }
+    if device.host.is_null() {
+        note_missing(CREATE_COMMAND_SIGNATURE_LABEL);
+        return E_NOTIMPL;
+    }
+    let host_desc = CommandSignatureDesc {
+        byte_stride: signature.byte_stride,
+        count: 1,
+        arguments: &signature.argument,
+        node_mask: signature.node_mask,
+    };
+    // ID3D12DeviceVtbl in d3d12.h: after SetStablePowerState, before GetResourceTiling.
+    // SAFETY: the device is a live host ID3D12Device with this method at slot 41.
+    let create = unsafe {
+        host_method::<HostCreateCommandSignature>(device.host, pc::device::CREATE_COMMAND_SIGNATURE)
+    };
+    let mut host = std::ptr::null_mut();
+    let hr = create(
+        device.host,
+        std::ptr::from_ref(&host_desc).cast(),
+        root,
+        &iid,
+        &mut host,
+    );
+    let detail = format!(
+        "console_type={:#x} host_type={:#x} stride={} node_mask={:#x}",
+        signature.console_kind, signature.argument[0], signature.byte_stride, signature.node_mask,
+    );
+    if hr < 0 || host.is_null() {
+        return refuse_command_signature(detail, if hr < 0 { hr } else { E_FAIL });
+    }
+    // ID3D12CommandSignature adds no methods to ID3D12Pageable. The translated
+    // record uses the same stride and payload, so host ExecuteIndirect can use
+    // this interface directly once that command is implemented.
+    // SAFETY: checked non-null; transfer the host's returned COM reference.
+    unsafe { out.write(host) };
+    let status = if hr == S_OK { " S_OK" } else { "" };
+    eprintln!(
+        "D3D12-COMMAND-SIGNATURE slot=41 {detail} -> {:#010x}{status}",
+        hr as u32
+    );
+    record_call(CREATE_COMMAND_SIGNATURE_LABEL, hr as i64, detail);
+    hr
 }
 
 /// The shared queue construction: both device entry points produce the same
@@ -5073,6 +5256,7 @@ fn device_vtable() -> &'static DeviceVTable {
         table[28] = create_heap as *const () as usize;
         table[36] = create_fence as *const () as usize;
         table[39] = create_query_heap as *const () as usize;
+        table[CREATE_COMMAND_SIGNATURE_SLOT] = create_command_signature as *const () as usize;
         table[48] = create_command_queue_x as *const () as usize;
         table[70] = create_placed_srv as *const () as usize;
         table[71] = create_placed_uav as *const () as usize;
@@ -5209,6 +5393,192 @@ pub fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[repr(C)]
+    struct SignatureTestDesc {
+        stride: u32,
+        count: u32,
+        arguments: *const [u32; 4],
+        nodes: u32,
+    }
+
+    type SignatureTestCreate = extern "system" fn(
+        *mut DeviceObject,
+        *const c_void,
+        *mut c_void,
+        *const Guid,
+        *mut *mut c_void,
+    ) -> i32;
+
+    const SIGNATURE_TEST_IID: Guid = Guid {
+        data1: 0xc36a_797c,
+        data2: 0xec80,
+        data3: 0x4f0a,
+        data4: [0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1],
+    };
+
+    fn signature_test_create() -> SignatureTestCreate {
+        let slot = device_vtable().0[41];
+        assert_ne!(slot, device_missing_unknown as *const () as usize);
+        // SAFETY: the title calls the filled slot 41 through this ABI.
+        unsafe { std::mem::transmute(slot) }
+    }
+
+    #[test]
+    fn command_signature_slot_refuses_a_null_description_or_output() {
+        let create = signature_test_create();
+        let device = std::ptr::from_ref(device()).cast_mut();
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(
+            create(
+                device,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &SIGNATURE_TEST_IID,
+                &mut out,
+            ),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+
+        let argument = [0; 4];
+        let desc = SignatureTestDesc {
+            stride: 16,
+            count: 1,
+            arguments: &argument,
+            nodes: 0,
+        };
+        assert_eq!(
+            create(
+                device,
+                std::ptr::from_ref(&desc).cast(),
+                std::ptr::null_mut(),
+                &SIGNATURE_TEST_IID,
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn command_signature_slot_refuses_bad_records_before_checking_for_a_host() {
+        let create = signature_test_create();
+        let device = std::ptr::from_ref(device()).cast_mut();
+        for (stride, count, kind, missing_arguments, hr) in [
+            (16, 1, 2, false, E_INVALIDARG),
+            (8, 1, 2, false, E_INVALIDARG),
+            (16, 1, 0x1234, false, E_INVALIDARG),
+            (16, 0, 0, false, E_INVALIDARG),
+            (16, 1, 0, true, E_INVALIDARG),
+            (16, 1, 0, false, E_NOTIMPL),
+        ] {
+            let argument = [kind, 0, 0, 0];
+            let desc = SignatureTestDesc {
+                stride,
+                count,
+                arguments: if missing_arguments {
+                    std::ptr::null()
+                } else {
+                    &argument
+                },
+                nodes: 0,
+            };
+            let mut out = std::ptr::dangling_mut::<c_void>();
+            assert_eq!(
+                create(
+                    device,
+                    std::ptr::from_ref(&desc).cast(),
+                    std::ptr::null_mut(),
+                    &SIGNATURE_TEST_IID,
+                    &mut out,
+                ),
+                hr,
+                "stride={stride} count={count} type={kind:#x} null args={missing_arguments}"
+            );
+            assert!(out.is_null());
+        }
+    }
+
+    #[repr(C)]
+    struct SignatureTestHost {
+        vtable: *const usize,
+        received: Option<(u32, u32, [u32; 4], u32, Guid, bool)>,
+    }
+
+    extern "system" fn signature_test_host_create(
+        this: *mut c_void,
+        desc: *const c_void,
+        root: *mut c_void,
+        iid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> i32 {
+        // SAFETY: the test supplies the mock device. The caller must supply the PC
+        // descriptor, IID and writable output, each valid for this call.
+        unsafe {
+            let host = &mut *this.cast::<SignatureTestHost>();
+            let desc = &*desc.cast::<SignatureTestDesc>();
+            host.received = Some((
+                desc.stride,
+                desc.count,
+                *desc.arguments,
+                desc.nodes,
+                *iid,
+                root.is_null(),
+            ));
+            out.write(this);
+        }
+        S_OK
+    }
+
+    #[test]
+    fn command_signature_slot_sends_each_observed_shape_to_host_slot_41() {
+        let create = signature_test_create();
+        let mut table = [0; 42];
+        table[41] = signature_test_host_create as *const () as usize;
+        let mut host = SignatureTestHost {
+            vtable: table.as_ptr(),
+            received: None,
+        };
+        let mut device = DeviceObject {
+            vtable: device_vtable().0.as_ptr(),
+            _reserved: 0,
+            _null_constant_buffer: 0,
+            out_of_line: [0; 16],
+            host: std::ptr::from_mut(&mut host).cast(),
+            refs: AtomicUsize::new(1),
+        };
+        for (stride, console_kind, host_kind) in [
+            (16, 0, 0),
+            (20, 1, 1),
+            (12, 0x69, 2),
+            (12, 2, 2),
+            (12, 0xa, 0xa),
+        ] {
+            let argument = [console_kind, 0, 0, 0];
+            let desc = SignatureTestDesc {
+                stride,
+                count: 1,
+                arguments: &argument,
+                nodes: 0,
+            };
+            let mut out = std::ptr::null_mut();
+            assert_eq!(
+                create(
+                    &mut device,
+                    std::ptr::from_ref(&desc).cast(),
+                    std::ptr::null_mut(),
+                    &SIGNATURE_TEST_IID,
+                    &mut out,
+                ),
+                S_OK
+            );
+            assert_eq!(out, device.host);
+            assert_eq!(
+                host.received.take(),
+                Some((stride, 1, [host_kind, 0, 0, 0], 0, SIGNATURE_TEST_IID, true))
+            );
+        }
+    }
 
     #[test]
     fn the_configuration_has_the_console_layout() {
