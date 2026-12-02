@@ -6,12 +6,14 @@
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void};
 use std::fs::File;
+use std::io::Read as _;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
+use riptide_bcpack::{TABLES_SIZE, Tables};
 use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, OPEN_EXISTING};
 use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
@@ -591,13 +593,47 @@ const BCPACK: u64 = 0xf << 1;
 const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
 
+const BCPACK_TABLES_ENV: &str = "RIPTIDE_BCPACK_TABLES";
+
+fn bcpack_tables() -> Result<&'static Tables, i32> {
+    static TABLES: OnceLock<Result<Tables, ()>> = OnceLock::new();
+    TABLES
+        .get_or_init(|| {
+            load_bcpack_tables().map_err(|reason| {
+                eprintln!("MISSING-DSTORAGE bcpack tables: {reason}");
+            })
+        })
+        .as_ref()
+        .map_err(|()| E_NOTIMPL)
+}
+
+fn load_bcpack_tables() -> Result<Tables, String> {
+    let path = std::env::var_os(BCPACK_TABLES_ENV)
+        .ok_or_else(|| format!("{BCPACK_TABLES_ENV} is not set"))?;
+    let path = std::path::PathBuf::from(path);
+    let mut bytes = Vec::with_capacity(TABLES_SIZE + 1);
+    File::open(&path)
+        .and_then(|file| file.take(TABLES_SIZE as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    Tables::parse(&bytes).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+enum Compression {
+    None,
+    Zlib,
+    BcPack {
+        format: u8,
+        intermediate_size: Option<usize>,
+    },
+}
+
 struct Read {
     source: Arc<File>,
     destination: NonNull<u8>,
     offset: u64,
     source_size: usize,
     destination_size: usize,
-    zlib: bool,
+    compression: Compression,
 }
 
 // SAFETY: for accepted requests the title supplies a CPU destination and
@@ -611,8 +647,12 @@ impl Read {
     fn decode(request: &Request) -> Result<Self, i32> {
         let options = request.options;
         let unsupported = options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE);
-        if options & BCPACK != 0 {
-            note_missing_kind("BCPack", Some((options & BCPACK) >> 1));
+        // Bits 1-4 hold the BC format number, or zero for no BCPack transform.
+        let format = ((options & BCPACK) >> 1) as u8;
+        match format {
+            0 | 1 | 3..=7 => {}
+            2 => note_missing_kind("BCPack BC2", Some(2)),
+            _ => note_missing_kind("BCPack format", Some(u64::from(format))),
         }
         if options & PAGE_DESTINATION != 0 {
             note_missing_kind("Page/GPU destination", Some(PAGE_DESTINATION));
@@ -623,12 +663,22 @@ impl Read {
         if unsupported != 0 {
             note_missing_kind("Unsupported request options", Some(unsupported));
         }
-        if options & !ZLIB != 0 {
+        if options & !(ZLIB | BCPACK) != 0 || format == 2 || format > 7 {
             return Err(E_NOTIMPL);
         }
         let destination = NonNull::new(request.destination).ok_or(E_INVALIDARG)?;
         let zlib = options & ZLIB != 0;
-        if !zlib && request.source_size > request.destination_size {
+        let compression = match (format, zlib) {
+            (0, false) => Compression::None,
+            (0, true) => Compression::Zlib,
+            (format, zlib) => Compression::BcPack {
+                format,
+                intermediate_size: zlib.then_some(request.intermediate_size as usize),
+            },
+        };
+        if matches!(compression, Compression::None)
+            && request.source_size > request.destination_size
+        {
             return Err(E_INVALIDARG);
         }
         // SAFETY: this ABI request uses a live object for its file source.
@@ -644,19 +694,62 @@ impl Read {
             offset: request.offset,
             source_size: request.source_size as usize,
             destination_size: request.destination_size as usize,
-            zlib,
+            compression,
         })
     }
 
     /// Read and decode the source before touching the destination. This also
     /// permits a destination whose initial contents are not initialized.
-    /// See `dstorage.rs:1620-1680, 1791-1843` in the reference translator.
+    /// The console applies zlib first, then BCPack (the reference translator's
+    /// `dstorage.rs:1640-1675`).
     fn execute(&self) -> Result<(), i32> {
-        let mut source = Vec::new();
-        source
-            .try_reserve_exact(self.source_size)
-            .map_err(|_| E_OUTOFMEMORY)?;
-        source.resize(self.source_size, 0);
+        match self.compression {
+            Compression::None => self.write(&self.read_source()?),
+            Compression::Zlib => self.write(&inflate(&self.read_source()?, self.destination_size)?),
+            Compression::BcPack {
+                format,
+                intermediate_size,
+            } => {
+                let tables = bcpack_tables()?;
+                let invalid = |reason: &str| {
+                    note_missing_kind("BCPack data", Some(u64::from(format)));
+                    tracing::warn!(
+                        format,
+                        reason,
+                        offset = self.offset,
+                        "DSTORAGE BCPack failed"
+                    );
+                    INVALID_DATA
+                };
+                let source = self.read_source()?;
+                let packed = if let Some(size) = intermediate_size {
+                    let packed = inflate(&source, size).map_err(|hr| {
+                        if hr == INVALID_DATA {
+                            invalid("invalid zlib stream or BCPack intermediate size")
+                        } else {
+                            hr
+                        }
+                    })?;
+                    if packed.len() != size {
+                        return Err(invalid(
+                            "BCPack intermediate size does not match zlib output",
+                        ));
+                    }
+                    packed
+                } else {
+                    source
+                };
+                let mut output = buffer(self.destination_size)?;
+                riptide_bcpack::decode(format, &packed, &mut output, tables)
+                    .map_err(|err| invalid(err.0))?;
+                self.write(&output);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_source(&self) -> Result<Vec<u8>, i32> {
+        let mut source = buffer(self.source_size)?;
         let mut done = 0;
         while done < source.len() {
             let offset = self.offset.checked_add(done as u64).ok_or(E_INVALIDARG)?;
@@ -669,23 +762,7 @@ impl Read {
                 Err(error) => return Err(from_win32(&error)),
             }
         }
-        if self.zlib {
-            // One scratch byte lets the inflater distinguish a valid empty
-            // stream from insufficient space (`dstorage.rs:1682-1727`).
-            let mut output = Vec::new();
-            let len = self.destination_size.max(1);
-            output.try_reserve_exact(len).map_err(|_| E_OUTOFMEMORY)?;
-            output.resize(len, 0);
-            let (bytes, result) =
-                zlib_rs::decompress_slice(&mut output, &source, zlib_rs::InflateConfig::default());
-            if result != zlib_rs::ReturnCode::Ok || bytes.len() > self.destination_size {
-                return Err(INVALID_DATA);
-            }
-            self.write(bytes);
-        } else {
-            self.write(&source);
-        }
-        Ok(())
+        Ok(source)
     }
 
     fn write(&self, contents: &[u8]) {
@@ -700,6 +777,27 @@ impl Read {
             )
         };
     }
+}
+
+fn buffer(size: usize) -> Result<Vec<u8>, i32> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
+    bytes.resize(size, 0);
+    Ok(bytes)
+}
+
+fn inflate(source: &[u8], size: usize) -> Result<Vec<u8>, i32> {
+    // One scratch byte lets the inflater distinguish a valid empty stream
+    // from insufficient space (`dstorage.rs:1682-1727`).
+    let mut output = buffer(size.max(1))?;
+    let (bytes, result) =
+        zlib_rs::decompress_slice(&mut output, source, zlib_rs::InflateConfig::default());
+    let written = bytes.len();
+    if result != zlib_rs::ReturnCode::Ok || written > size {
+        return Err(INVALID_DATA);
+    }
+    output.truncate(written);
+    Ok(output)
 }
 
 struct Completion {
@@ -1224,6 +1322,17 @@ mod tests {
     }
 
     fn enqueue(queue: &Com, file: &Com, dst: &mut [u8], options: u64, offset: u64, size: u32) {
+        enqueue_sizes(queue, file, dst, options, offset, (size, 0));
+    }
+
+    fn enqueue_sizes(
+        queue: &Com,
+        file: &Com,
+        dst: &mut [u8],
+        options: u64,
+        offset: u64,
+        (size, intermediate): (u32, u32),
+    ) {
         let call: extern "system" fn(*mut c_void, *const c_void) = queue.slot(3);
         // The console passes 0x48 bytes; all pointers passed as ABI words retain
         // exposed provenance until the worker publishes completion.
@@ -1234,7 +1343,7 @@ mod tests {
             dst.len() as u64,
             file.0.expose_provenance() as u64,
             offset,
-            u64::from(size),
+            u64::from(size) | (u64::from(intermediate) << 32),
             0, // tag
             0, // name
         ];
@@ -1313,6 +1422,136 @@ mod tests {
             zlib_rs::compress_slice(&mut buffer, bytes, zlib_rs::DeflateConfig::new(6));
         assert_eq!(code, zlib_rs::ReturnCode::Ok);
         packed.to_vec()
+    }
+
+    fn synthetic_bcpack_tables() -> Vec<u8> {
+        const MODEL_BYTES: usize = 128 * 9 * 2;
+        const BC4_RANK_OFFSET: usize = MODEL_BYTES + 256 + 64 + 256;
+        let mut tables = vec![0; TABLES_SIZE];
+        let (models, _) = tables[..MODEL_BYTES].as_chunks_mut::<18>();
+        for (m, model) in models.iter_mut().enumerate() {
+            let group = m / 16;
+            model.as_chunks_mut::<2>().0[..group + 2].fill((1u16 << (15 - group)).to_le_bytes());
+        }
+        for (i, rank) in tables[BC4_RANK_OFFSET..][..64].iter_mut().enumerate() {
+            *rank = (i as u8 & 7) | ((i as u8 >> 3) << 4);
+        }
+        tables
+    }
+
+    #[test]
+    fn bcpack_requests_and_table_errors() {
+        // Isolate the process-wide cache and pass the environment before launch.
+        const CHILD: &str = "RIPTIDE_TEST_BCPACK_CHILD";
+        let Ok(case) = std::env::var(CHILD) else {
+            for (case, bytes, expected_log) in [
+                ("valid", Some(synthetic_bcpack_tables()), "BCPack BC2"),
+                ("missing", None, "RIPTIDE_BCPACK_TABLES is not set"),
+                ("short", Some(vec![0]), "wrong size"),
+                ("invalid", Some(vec![0; TABLES_SIZE]), "empty bucket"),
+            ] {
+                let tables = bytes.map(|bytes| Fixture::new(&bytes));
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "--exact",
+                        "hle::dstorage::tests::bcpack_requests_and_table_errors",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, case)
+                    .env_remove(BCPACK_TABLES_ENV);
+                if let Some(tables) = &tables {
+                    child.env(BCPACK_TABLES_ENV, &tables.0);
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{case}:\n{stdout}\n{stderr}");
+                assert!(stdout.contains("1 passed"), "{case}: {stdout}");
+                assert!(stderr.contains(expected_log), "{case}: {stderr}");
+                if case == "valid" {
+                    assert!(stderr.contains("MISSING-DSTORAGE BCPack data"), "{stderr}");
+                } else {
+                    assert_eq!(stderr.matches("MISSING-DSTORAGE bcpack tables:").count(), 1);
+                }
+            }
+            return;
+        };
+
+        // One synthetic BC4 block: endpoints 138 and 125, and rank symbols
+        // 0..7 with the test table's low/high 3-bit index pairs.
+        let packed = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x04, 0x04, 0x03, 0x03,
+            0x03, 0x03, 0x01, 0x01, 0x01, 0x01, 0x40, 0x40, 0x40, 0x40, 0x01, 0x01, 0x00, 0x00,
+            0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x05, 0x00, 0x04, 0x08, 0x0c, 0x02, 0x02,
+            0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x03, 0x03, 0x03, 0x03, 0x40, 0x40, 0x40, 0x40, 0x00, 0x00, 0x00, 0x00, 0x10, 0x14,
+            0x18, 0x1c, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let expected = [0x8a, 0x7d, 0x80, 0x30, 0x10, 0x85, 0x71, 0x04];
+        let inflated = packed.len() as u32;
+        let compressed = zlib(&packed);
+        let mut destinations = [[0xa5; 10]; 8];
+        let factory = factory();
+        let fixture = Fixture::new(&[packed.as_slice(), &compressed].concat());
+        let file = fixture.open(&factory);
+        let queue = new_queue(&factory);
+        let status = new_status(&factory, 8);
+        let cases = [
+            (8, 0, (inflated, 0), 8, S_OK),
+            (
+                9,
+                u64::from(inflated),
+                (compressed.len() as u32, inflated),
+                8,
+                S_OK,
+            ),
+            (8, 0, (0, 0), 8, INVALID_DATA), // Empty packed stream.
+            (8, 0, (inflated / 2, 0), 8, INVALID_DATA), // Truncated stream.
+            (8, 0, (inflated, 0), 7, INVALID_DATA), // Partial BC4 block.
+            (
+                9,
+                u64::from(inflated),
+                (compressed.len() as u32, inflated + 1),
+                8,
+                INVALID_DATA,
+            ),
+            (4, 0, (inflated, 0), 8, E_NOTIMPL), // BC2.
+            (8 | PAGE_DESTINATION, 0, (inflated, 0), 8, E_NOTIMPL),
+        ];
+        let count = if case == "valid" { cases.len() } else { 2 };
+        for (i, &(options, offset, sizes, len, _)) in cases[..count].iter().enumerate() {
+            enqueue_sizes(
+                &queue,
+                &file,
+                &mut destinations[i][1..=len],
+                options,
+                offset,
+                sizes,
+            );
+            enqueue_status(&queue, &status, i as u32);
+            assert!(!complete(&status, i as u32));
+        }
+        assert_eq!(destinations, [[0xa5; 10]; 8]);
+        queue_call(&queue, 6);
+        // Wait for every write before a test failure can drop the destinations.
+        let results: Vec<_> = (0..count).map(|i| wait(&status, i as u32)).collect();
+        for (i, &hr) in results.iter().enumerate() {
+            let want = if case == "valid" {
+                cases[i].4
+            } else {
+                E_NOTIMPL
+            };
+            assert_eq!(hr, want, "{case}: request {i}");
+            if want == S_OK {
+                assert_eq!(destinations[i][1..9], expected);
+                assert_eq!((destinations[i][0], destinations[i][9]), (0xa5, 0xa5));
+            } else {
+                assert_eq!(destinations[i], [0xa5; 10]);
+            }
+        }
     }
 
     #[test]
@@ -1408,7 +1647,7 @@ mod tests {
 
         enqueue(&queue, &file, &mut eof, 0, 3, 4);
         queue_call(&queue, 6);
-        enqueue(&queue, &file, &mut unsupported, 2, 0, 4); // BCPack
+        enqueue(&queue, &file, &mut unsupported, 4, 0, 4); // BC2
         enqueue_status(&queue, &status, 0);
         enqueue(&queue, &file, &mut good, 0, 1, 4);
         enqueue_status(&queue, &status, 1);
@@ -1430,9 +1669,9 @@ mod tests {
         let queue = new_queue(&factory);
         let status = new_status(&factory, 5);
 
-        // BCPack, page/GPU destination, memory source, unknown transform,
-        // and a repeated BCPack call (one log line for the kind).
-        for (index, options) in [2, 1 << 21, 1 << 22, 1 << 5, 2].into_iter().enumerate() {
+        // Unknown BC format, page/GPU destination, memory source, unknown
+        // transform, and a repeated call (one log line for the kind).
+        for (index, options) in [30, 1 << 21, 1 << 22, 1 << 5, 30].into_iter().enumerate() {
             enqueue(&queue, &file, &mut destinations[index], options, 0, 4);
             enqueue_status(&queue, &status, index as u32);
         }

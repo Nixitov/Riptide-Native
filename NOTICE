@@ -91,5 +91,18 @@ crates/riptide-loader/src/hle/dstorage.rs (queue and status interfaces)
   Changes: one FIFO worker for file reads into CPU memory, with raw and zlib
   support; unsupported request kinds return a named failure.
 
+crates/riptide-bcpack (decoder and synthetic tests)
+  Source: ported from the reference translator (GPL-3.0-or-later)
+  Reference: bcpack.rs:1-1172, 1182-1494
+  Commit: 88ab327d286d41e038f650655f52e0fa7e3efd7b (2026-11-28)
+  Changes: platform-independent decoder and table parser for BC1 and BC3-BC7.
+  The format tables are not included or covered by this notice.
+
+crates/riptide-loader/src/hle/dstorage.rs (BCPack request routing)
+  Source: adapted from the reference translator (GPL-3.0-or-later)
+  Reference: dstorage.rs:1240-1249, 1640-1745
+  Changes: file reads into CPU memory can apply zlib and then BCPack.
+  The loader reads user-supplied tables once per process.
+
 No game files, game-derived binaries or assets are part of this repository.
 The title is supplied by the user at runtime. See CONTRIBUTING.md.
