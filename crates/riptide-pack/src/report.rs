@@ -1,7 +1,7 @@
 //! Build and check an offline pack without translating any shaders.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs, io,
     path::{Path, PathBuf},
@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     Census, Coverage, Pack, PackBuilder, PackError, PipelineKey, Stage,
-    census::{PipelineKind, StageInput, stage_name},
+    census::{CensusNote, PipelineKind, StageInput, stage_name},
 };
 
 /// A non-fatal reason why a declared stage is not in the pack.
@@ -51,6 +51,10 @@ pub struct BuildReport {
     pub pipelines: Vec<PipelineReport>,
     /// Entries count unique stored keys; hits and misses count census stage references.
     pub coverage: Coverage,
+    /// Scan notes in census order. These do not affect pack contents.
+    pub notes: Vec<CensusNote>,
+    /// The scan omitted input. An unknown stage counts because it has no pipeline row.
+    pub incomplete: bool,
     pub pack_size_bytes: usize,
     /// Time to read and validate the pack after writing it.
     pub load_time: Duration,
@@ -67,6 +71,16 @@ impl BuildReport {
             self.pack_size_bytes
         )
         .unwrap();
+        let mut counts = BTreeMap::new();
+        for note in &self.notes {
+            *counts.entry(note.kind).or_insert(0usize) += 1;
+        }
+        if self.incomplete {
+            let reasons: Vec<_> = counts.keys().map(ToString::to_string).collect();
+            writeln!(text, "coverage: INCOMPLETE ({})", reasons.join(", ")).unwrap();
+        } else {
+            text.push_str("coverage: complete\n");
+        }
         text.push_str("\nstage entries hits misses\n");
         for stage in Stage::ALL {
             let row = self.coverage.get(stage);
@@ -102,6 +116,25 @@ impl BuildReport {
                     blake3::Hash::from_bytes(key.hash).to_hex()
                 )
                 .unwrap();
+            }
+        }
+        if !self.notes.is_empty() {
+            text.push_str("\nscan notes\n");
+            for (kind, count) in counts {
+                writeln!(text, "{kind}: {count}").unwrap();
+            }
+            for note in &self.notes {
+                write!(text, "  {}", note.kind).unwrap();
+                if let Some(module) = &note.module {
+                    write!(text, " module={module}").unwrap();
+                }
+                if let Some(offset) = note.offset {
+                    write!(text, " offset={offset:#x}").unwrap();
+                }
+                if !note.detail.is_empty() {
+                    write!(text, " {}", note.detail).unwrap();
+                }
+                text.push('\n');
             }
         }
         text
@@ -201,6 +234,8 @@ pub fn build_pack(census: &Census, blobs: &Path, out: &Path) -> Result<BuildRepo
         root_hash: pack.root_hash(),
         pipelines,
         coverage,
+        notes: census.notes().to_vec(),
+        incomplete: !census.notes().is_empty(),
         pack_size_bytes: bytes.len(),
         load_time,
     })

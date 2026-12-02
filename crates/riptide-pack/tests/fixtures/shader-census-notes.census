@@ -1,0 +1,10 @@
+# skip-malformed module=shader%20module%25.dll offset=0x10 error=ContainerSize at byte 0x18
+pipeline shader%20module%25.dll+0x100 graphics
+stage PS 45a5aeab78b924eab99072273e9135f41655c9ae139a6975475a8c692ac4b2a1 -
+# unknown-stage module=shader%20module%25.dll offset=0x800 kind=0x1234
+pipeline shader%20module%25.dll+0xfffe mesh
+stage MS 8ad96b4efbd34df29cbe03dbcb04dc9ba468b568dd5221481675e4a072e7bd08 -
+# skip-container-cap module=capped.bin offset=0x40 size=512 limit=256
+# skip-file-cap module=large.bin size=1024 limit=512
+# timeout module=partial.bin offset=0x0
+# skip-malformed module=another.bin offset=0x30 error=ContainerSize at byte 0x18

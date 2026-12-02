@@ -21,9 +21,10 @@ validation errors give a nonzero exit status.
 The census is UTF-8 text. Use `pipeline <id> <graphics|compute|mesh>` followed
 by one or more `stage <stage> <source-hash> <flags>` lines. Use a unique
 printable ASCII token for each pipeline ID. Separate fields with whitespace.
-Blank lines and full-line `#` comments are ignored. Stage names are `VS`, `PS`,
-`CS`, `GS`, `HS`, `DS`, `MS`, and `AS`. Do not repeat a stage within one
-pipeline. The kind labels the pipeline; the stage lines specify what to check.
+Blank lines and full-line `#` comments are ignored, except for
+[named scan notes](2026-12-02-census-notes.md). Stage names are `VS`, `PS`, `CS`,
+`GS`, `HS`, `DS`, `MS`, and `AS`. Do not repeat a stage within one pipeline.
+The kind labels the pipeline; the stage lines specify what to check.
 
 Use a 64-digit hex BLAKE3 hash of the source container. The blob directory must
 exist. Each blob's filename is the lowercase source hash without an extension.
@@ -33,6 +34,10 @@ hex text. The directory provides one blob per source hash. Stages and flags
 can give the same blob different pack keys.
 
 ## Coverage
+
+The report header shows whether the census has notes for scan omissions.
+`coverage: complete` means no such notes were present. It does not mean each
+declared stage has an entry.
 
 A pipeline hits when all of its declared stages have entries. A miss lists
 each failed stage and its reason:
@@ -57,6 +62,7 @@ hashes with 64 repeats of `1`, `2`, and `4`, respectively. There is no file for
 ```text
 root hash: 6990fd94b8740367ceda88caef3fe7ce09037015b0d8e8343ff562383da39201
 pack size bytes: 308
+coverage: complete
 
 stage entries hits misses
 VS 1 2 0

@@ -4,8 +4,10 @@
 //! Its `stage <stage> <source-hash> <flags>` lines follow it. The ID is a
 //! unique printable ASCII token. Stage names are uppercase. Source hashes are
 //! 32 bytes in hex. Flags are canonical bytes in hex, or `-` for no flags.
-//! Fields are separated by whitespace. Blank lines and lines that start
-//! with `#` after indentation are ignored.
+//! Fields are separated by whitespace. Blank lines are ignored. After
+//! indentation, `#` followed by whitespace and one of `timeout`,
+//! `skip-file-cap`, `skip-container-cap`, `skip-malformed`, or `unknown-stage`
+//! starts a scan note. All other `#` lines are ignored, including unknown names.
 
 use std::{collections::BTreeSet, fmt};
 
@@ -45,9 +47,89 @@ pub struct PipelineInput {
     pub stages: Vec<StageInput>,
 }
 
-/// The validated pipelines of a census, in ID order.
+/// A diagnostic emitted by `shader-census` for an incomplete scan.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum CensusNoteKind {
+    Timeout,
+    SkipFileCap,
+    SkipContainerCap,
+    SkipMalformed,
+    UnknownStage,
+}
+
+impl fmt::Display for CensusNoteKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Timeout => "timeout",
+            Self::SkipFileCap => "skip-file-cap",
+            Self::SkipContainerCap => "skip-container-cap",
+            Self::SkipMalformed => "skip-malformed",
+            Self::UnknownStage => "unknown-stage",
+        })
+    }
+}
+
+/// A scan note and its location. A named note still counts if it lacks
+/// location fields or has an invalid offset.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CensusNote {
+    pub kind: CensusNoteKind,
+    /// The scanner's escaped module basename, when present.
+    pub module: Option<String>,
+    /// The byte offset in the module. File-cap notes do not have an offset.
+    pub offset: Option<u64>,
+    /// Text after the parsed location fields, such as `size` and `limit`.
+    pub detail: String,
+}
+
+impl CensusNote {
+    fn parse(comment: &str) -> Option<Self> {
+        let (name, fields) = split_token(comment.strip_prefix(char::is_whitespace)?);
+        let kind = match name {
+            "timeout" => CensusNoteKind::Timeout,
+            "skip-file-cap" => CensusNoteKind::SkipFileCap,
+            "skip-container-cap" => CensusNoteKind::SkipContainerCap,
+            "skip-malformed" => CensusNoteKind::SkipMalformed,
+            "unknown-stage" => CensusNoteKind::UnknownStage,
+            _ => return None,
+        };
+        let (token, rest) = split_token(fields);
+        let module = token
+            .strip_prefix("module=")
+            .filter(|name| !name.is_empty());
+        let mut detail = if module.is_some() { rest } else { fields };
+        let mut offset = None;
+        if module.is_some() && kind != CensusNoteKind::SkipFileCap {
+            let (token, rest) = split_token(detail);
+            if let Some(value) = token
+                .strip_prefix("offset=0x")
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            {
+                offset = Some(value);
+                detail = rest;
+            }
+        }
+        Some(Self {
+            kind,
+            module: module.map(str::to_owned),
+            offset,
+            detail: detail.to_owned(),
+        })
+    }
+}
+
+fn split_token(text: &str) -> (&str, &str) {
+    let text = text.trim_start();
+    text.split_once(char::is_whitespace)
+        .map_or((text, ""), |(token, rest)| (token, rest.trim_start()))
+}
+
+/// The validated pipelines and scan notes of a census.
 #[derive(Debug)]
-pub struct Census(Vec<PipelineInput>);
+pub struct Census {
+    pipelines: Vec<PipelineInput>,
+    notes: Vec<CensusNote>,
+}
 
 /// Why a census could not be parsed. Line numbers start at 1.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
@@ -74,12 +156,17 @@ impl Census {
     /// Parse a census. Each pipeline must declare at least one stage.
     pub fn parse(input: &str) -> Result<Self, CensusError> {
         let mut pipelines = Vec::new();
+        let mut notes = Vec::new();
         let mut ids = BTreeSet::new();
         let mut current: Option<(usize, PipelineInput)> = None;
         for (index, text) in input.lines().enumerate() {
             let line = index + 1;
             let text = text.trim();
-            if text.is_empty() || text.starts_with('#') {
+            if let Some(comment) = text.strip_prefix('#') {
+                notes.extend(CensusNote::parse(comment));
+                continue;
+            }
+            if text.is_empty() {
                 continue;
             }
             let mut fields = text.split_whitespace();
@@ -147,12 +234,17 @@ impl Census {
             pipelines.push(finish_pipeline(last)?);
         }
         pipelines.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-        Ok(Self(pipelines))
+        Ok(Self { pipelines, notes })
     }
 
     /// Return pipelines in ID order, with each pipeline's stages in wire order.
     pub fn pipelines(&self) -> &[PipelineInput] {
-        &self.0
+        &self.pipelines
+    }
+
+    /// Return scan notes in input order.
+    pub fn notes(&self) -> &[CensusNote] {
+        &self.notes
     }
 }
 

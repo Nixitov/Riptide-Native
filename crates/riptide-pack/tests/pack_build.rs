@@ -10,6 +10,7 @@ use riptide_pack::{
 };
 
 const FIXTURE: &str = include_str!("fixtures/pack-build.census");
+const SCANNER_CENSUS: &str = include_str!("fixtures/shader-census-notes.census");
 const VERTEX_HASH: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
 struct TestDir(PathBuf);
@@ -165,6 +166,8 @@ fn pack_build_is_deterministic_and_reports_each_pipeline_and_stage() {
         assert_eq!((row.entries, row.hits, row.misses), expected, "{stage:?}");
     }
     let report = first.render_without_timing();
+    assert_eq!(report, include_str!("fixtures/pack-build-report.txt"));
+    assert!(!first.incomplete);
     assert!(report.contains("GS 0 0 0 no entries"));
     assert!(report.contains("DS 0 0 0 no entries"));
     assert!(report.contains("HS 0 0 1 no entries"));
@@ -224,4 +227,144 @@ fn cli_writes_the_pack_and_report_on_misses_but_fails_on_invalid_input() {
             .contains("line 2: bad source hash")
     );
     assert!(!invalid_path.exists());
+}
+
+#[test]
+fn cli_reports_scanner_notes_without_changing_the_pack() {
+    let dir = TestDir::new("scan-notes");
+    let blobs = dir.blobs();
+    let input = dir.0.join("input.census");
+    let build = |text: &str, pack_name: &str| {
+        fs::write(&input, text).unwrap();
+        let pack_path = dir.0.join(pack_name);
+        let result = Command::new(env!("CARGO_BIN_EXE_pack-build"))
+            .arg("--census")
+            .arg(&input)
+            .arg("--blobs")
+            .arg(&blobs)
+            .arg("--out")
+            .arg(&pack_path)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        (
+            String::from_utf8(result.stdout).unwrap(),
+            fs::read(pack_path).unwrap(),
+        )
+    };
+    for (hash, bytes) in [
+        (
+            "45a5aeab78b924eab99072273e9135f41655c9ae139a6975475a8c692ac4b2a1",
+            b"DXIL-ps",
+        ),
+        (
+            "8ad96b4efbd34df29cbe03dbcb04dc9ba468b568dd5221481675e4a072e7bd08",
+            b"DXIL-ms",
+        ),
+    ] {
+        fs::write(blobs.join(hash), bytes).unwrap();
+    }
+    let (noted, noted_pack) = build(SCANNER_CENSUS, "noted.hsh");
+    let clean_input = SCANNER_CENSUS
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (clean, clean_pack) = build(&clean_input, "clean.hsh");
+    assert_eq!(noted_pack, clean_pack);
+    assert_eq!(noted.lines().next(), clean.lines().next());
+    assert!(noted.contains("shader%20module%25.dll+0x100 graphics Hit"));
+    assert!(noted.contains("shader%20module%25.dll+0xfffe mesh Hit"));
+    assert!(noted.contains(
+        "\ncoverage: INCOMPLETE (timeout, skip-file-cap, skip-container-cap, skip-malformed, unknown-stage)\n"
+    ));
+    assert!(noted.contains(concat!(
+        "\nscan notes\n",
+        "timeout: 1\n",
+        "skip-file-cap: 1\n",
+        "skip-container-cap: 1\n",
+        "skip-malformed: 2\n",
+        "unknown-stage: 1\n",
+        "  skip-malformed module=shader%20module%25.dll offset=0x10 error=ContainerSize at byte 0x18\n",
+        "  unknown-stage module=shader%20module%25.dll offset=0x800 kind=0x1234\n",
+        "  skip-container-cap module=capped.bin offset=0x40 size=512 limit=256\n",
+        "  skip-file-cap module=large.bin size=1024 limit=512\n",
+        "  timeout module=partial.bin offset=0x0\n",
+        "  skip-malformed module=another.bin offset=0x30 error=ContainerSize at byte 0x18\n",
+    )));
+    assert!(clean.contains("\ncoverage: complete\n"));
+    assert!(!clean.contains("scan notes"));
+}
+
+#[test]
+fn census_retains_typed_scanner_notes_and_ignores_other_comments() {
+    use riptide_pack::census::CensusNoteKind::*;
+
+    let census = Census::parse(&format!(
+        "{SCANNER_CENSUS}  # explanatory comment\n# skip-custom module=ignored\n#timeout\n\
+           # timeout\n# timeout module=partial.bin offset=invalid"
+    ))
+    .unwrap();
+    let expected = [
+        (
+            SkipMalformed,
+            Some("shader%20module%25.dll"),
+            Some(0x10),
+            "error=ContainerSize at byte 0x18",
+        ),
+        (
+            UnknownStage,
+            Some("shader%20module%25.dll"),
+            Some(0x800),
+            "kind=0x1234",
+        ),
+        (
+            SkipContainerCap,
+            Some("capped.bin"),
+            Some(0x40),
+            "size=512 limit=256",
+        ),
+        (SkipFileCap, Some("large.bin"), None, "size=1024 limit=512"),
+        (Timeout, Some("partial.bin"), Some(0), ""),
+        (
+            SkipMalformed,
+            Some("another.bin"),
+            Some(0x30),
+            "error=ContainerSize at byte 0x18",
+        ),
+        (Timeout, None, None, ""),
+        (Timeout, Some("partial.bin"), None, "offset=invalid"),
+    ];
+    let actual: Vec<_> = census
+        .notes()
+        .iter()
+        .map(|note| {
+            (
+                note.kind,
+                note.module.as_deref(),
+                note.offset,
+                note.detail.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn each_scan_note_kind_makes_coverage_incomplete() {
+    let dir = TestDir::new("each-scan-note");
+    let blobs = dir.blobs();
+    let out = dir.0.join("out.hsh");
+    for line in SCANNER_CENSUS.lines().filter(|line| line.starts_with('#')) {
+        let census = Census::parse(line).unwrap();
+        let report = build_pack(&census, &blobs, &out).unwrap();
+        assert!(report.incomplete, "{line}");
+        assert_eq!(report.notes, census.notes());
+        let kind = line.split_whitespace().nth(1).unwrap();
+        assert!(
+            report
+                .render_without_timing()
+                .contains(&format!("\ncoverage: INCOMPLETE ({kind})\n"))
+        );
+    }
 }

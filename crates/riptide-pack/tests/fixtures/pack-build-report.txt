@@ -1,0 +1,30 @@
+root hash: 6990fd94b8740367ceda88caef3fe7ce09037015b0d8e8343ff562383da39201
+pack size bytes: 308
+coverage: complete
+
+stage entries hits misses
+VS 1 2 0
+PS 0 0 1 no entries
+CS 1 2 1
+GS 0 0 0 no entries
+HS 0 0 1 no entries
+DS 0 0 0 no entries
+MS 1 1 0
+AS 0 0 1 no entries
+
+pipeline kind outcome
+dispatch compute Hit
+  CS key c7e90a8f9a6deb0279b6be8c793ce34146b3606cd1a05e0797ce671efae6fc8d
+dispatch_alias compute Hit
+  CS key c7e90a8f9a6deb0279b6be8c793ce34146b3606cd1a05e0797ce671efae6fc8d
+draw graphics Miss PS:BlobMissing
+  VS key 69c835193363c4a7f77d60edc7f8459bfba6931b976d3bc9f12d24a8aab97b61
+  PS key 6af2b07fb0672b7635db143ebb4341537875b906a4b16669f0968f2ed88dcb2b
+empty compute Miss CS:EmptyBlob
+  CS key 9b1a4f62e6511f6e23cce51aee5a35abefc0deb2f90f6a6bbf2c1c11d8244b18
+hull graphics Miss HS:UnsupportedStage
+  VS key 69c835193363c4a7f77d60edc7f8459bfba6931b976d3bc9f12d24a8aab97b61
+  HS key 0d441d6435354fc8bf847412719e459d5f81627a36236376a4b427b66689ddb1
+mesh mesh Miss AS:UnsupportedStage
+  MS key d604c563465fb064a8cb0446855dbe21d8eaa79dd5dd4c532d4559ea312283f1
+  AS key 64b74d42a90ec95dfaf639e3ee15aa04158cc1e15eb85aefcfcde35ab56c7fe7
