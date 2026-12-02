@@ -149,6 +149,15 @@ crates/riptide-dxbc/src/checksum.rs
   Licence: University of Illinois/NCSA Open Source License (LLVM Release License)
   Changes: std-only Rust port with explicit little-endian reads and writes.
 
+crates/riptide-dxbc/src/psv0.rs
+  Source: https://github.com/microsoft/DirectXShaderCompiler
+  Upstream: include/dxc/DxilContainer/DxilPipelineStateValidation.h and
+  lib/DxilContainer/DxilPipelineStateValidation.cpp
+  Commit: b6a4228f970e6900a4caaf54e8ba95bf0d22f939 (v1.10.2611)
+  Licence: University of Illinois/NCSA Open Source License (LLVM Release License)
+  Changes: checked Rust reader and writer based on the layout, plus a minimal
+  compute builder with DXC's validator version mapping.
+
 Copyright (C) Microsoft Corporation. All rights reserved.
 Copyright (c) 2003-2015 University of Illinois at Urbana-Champaign.
 All rights reserved.

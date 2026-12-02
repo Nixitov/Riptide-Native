@@ -4,6 +4,7 @@
 //! parser reads the 16-byte DXBC digest but does not verify the checksum.
 #![forbid(unsafe_code)]
 
+pub mod psv0;
 pub mod scan;
 
 mod checksum;

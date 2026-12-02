@@ -9,11 +9,18 @@ use std::{
     process::ExitCode,
 };
 
-use riptide_dxbc::{Container, ReplaceError};
+use riptide_dxbc::{
+    Container, ReplaceError,
+    psv0::{Psv0, RuntimeVersion},
+};
 
-const USAGE: &str = "Usage: repack --template <in> --dxil <bitcode> -o <out>";
+const USAGE: &str = "\
+Usage: repack --template <in> --dxil <bitcode> -o <out>
+       [--psv0 <payload> | --build-psv0 x,y,z [--valver major.minor] [--entry-name name]]
+Builds compute PSV0 only. Set --valver and --entry-name from the replacement module
+(defaults: 1.0 and main, as in the writer control).";
 
-fn repack(template: &[u8], bitcode: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+fn repack(template: &[u8], bitcode: &[u8], psv0: Option<&[u8]>) -> Result<Vec<u8>, Box<dyn Error>> {
     let container = Container::parse(template)?;
     if container.xdat.is_some() {
         return Err(
@@ -45,37 +52,114 @@ fn repack(template: &[u8], bitcode: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
     program.extend_from_slice(bitcode);
     program.resize(program.len().next_multiple_of(4), 0);
     program.extend_from_slice(suffix);
-    Ok(container.replace_part(*b"DXIL", &program)?)
+    let output = container.replace_part(*b"DXIL", &program)?;
+    match psv0 {
+        Some(payload) => Ok(Container::parse(&output)?.replace_part(*b"PSV0", payload)?),
+        None => Ok(output),
+    }
 }
 
-fn paths(mut args: impl Iterator<Item = OsString>) -> Option<(OsString, OsString, OsString)> {
-    let (mut template, mut bitcode, mut output) = (None, None, None);
+struct Args {
+    template: OsString,
+    bitcode: OsString,
+    output: OsString,
+    psv0: Option<Psv0Input>,
+}
+
+enum Psv0Input {
+    File(OsString),
+    Compute {
+        threads: [u32; 3],
+        version: RuntimeVersion,
+        entry_name: String,
+    },
+}
+
+fn parse_args(mut args: impl Iterator<Item = OsString>) -> Option<Args> {
+    let (mut template, mut bitcode, mut output, mut file) = (None, None, None, None);
+    let (mut build, mut valver, mut entry_name) = (None, None, None);
     while let Some(option) = args.next() {
         let path = match option.to_str()? {
             "--template" => &mut template,
             "--dxil" => &mut bitcode,
             "-o" => &mut output,
+            "--psv0" => &mut file,
+            "--build-psv0" => &mut build,
+            "--valver" => &mut valver,
+            "--entry-name" => &mut entry_name,
             _ => return None,
         };
         if path.replace(args.next()?).is_some() {
             return None;
         }
     }
-    Some((template?, bitcode?, output?))
+    let psv0 = match (file, build) {
+        (None, Some(build)) => {
+            let mut values = build.to_str()?.split(',');
+            let mut threads = [0; 3];
+            for dimension in &mut threads {
+                *dimension = values.next()?.parse().ok()?;
+            }
+            if values.next().is_some() {
+                return None;
+            }
+            let version = match valver {
+                Some(value) => {
+                    let (major, minor) = value.to_str()?.split_once('.')?;
+                    RuntimeVersion::for_validator(major.parse().ok()?, minor.parse().ok()?)
+                }
+                None => RuntimeVersion::V0,
+            };
+            let entry_name = match entry_name {
+                Some(name) => name.into_string().ok()?,
+                None => "main".to_owned(),
+            };
+            Some(Psv0Input::Compute {
+                threads,
+                version,
+                entry_name,
+            })
+        }
+        (file, None) if valver.is_none() && entry_name.is_none() => file.map(Psv0Input::File),
+        _ => return None,
+    };
+    Some(Args {
+        template: template?,
+        bitcode: bitcode?,
+        output: output?,
+        psv0,
+    })
 }
 
-fn run(template: OsString, bitcode: OsString, output: OsString) -> Result<(), Box<dyn Error>> {
-    let bytes = repack(&fs::read(template)?, &fs::read(bitcode)?)?;
-    fs::write(output, bytes)?;
+fn run(args: Args) -> Result<(), Box<dyn Error>> {
+    let psv0 = match args.psv0 {
+        Some(Psv0Input::File(path)) => {
+            let payload = fs::read(path)?;
+            Psv0::parse(&payload)?;
+            Some(payload)
+        }
+        Some(Psv0Input::Compute {
+            threads,
+            version,
+            entry_name,
+        }) => Some(Psv0::build_compute(threads, version, &entry_name)?.to_bytes()),
+        None => None,
+    };
+    let bytes = repack(
+        &fs::read(args.template)?,
+        &fs::read(args.bitcode)?,
+        psv0.as_deref(),
+    )?;
+    fs::write(args.output, bytes)?;
     Ok(())
 }
 
 fn main() -> ExitCode {
-    let Some((template, bitcode, output)) = paths(env::args_os().skip(1)) else {
+    let Some(args) = parse_args(env::args_os().skip(1)) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    if let Err(error) = run(template, bitcode, output) {
+    if let Err(error) = run(args) {
         eprintln!("repack: {error}");
         return ExitCode::FAILURE;
     }
@@ -92,7 +176,7 @@ mod tests {
         let template = include_bytes!("../tests/fixtures/cs_6_0.dxbc");
         let before = Container::parse(template).unwrap();
         let bitcode = b"BC\xc0\xdeLOCAL";
-        let bytes = repack(template, bitcode).unwrap();
+        let bytes = repack(template, bitcode, None).unwrap();
         let after = Container::parse(&bytes).unwrap();
         let part = after
             .parts
@@ -108,6 +192,25 @@ mod tests {
         assert_eq!(&program[20..24], &9u32.to_le_bytes());
         assert_eq!(&bytes[after.bitcode_range.clone()], bitcode);
         assert_eq!(&program[33..], &[0; 3]);
+        assert_eq!(after.verify_checksum(), Ok(()));
+    }
+
+    #[test]
+    fn also_replaces_psv0_with_the_control_layout() {
+        let template = include_bytes!("../tests/fixtures/cs_6_0.dxbc");
+        let replacement = riptide_dxbc::psv0::Psv0::build_compute(
+            [1, 1, 1],
+            riptide_dxbc::psv0::RuntimeVersion::V0,
+            "main",
+        )
+        .unwrap()
+        .to_bytes();
+        let bitcode = b"BC\xc0\xdeLOCAL";
+        let bytes = repack(template, bitcode, Some(&replacement)).unwrap();
+        let after = Container::parse(&bytes).unwrap();
+        let part = after.parts.iter().find(|p| p.fourcc == *b"PSV0").unwrap();
+        assert_eq!(&bytes[part.data_range.clone()], replacement);
+        assert_eq!(&bytes[after.bitcode_range.clone()], bitcode);
         assert_eq!(after.verify_checksum(), Ok(()));
     }
 }
