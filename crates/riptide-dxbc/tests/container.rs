@@ -1,4 +1,4 @@
-use riptide_dxbc::{Container, ErrorKind, ParseError};
+use riptide_dxbc::{Container, ErrorKind, ParseError, ReplaceError};
 
 const DXIL: usize = 60;
 const BITCODE: usize = 172;
@@ -46,6 +46,57 @@ fn console_fixture() -> Vec<u8> {
     bytes[XBOP..188].copy_from_slice(b"xbopdemo");
     bytes[188..END].copy_from_slice(b"XBCHdemo");
     bytes
+}
+
+#[test]
+fn round_trip_preserves_the_declared_bytes_including_gaps() {
+    let mut bytes = console_fixture();
+    bytes.splice(52..52, *b"GAP!");
+    word(&mut bytes, 32, 56); // Unsorted part table.
+    word(&mut bytes, 36, 40);
+    word(&mut bytes, 24, END as u32 + 4);
+    bytes.extend_from_slice(b"not part of the container");
+
+    let parsed = Container::parse(&bytes).unwrap();
+    assert_eq!(parsed.to_bytes(), bytes[..END + 4]);
+}
+
+#[test]
+fn replacing_dxil_preserves_other_bytes_and_relocates_later_parts() {
+    let mut original = console_fixture();
+    original[40..].rotate_left(12); // Move SFI0 to the end, after DXIL.
+    original.splice(184..184, *b"GAP!");
+    word(&mut original, 24, 200);
+    word(&mut original, 32, 188); // SFI0, first in the table but last in the body.
+    word(&mut original, 36, 40);
+    let template = Container::parse(&original).unwrap();
+
+    let mut pc_program = original[48..72].to_vec();
+    word(&mut pc_program, 4, 8);
+    word(&mut pc_program, 16, 16);
+    pc_program.extend_from_slice(b"BC\xc0\xdeHOST");
+    let output = template.replace_part(*b"DXIL", &pc_program).unwrap();
+    let repacked = Container::parse(&output).unwrap();
+    assert_eq!(&output[72..80], b"BC\xc0\xdeHOST");
+    assert_eq!(repacked.bitcode_range, 72..80);
+    assert_eq!(&output[80..], &original[184..]);
+    assert_eq!(&output[32..40], &[84, 0, 0, 0, 40, 0, 0, 0]);
+    assert_eq!(&output[20..24], &original[20..24]);
+    assert_eq!(&output[24..28], &96u32.to_le_bytes());
+    assert_eq!(&output[28..32], &original[28..32]);
+    assert_ne!(repacked.digest, template.digest);
+    assert_eq!(repacked.verify_checksum(), Ok(()));
+    assert_eq!(template.to_bytes(), original);
+}
+
+#[test]
+fn replacing_an_unknown_part_returns_its_fourcc() {
+    let original = console_fixture();
+    let template = Container::parse(&original).unwrap();
+    assert_eq!(
+        template.replace_part(*b"WHAT", &[]),
+        Err(ReplaceError::UnknownPart(*b"WHAT"))
+    );
 }
 
 #[test]
@@ -132,6 +183,16 @@ fn validates_headers_and_offset_fields() {
         let mut bytes = original.clone();
         word(&mut bytes, at, value);
         expect_error(&bytes, kind, error_at);
+    }
+}
+
+#[test]
+fn rejects_empty_and_truncated_part_tables() {
+    let mut bytes = console_fixture();
+    word(&mut bytes, 24, 32);
+    for count in [0, 1] {
+        word(&mut bytes, 28, count);
+        expect_error(&bytes, ErrorKind::PartCount, 28);
     }
 }
 

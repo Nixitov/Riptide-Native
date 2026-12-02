@@ -1,4 +1,4 @@
-//! Read a DXBC container and locate DXIL bitcode without running a bitcode reader.
+//! Read and repack DXBC containers without running a DXIL bitcode reader.
 //!
 //! All ranges and error offsets are relative to the start of the input. The
 //! parser reads the 16-byte DXBC digest but does not verify the checksum.
@@ -6,10 +6,16 @@
 
 pub mod scan;
 
+mod checksum;
+mod repack;
+
+pub use repack::ReplaceError;
+
 use std::fmt;
 use std::ops::Range;
 
 const HEADER_SIZE: usize = 32;
+const CHECKSUM_END: usize = 20;
 const PART_HEADER_SIZE: usize = 8;
 const PROGRAM_HEADER_SIZE: usize = 24;
 const BITCODE_HEADER_OFFSET: usize = 8;
@@ -33,6 +39,7 @@ pub struct Container {
     pub xdat: Option<Xdat>,
     /// Full indexed compiler options record, including its `xbop` tag.
     pub xbop: Option<Range<usize>>,
+    bytes: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -101,6 +108,21 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// The stored checksum does not match the DXC retail checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChecksumMismatch {
+    pub stored: [u8; 16],
+    pub computed: [u8; 16],
+}
+
+impl fmt::Display for ChecksumMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DXBC retail checksum mismatch")
+    }
+}
+
+impl std::error::Error for ChecksumMismatch {}
+
 impl ErrorKind {
     fn at(self, offset: usize) -> ParseError {
         ParseError { kind: self, offset }
@@ -127,7 +149,7 @@ impl Container {
         }
         let bytes = &bytes[..size];
         let count = word(bytes, 28)? as usize;
-        if count > (size - HEADER_SIZE) / 4 {
+        if count == 0 || count > (size - HEADER_SIZE) / 4 {
             return Err(PartCount.at(28));
         }
         let table_end = HEADER_SIZE + count * 4;
@@ -191,6 +213,11 @@ impl Container {
         }
 
         let (xdat, xbop) = parse_xdat(bytes, base, &bitcode_range, program_end)?;
+        let mut original = Vec::new();
+        original
+            .try_reserve_exact(size)
+            .map_err(|_| Capacity.at(24))?;
+        original.extend_from_slice(bytes);
         Ok(Self {
             digest: field(bytes, 4)?,
             version: (
@@ -204,7 +231,26 @@ impl Container {
             bitcode_range,
             xdat,
             xbop,
+            bytes: original,
         })
+    }
+
+    /// Check the original bytes with DXC's retail checksum. `parse` does not
+    /// call this method: console containers may use a different checksum.
+    pub fn verify_checksum(&self) -> Result<(), ChecksumMismatch> {
+        let mut stored = [0; 16];
+        stored.copy_from_slice(&self.bytes[4..CHECKSUM_END]);
+        let computed = checksum::retail(&self.bytes[CHECKSUM_END..]);
+        if stored == computed {
+            Ok(())
+        } else {
+            Err(ChecksumMismatch { stored, computed })
+        }
+    }
+
+    /// Copy the original declared bytes, without checking or updating the checksum.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.bytes.clone()
     }
 }
 
