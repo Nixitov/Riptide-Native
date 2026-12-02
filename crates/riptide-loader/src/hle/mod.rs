@@ -13,6 +13,7 @@ pub mod gameinput;
 pub mod kernel;
 pub mod resource_watch;
 pub mod shader;
+pub(crate) mod submit;
 pub mod winhttp;
 pub mod xasync;
 pub mod xgameruntime;
