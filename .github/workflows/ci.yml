@@ -65,6 +65,16 @@ jobs:
       - name: Check the visual-regression list
         run: python3 tools/visual-regressions.py
 
+      - name: Self-test N5 and N6 checkers
+        run: |
+          python3 tools/measurement-log.test.py
+          python3 tools/memory-report.test.py
+
+      - name: Check the N5 and N6 plan examples
+        run: |
+          python3 tools/measurement-log.py
+          python3 tools/memory-report.py
+
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
