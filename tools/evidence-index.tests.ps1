@@ -1,0 +1,121 @@
+<#
+.SYNOPSIS
+Self-test for tools/evidence-index.ps1 with a temporary evidence tree. No Pester.
+
+.EXAMPLE
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/evidence-index.tests.ps1
+#>
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$generator = Join-Path $PSScriptRoot 'evidence-index.ps1'
+$hostExe = (Get-Process -Id $PID).Path
+$root = Join-Path ([System.IO.Path]::GetTempPath()) ('evidence-index-selftest-' + [guid]::NewGuid().ToString('N'))
+$index = Join-Path $root 'INDEX.md'
+
+function Assert-Run {
+    param([int]$Code, [string]$Message, [switch]$Check)
+
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $generator, '-Path', $root)
+    if ($Check) { $arguments += '-Check' }
+    $output = & $hostExe @arguments | Out-String
+    if ($LASTEXITCODE -ne $Code -or -not $output.Contains($Message)) {
+        throw "Expected exit $Code and '$Message'; got exit ${LASTEXITCODE}: $output"
+    }
+}
+
+try {
+    $day = Join-Path $root '2026-12-02'
+    $nested = Join-Path $day 'a'
+    New-Item -ItemType Directory -Path $nested -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $day 'a #.md'), @'
+~~~text
+# This is output, not the title
+~~~
+# Path date [2026-12-01] #
+```json
+skip this block
+```
+```PoWeRsHeLl
+echo `hi` | Write-Output
+skip this line
+```
+'@)
+    [System.IO.File]::WriteAllText((Join-Path $day 'z.md'), @'
+# Empty first fence
+```sh
+
+echo not the first line
+```
+```
+echo not the first fence
+```
+'@)
+    [System.IO.File]::WriteAllText((Join-Path $nested 'INDEX.md'), @'
+```
+echo bare fence
+```
+'@)
+    [System.IO.File]::WriteAllText((Join-Path $day 'README.md'), '# Ignore this readme')
+    $headingFixture = Join-Path $root 'heading.md'
+    $headingText = @'
+## Heading date 2026-12-03 ({0})
+```text
+echo {1}
+```
+'@ -f ('Vi' + 'cTory'), ('FOX' + 'hound')
+    [System.IO.File]::WriteAllText($headingFixture, $headingText)
+
+    Assert-Run 1 'docs/evidence/INDEX.md is missing' -Check
+    Assert-Run 0 'INDEX.md'
+    $firstBytes = [System.IO.File]::ReadAllBytes($index)
+    $first = [System.Text.Encoding]::UTF8.GetString($firstBytes)
+    $expected = @'
+## 2026-12-03
+
+- [Heading date 2026-12-03 (\<reference-translator\>)](heading.md): `echo <reference-translator>`
+
+## 2026-12-02
+
+- [Path date \[2026-12-01\]](2026-12-02/a%20%23.md): `` echo `hi` | Write-Output ``
+- [INDEX.md](2026-12-02/a/INDEX.md): `echo bare fence`
+- [Empty first fence](2026-12-02/z.md): no command
+'@ -replace "`r`n", "`n"
+    if (-not $first.Contains($expected) -or $first -match 'README\.md|missing date|(?i:v[i]ctory|fo[x]hound)') {
+        throw "Index does not match the fixture: $first"
+    }
+    if ([System.IO.File]::ReadAllText($headingFixture) -cne $headingText) {
+        throw 'Input evidence changed.'
+    }
+    if ($first.Contains("`r") -or $first[0] -eq [char]0xFEFF -or -not $first.EndsWith("`n")) {
+        throw 'Expected UTF-8 without BOM and LF line endings.'
+    }
+    Assert-Run 0 'INDEX.md'
+    if ([Convert]::ToBase64String($firstBytes) -cne [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($index))) {
+        throw 'Second run changed the index bytes.'
+    }
+    Assert-Run 0 'docs/evidence/INDEX.md is up to date' -Check
+
+    [System.IO.File]::WriteAllText($index, ($first -replace "`n", "`r`n"))
+    Assert-Run 1 'docs/evidence/INDEX.md is stale' -Check
+    if (-not [System.IO.File]::ReadAllText($index).Contains("`r`n")) {
+        throw '-Check rewrote the stale index.'
+    }
+
+    [System.IO.File]::WriteAllText((Join-Path $root 'undated.md'), 'No heading, date, or fence.')
+    Assert-Run 1 'undated.md: missing date'
+    $summary = [System.IO.File]::ReadAllText($index)
+    if (-not $summary.Contains('## Missing dates') -or
+        -not $summary.Contains('[undated.md](undated.md): no command; missing date')) {
+        throw "Index does not name the undated evidence: $summary"
+    }
+    Assert-Run 1 'undated.md: missing date' -Check
+
+    Write-Output 'PASS evidence-index self-test'
+}
+finally {
+    if (Test-Path -LiteralPath $root) {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
+}

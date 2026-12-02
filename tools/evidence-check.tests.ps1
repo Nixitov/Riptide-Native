@@ -134,6 +134,7 @@ All tests passed.
 try {
     Set-Content -LiteralPath (Join-Path $good 'valid.md') -Value $valid -Encoding UTF8
     Set-Content -LiteralPath (Join-Path $good 'README.md') -Value $readme -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $good 'INDEX.md') -Value '# Generated index, not an evidence entry' -Encoding UTF8
     Set-Content -LiteralPath (Join-Path $bad 'missing-command.md') -Value $missingCommand -Encoding UTF8
     Set-Content -LiteralPath (Join-Path $bad 'missing-result.md') -Value $missingResult -Encoding UTF8
     Set-Content -LiteralPath (Join-Path $bad 'missing-date.md') -Value $missingDate -Encoding UTF8
@@ -172,7 +173,7 @@ try {
 
     Write-Output 'PASS valid file in default and strict mode'
     Write-Output 'PASS inline command passes compatibility and fails strict'
-    Write-Output 'PASS README.md is skipped'
+    Write-Output 'PASS README.md and INDEX.md are skipped'
     Write-Output 'PASS missing command, result and date are named and exit 1'
     Write-Output 'PASS missing directory exits 2'
     Write-Output 'PASS evidence-check self-test'

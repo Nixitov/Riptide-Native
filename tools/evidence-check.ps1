@@ -15,7 +15,7 @@ Default (compatibility) mode accepts the forms this repository already uses:
   command : a Command: line and a non-empty fenced block;
   result  : a Result: line or a Result heading.
 
-README.md files are skipped: they describe the directory, they are not evidence entries.
+README.md and the generated root INDEX.md are skipped: they are not evidence entries.
 
 .PARAMETER Path
 Directory to scan. Defaults to ../docs/evidence relative to this script.
@@ -47,9 +47,10 @@ if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
 }
 
 $root = (Resolve-Path -LiteralPath $Path).ProviderPath
+$index = Join-Path $root 'INDEX.md'
 $files = @(
     Get-ChildItem -LiteralPath $root -Recurse -Filter '*.md' -File -ErrorAction Stop |
-        Where-Object { $_.Name -ine 'README.md' } |
+        Where-Object { $_.Name -ine 'README.md' -and $_.FullName -ine $index } |
         Sort-Object FullName
 )
 

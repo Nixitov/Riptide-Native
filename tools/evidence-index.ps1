@@ -1,0 +1,154 @@
+<#
+.SYNOPSIS
+Generates docs/evidence/INDEX.md, or checks whether it is current.
+
+.DESCRIPTION
+The first YYYY-MM-DD in the relative path takes precedence over a date in the
+first ATX heading outside code fences. If there is no heading, use the file name.
+Within a date, entries are sorted by relative path (ordinal, case-sensitive).
+
+Command fences use three or more backticks, up to three leading spaces, and
+either no label or one of sh, powershell, and text (case-insensitive).
+Use the first physical line of the first matching fence, with whitespace
+trimmed. A blank or absent line is shown as "no command" and is not an error.
+An undated file goes in the Missing dates summary and causes exit 1 in either
+mode. Only the generated index is written, as UTF-8 without BOM with LF endings.
+
+.PARAMETER Path
+Evidence directory. Defaults to ../docs/evidence relative to this script.
+
+.PARAMETER Check
+Compare the index bytes without writing. Exit 1 if missing or stale.
+
+.EXAMPLE
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/evidence-index.ps1
+
+.EXAMPLE
+pwsh -NoProfile -File tools/evidence-index.ps1 -Check
+#>
+[CmdletBinding()]
+param(
+    [string]$Path = '',
+    [switch]$Check
+)
+
+$ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($Path)) {
+    $Path = Join-Path (Split-Path -Parent $PSScriptRoot) 'docs/evidence'
+}
+if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+    Write-Output "error: not a directory: $Path"
+    exit 2
+}
+
+$root = (Resolve-Path -LiteralPath $Path).ProviderPath
+$separator = [System.IO.Path]::DirectorySeparatorChar
+$prefix = $root.TrimEnd($separator, [System.IO.Path]::AltDirectorySeparatorChar) + $separator
+$index = Join-Path $root 'INDEX.md'
+$paths = [System.Collections.Generic.List[string]]::new()
+foreach ($file in Get-ChildItem -LiteralPath $root -Recurse -File) {
+    if ($file.Extension -ieq '.md' -and $file.Name -ine 'README.md') {
+        $relative = $file.FullName.Substring($prefix.Length).Replace($separator, [char]'/')
+        if ($relative -ine 'INDEX.md') { $paths.Add($relative) }
+    }
+}
+$paths.Sort([StringComparer]::Ordinal)
+
+# Keep reference names out of display text. Do not alter evidence paths or files.
+$referenceNames = [regex]::new('v[i]ctory|fo[x]hound', 'IgnoreCase, CultureInvariant')
+$byDate = @{}
+$undated = [System.Collections.Generic.List[string]]::new()
+$datePattern = '(?<![0-9])[0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9])'
+
+foreach ($relative in $paths) {
+    $file = Join-Path $root $relative
+    $heading = ''
+    $command = $null
+    $closingFence = ''
+    foreach ($line in [System.IO.File]::ReadLines($file)) {
+        if ($closingFence) {
+            if ($line -cmatch $closingFence) {
+                $closingFence = ''
+                if ($takeCommand) { $command = '' }
+            } elseif ($takeCommand) {
+                $command = $line.Trim()
+                $takeCommand = $false
+            }
+        } elseif ($line -cmatch '^ {0,3}(`{3,}|~{3,})(.*)$') {
+            $fence = $Matches[1]
+            $label = $Matches[2].Trim()
+            # A backtick fence cannot have backticks in its info string.
+            if ($fence[0] -eq [char]0x60 -and $label.Contains('`')) { continue }
+            $closingFence = '^ {0,3}' + $fence[0] + '{' + $fence.Length + ',}[ \t]*$'
+            $takeCommand = ($null -eq $command -and $fence[0] -eq [char]0x60 -and
+                $label -in @('', 'sh', 'powershell', 'text'))
+        } elseif (-not $heading -and $line -cmatch '^ {0,3}#{1,6}[ \t]+(.+)$') {
+            $heading = ($Matches[1] -replace '[ \t]+#+[ \t]*$', '').Trim()
+        }
+        if ($heading -and $null -ne $command) { break }
+    }
+
+    $date = [regex]::Match($relative, $datePattern).Value
+    if (-not $date) { $date = [regex]::Match($heading, $datePattern).Value }
+    $title = if ($heading) { $heading } else { [System.IO.Path]::GetFileName($file) }
+    $title = $referenceNames.Replace($title, '<reference-translator>') -replace '([\\`*_\[\]<>~&])', '\$1'
+    $link = ($relative.Split('/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+    $summary = 'no command'
+    if ($command) {
+        $command = $referenceNames.Replace($command, '<reference-translator>')
+        # Make the code span delimiter longer than any backtick run in the line.
+        $width = 1
+        foreach ($run in [regex]::Matches($command, '`+')) {
+            $width = [Math]::Max($width, $run.Length + 1)
+        }
+        $delimiter = '`' * $width
+        $summary = if ($width -eq 1) { "$delimiter$command$delimiter" } else { "$delimiter $command $delimiter" }
+    }
+    $entry = '- [{0}]({1}): {2}' -f $title, $link, $summary
+    if ($date) {
+        if (-not $byDate.ContainsKey($date)) { $byDate[$date] = [System.Collections.Generic.List[string]]::new() }
+        $byDate[$date].Add($entry)
+    } else {
+        $undated.Add("$entry; missing date")
+        Write-Output "${relative}: missing date"
+    }
+}
+
+$lines = [System.Collections.Generic.List[string]]::new()
+$lines.Add('# Evidence index')
+$lines.Add('')
+$lines.Add('Generated by `tools/evidence-index.ps1`. Do not edit this file directly.')
+[string[]]$dates = @($byDate.Keys)
+[Array]::Sort($dates, [StringComparer]::Ordinal)
+[Array]::Reverse($dates)
+foreach ($date in $dates) {
+    $lines.Add('')
+    $lines.Add("## $date")
+    $lines.Add('')
+    $lines.AddRange($byDate[$date])
+}
+if ($undated.Count) {
+    $lines.Add('')
+    $lines.Add('## Missing dates')
+    $lines.Add('')
+    $lines.AddRange($undated)
+}
+$encoding = [System.Text.UTF8Encoding]::new($false)
+$bytes = $encoding.GetBytes(($lines -join "`n") + "`n")
+if ($Check) {
+    if (-not [System.IO.File]::Exists($index)) {
+        Write-Output 'docs/evidence/INDEX.md is missing; run tools/evidence-index.ps1'
+        exit 1
+    }
+    $actual = [System.IO.File]::ReadAllBytes($index)
+    if ([Convert]::ToBase64String($actual) -cne [Convert]::ToBase64String($bytes)) {
+        Write-Output 'docs/evidence/INDEX.md is stale; run tools/evidence-index.ps1'
+        exit 1
+    }
+    if (-not $undated.Count) { Write-Output 'docs/evidence/INDEX.md is up to date' }
+} else {
+    [System.IO.File]::WriteAllBytes($index, $bytes)
+    Write-Output ("wrote docs/evidence/INDEX.md ({0} entries; {1} missing dates)" -f $paths.Count, $undated.Count)
+}
+if ($undated.Count) { exit 1 }
+exit 0

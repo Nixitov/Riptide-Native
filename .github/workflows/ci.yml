@@ -20,6 +20,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check the evidence index
+        shell: pwsh
+        run: ./tools/evidence-index.ps1 -Check
+
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
