@@ -1,0 +1,15 @@
+[package]
+name = "riptide-pack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Offline content-addressed shader and pipeline pack"
+
+[dependencies]
+blake3.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
