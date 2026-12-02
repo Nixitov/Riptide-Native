@@ -678,32 +678,47 @@ mod tests {
     use windows_sys::Win32::System::Memory::{
         MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
-    fn page() -> *mut c_void {
-        // SAFETY: a fresh one-page private allocation.
-        let page = unsafe {
+    fn page() -> (*mut c_void, *mut u8) {
+        // Wine's is_inside_thread_stack (dlls/ntdll/unix/virtual.c) includes
+        // StackBase. A guard at that address is consumed as stack growth
+        // without calling the vectored handler. Use the second page, not the
+        // allocation base, which can equal StackBase.
+        // SAFETY: a fresh two-page private allocation.
+        let base = unsafe {
             VirtualAlloc(
                 std::ptr::null(),
-                PAGE as usize,
+                (2 * PAGE) as usize,
                 MEM_COMMIT | MEM_RESERVE,
                 PAGE_READWRITE,
             )
         };
-        assert!(!page.is_null(), "VirtualAlloc failed");
-        page
+        assert!(!base.is_null(), "VirtualAlloc failed");
+        // SAFETY: the second page is within the allocation.
+        let watched = unsafe { base.cast::<u8>().add(PAGE as usize) };
+        let mut stack_low = 0;
+        let mut stack_base = 0;
+        // SAFETY: both output pointers refer to writable locals.
+        unsafe { GetCurrentThreadStackLimits(&mut stack_low, &mut stack_base) };
+        assert_ne!(
+            watched as usize, stack_base,
+            "watched page must not start at the test thread's StackBase"
+        );
+        (base, watched)
     }
 
     #[test]
     fn a_watched_page_counts_a_read_then_a_write() {
-        let first = page();
+        let (base, first) = page();
         assert!(watch(first as u64, PAGE));
         // SAFETY: our own committed page; the guard is handled by the watch.
-        let value = unsafe { std::ptr::read_volatile(first as *const u8) };
+        let value = unsafe { first.read_volatile() };
         // SAFETY: the write turns the page read-only first and is handled too.
-        unsafe { std::ptr::write_volatile(first as *mut u8, value.wrapping_add(1)) };
+        unsafe { first.write_volatile(value.wrapping_add(1)) };
         // The second write must not be counted twice.
         // SAFETY: the page is read-write again.
-        unsafe { std::ptr::write_volatile(first as *mut u8, 7) };
+        unsafe { first.write_volatile(7) };
         let mut reads = 0;
         let mut writes = 0;
         for slot in &WATCHES {
@@ -716,15 +731,15 @@ mod tests {
         assert_eq!(writes, 1, "one write page, counted once");
         unwatch(first as u64);
         // SAFETY: our allocation, released once.
-        unsafe { VirtualFree(first, 0, MEM_RELEASE) };
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
     }
 
     #[test]
     fn a_watched_page_counts_a_direct_write() {
-        let second = page();
+        let (base, second) = page();
         assert!(watch(second as u64, PAGE));
         // SAFETY: our own committed page; the guard is handled by the watch.
-        unsafe { std::ptr::write_volatile(second as *mut u8, 1) };
+        unsafe { second.write_volatile(1) };
         let mut writes = 0;
         for slot in &WATCHES {
             if slot.base.load(Ordering::Acquire) == second as u64 {
@@ -734,6 +749,6 @@ mod tests {
         assert_eq!(writes, 1, "one write page");
         unwatch(second as u64);
         // SAFETY: our allocation, released once.
-        unsafe { VirtualFree(second, 0, MEM_RELEASE) };
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
     }
 }
