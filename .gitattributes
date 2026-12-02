@@ -1,2 +1,3 @@
 docs/evidence/INDEX.md text eol=lf
 crates/riptide-pack/tests/fixtures/*.txt text eol=lf
+crates/riptide-render/tests/fixtures/*.dxil binary
