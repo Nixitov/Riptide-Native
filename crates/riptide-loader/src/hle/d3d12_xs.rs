@@ -1680,7 +1680,7 @@ struct QueueObject {
     _pad: u32,
     desc: CommandQueueDesc,
     /// The console `CreateCommandQueueX` description (kind, flags, engine/pipe,
-    /// queue). Slot 26 returns this for an X queue; the standard queue returns
+    /// queue). GetDesc returns this for an X queue; the standard queue returns
     /// the host description.
     console: CommandQueueDescX,
     is_x: u32,
@@ -1877,6 +1877,48 @@ extern "system" fn queue_desc(this: *mut QueueObject, out: *mut CommandQueueDesc
     }
 }
 
+extern "system" fn queue_suspend(_this: *mut QueueObject, _flags: u32) -> i32 {
+    note_missing_hr("Queue.Suspend", E_NOTIMPL);
+    E_NOTIMPL
+}
+
+extern "system" fn queue_resume(_this: *mut QueueObject) -> i32 {
+    note_missing_hr("Queue.Resume", E_NOTIMPL);
+    E_NOTIMPL
+}
+
+extern "system" fn queue_copy_page_mappings_batch_x(
+    _this: *mut QueueObject,
+    _count: u32,
+    _batches: *const c_void,
+    _pool: u64,
+    _pool_pages: u32,
+    _flags: u32,
+) -> i32 {
+    note_missing_hr("Queue.CopyPageMappingsBatchX", E_NOTIMPL);
+    E_NOTIMPL
+}
+
+extern "system" fn queue_present_x(
+    _this: *mut QueueObject,
+    _count: u32,
+    _planes: *const c_void,
+    _parameters: *const c_void,
+) -> i32 {
+    note_missing_hr("Queue.PresentX", E_NOTIMPL);
+    E_NOTIMPL
+}
+
+extern "system" fn queue_execute_x(
+    _this: *mut QueueObject,
+    _count: u32,
+    _lists: *const *mut c_void,
+    _token: u64,
+    _flags: u32,
+) {
+    note_missing_hr("Queue.ExecuteCommandListsX", E_NOTIMPL);
+}
+
 extern "system" fn queue_missing_unknown(
     _this: *mut QueueObject,
     _a: usize,
@@ -1898,10 +1940,22 @@ fn queue_vtable() -> &'static QueueVTable {
         table[2] = queue_release as *const () as usize;
         table[7] = queue_parent_device as *const () as usize;
         table[10] = queue_execute as *const () as usize;
-        table[14] = queue_signal as *const () as usize;
+        // The title calls Signal at +0x2482608 and GetTimestampFrequency at
+        // +0x24841a6. These are console slots, not the host's pc::queue slots.
         table[15] = queue_wait as *const () as usize;
-        table[16] = queue_timestamp_frequency as *const () as usize;
+        table[16] = queue_signal as *const () as usize;
+        table[17] = queue_wait as *const () as usize;
+        table[18] = queue_timestamp_frequency as *const () as usize;
+        table[23] = queue_suspend as *const () as usize;
+        table[24] = queue_resume as *const () as usize;
+        // Keep Wait at 15 and GetDesc at 26 as well as 17 and 28: the
+        // reference translator (queue.rs:1482-1517) indicates the shift, but
+        // no title call site was found for either method.
         table[26] = queue_desc as *const () as usize;
+        table[28] = queue_desc as *const () as usize;
+        table[31] = queue_copy_page_mappings_batch_x as *const () as usize;
+        table[32] = queue_present_x as *const () as usize;
+        table[35] = queue_execute_x as *const () as usize;
         QueueVTable(table)
     })
 }
@@ -5767,6 +5821,204 @@ mod tests {
         assert_eq!(std::mem::offset_of!(CommandQueueDescX, flags), 4);
         assert_eq!(std::mem::offset_of!(CommandQueueDescX, engine_or_pipe), 8);
         assert_eq!(std::mem::offset_of!(CommandQueueDescX, queue), 12);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn test_queue(host: *mut c_void) -> QueueObject {
+        QueueObject {
+            vtable: queue_vtable().0.as_ptr(),
+            bits: 0,
+            refs: AtomicU32::new(1),
+            kind: 2,
+            _pad: 0,
+            desc: CommandQueueDesc {
+                kind: 2,
+                node_mask: 1,
+                ..CommandQueueDesc::default()
+            },
+            console: CommandQueueDescX::default(),
+            is_x: 0,
+            _console_pad: 0,
+            host,
+            device: std::ptr::null_mut(),
+        }
+    }
+
+    // Tail-call the slot as the title does. A wrong slot can have a different
+    // signature, so do not transmute it to the expected Rust function type.
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    unsafe extern "system" fn call_queue_slot(
+        _queue: *mut QueueObject,
+        _a: usize,
+        _b: usize,
+        _c: usize,
+        _d: usize,
+        _e: usize,
+        _slot: usize,
+    ) -> i32 {
+        std::arch::naked_asm!(
+            "mov rax, [rcx]",
+            "mov r10, [rsp + 0x38]", // seventh argument on Win64
+            "jmp qword ptr [rax + 8*r10]",
+        )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const TEST_QUEUE_FREQUENCY: u64 = 19_200_000;
+
+    #[cfg(target_arch = "x86_64")]
+    extern "system" fn fake_queue_frequency(_queue: *mut c_void, out: *mut u64) -> i32 {
+        // SAFETY: the test supplies an aligned and writable output address.
+        unsafe { out.write(TEST_QUEUE_FREQUENCY) };
+        S_OK
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    extern "system" fn fake_queue_signal(
+        _queue: *mut c_void,
+        fence: *mut c_void,
+        value: u64,
+    ) -> i32 {
+        // SAFETY: the test's fake host fence is a writable u64.
+        unsafe { fence.cast::<u64>().write(value) };
+        S_OK
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn console_queue_slot_16_signals_without_overwriting_the_fence_header() {
+        let mut host_table = [0; 17];
+        host_table[14] = fake_queue_signal as *const () as usize;
+        host_table[16] = fake_queue_frequency as *const () as usize;
+        let mut host_queue = host_table.as_ptr();
+        let mut queue = test_queue(std::ptr::from_mut(&mut host_queue).cast());
+        let mut host_value = 0u64;
+        let fence_table = fence_vtable().0.as_ptr();
+        let mut fence = FenceObject {
+            vtable: fence_table,
+            bits: 0,
+            refs: AtomicU32::new(1),
+            value: AtomicU64::new(0),
+            flags: 0,
+            _pad: 0,
+            initial: 0,
+            host: std::ptr::from_mut(&mut host_value).cast(),
+            device: std::ptr::null_mut(),
+        };
+        let fence_address = std::ptr::from_mut(&mut fence).addr();
+        fence_registry().lock().unwrap().insert(fence_address);
+        let value = 42;
+        // SAFETY: the objects and both host callees remain live. The fence
+        // header is writable so the old timestamp handler fails the assertion
+        // below rather than faulting.
+        let hr = unsafe { call_queue_slot(&mut queue, fence_address, value, 0, 0, 0, 16) };
+        fence_registry().lock().unwrap().remove(&fence_address);
+
+        assert_eq!(
+            fence.vtable, fence_table,
+            "slot 16 wrote to the fence header"
+        );
+        assert_eq!(hr, S_OK);
+        assert_eq!(host_value, value as u64);
+        assert_eq!(fence.value.load(Ordering::Relaxed), value as u64);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn console_queue_slot_18_writes_the_host_timestamp_frequency() {
+        let mut host_table = [0; 17];
+        host_table[16] = fake_queue_frequency as *const () as usize;
+        let mut host_queue = host_table.as_ptr();
+        let mut queue = test_queue(std::ptr::from_mut(&mut host_queue).cast());
+        let mut frequency = 0u64;
+        // SAFETY: the queue, host callee, and output are live.
+        let hr = unsafe {
+            call_queue_slot(
+                &mut queue,
+                std::ptr::from_mut(&mut frequency).addr(),
+                0,
+                0,
+                0,
+                0,
+                18,
+            )
+        };
+
+        assert_eq!(hr, S_OK);
+        assert_eq!(frequency, TEST_QUEUE_FREQUENCY);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn console_queue_unsupported_methods_are_named_missing() {
+        let mut queue = test_queue(std::ptr::null_mut());
+        let mut fence = 0u64;
+        // SAFETY: all calls use a live queue and their arguments fit the
+        // console ABI. No missing handler dereferences the arguments.
+        unsafe {
+            assert_eq!(
+                call_queue_slot(
+                    &mut queue,
+                    std::ptr::from_mut(&mut fence).addr(),
+                    42,
+                    0,
+                    0,
+                    0,
+                    17
+                ),
+                E_NOTIMPL,
+            );
+            let _ = call_queue_slot(&mut queue, 0, 0, 0, 0, 0, 23);
+            let _ = call_queue_slot(&mut queue, 0, 0, 0, 0, 0, 24);
+            assert_eq!(call_queue_slot(&mut queue, 0, 0, 0, 0, 0, 31), E_NOTIMPL);
+            assert_eq!(call_queue_slot(&mut queue, 0, 0, 0, 0, 0, 32), E_NOTIMPL);
+            let _ = call_queue_slot(&mut queue, 0, 0, 0, 0, 0, 35);
+        }
+
+        let missing = DEVICE_MISSING.get().unwrap().lock().unwrap();
+        let absent: Vec<_> = [
+            "Queue.Wait",
+            "Queue.Suspend",
+            "Queue.Resume",
+            "Queue.CopyPageMappingsBatchX",
+            "Queue.PresentX",
+            "Queue.ExecuteCommandListsX",
+        ]
+        .into_iter()
+        .filter(|label| !missing.contains(label))
+        .collect();
+        assert!(absent.is_empty(), "methods did not log by name: {absent:?}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn console_queue_slots_26_and_28_copy_the_description() {
+        let mut queue = test_queue(std::ptr::null_mut());
+        for slot in [26, 28] {
+            let mut desc = CommandQueueDesc::default();
+            // SAFETY: the queue and writable description remain live.
+            unsafe {
+                let _ = call_queue_slot(
+                    &mut queue,
+                    std::ptr::from_mut(&mut desc).addr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    slot,
+                );
+            }
+            assert_eq!(
+                desc,
+                CommandQueueDesc {
+                    kind: 2,
+                    node_mask: 1,
+                    ..CommandQueueDesc::default()
+                },
+                "slot {slot}"
+            );
+        }
     }
 
     #[test]
