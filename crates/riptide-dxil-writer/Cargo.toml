@@ -1,0 +1,14 @@
+[package]
+name = "riptide-dxil-writer"
+description = "Write unabbreviated LLVM 3.7 DXIL bitcode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+riptide-dxil = { path = "../riptide-dxil" }
+
+[lints]
+workspace = true

@@ -198,6 +198,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "riptide-dxil-writer"
+version = "0.0.0"
+dependencies = [
+ "riptide-dxil",
+]
+
+[[package]]
 name = "riptide-loader"
 version = "0.0.0"
 dependencies = [

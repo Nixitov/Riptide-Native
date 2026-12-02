@@ -142,5 +142,13 @@ crates/riptide-dxbc
   The XDAT table locates the compiler options record without decoding bitcode
   or native shader code.
 
+crates/riptide-dxil-writer (writer, module builder and synthetic tests)
+  Source: ported from the reference translator (GPL-3.0-or-later)
+  Reference: emit/bitcode.rs:1-551, 552-960, 961-1044, 1046-1279
+  Commit: dc155d2fb9f0789ebd49245ed1979bf921153ce9 (2026-11-25)
+  Changes: standalone writer with caller-supplied target strings and
+  insertvalue records. Census hooks and the translation pipeline are not
+  included.
+
 No game files, game-derived binaries or assets are part of this repository.
 The title is supplied by the user at runtime. See CONTRIBUTING.md.
