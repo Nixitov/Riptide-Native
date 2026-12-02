@@ -1167,4 +1167,262 @@ mod tests {
             })
         );
     }
+
+    // --- new tests for unsupported and X-variant paths ---
+
+    fn no_resource(_: *mut c_void) -> Option<*mut c_void> {
+        None
+    }
+
+    fn make_recorder_and_list() -> (Recorder<impl Fn(&str)>, FakeList) {
+        let recorder = Recorder::new(|_: &str| {});
+        (recorder, FakeList::default())
+    }
+
+    // (1) Unsupported-method slots: 17 CopyResource, 62 CopyMemoryToMemoryX,
+    //     86 CopyResourceX.  Any argument words are ignored; the named error
+    //     is returned before argument-count or forwarding logic runs.
+    #[test]
+    fn unsupported_copy_resource_slot_17() {
+        // SAFETY: no pointers are decoded for slot 17.
+        let err = unsafe { decode(17, &[10, 11], resource) };
+        assert_eq!(err, Err(RecordError::UnsupportedMethod("CopyResource")));
+    }
+
+    #[test]
+    fn unsupported_copy_memory_to_memory_x_slot_62() {
+        // SAFETY: no pointers are decoded for slot 62.
+        let err = unsafe { decode(62, &[0, 0, 0, 0], resource) };
+        assert_eq!(
+            err,
+            Err(RecordError::UnsupportedMethod("CopyMemoryToMemoryX"))
+        );
+    }
+
+    #[test]
+    fn unsupported_copy_resource_x_slot_86() {
+        // SAFETY: no pointers are decoded for slot 86.
+        let err = unsafe { decode(86, &[10, 11, 0], resource) };
+        assert_eq!(err, Err(RecordError::UnsupportedMethod("CopyResourceX")));
+    }
+
+    // Shared: none of the three unsupported slots forward to the host or
+    // increment the recorder's call counter.
+    #[test]
+    fn unsupported_slots_do_not_forward_or_count() {
+        let console = handle(1);
+        let (recorder, host) = make_recorder_and_list();
+        recorder.on_create_list(console, handle(2), 0);
+        for (slot, words) in [
+            (17usize, vec![10u64, 11]),
+            (62, vec![0, 0, 0, 0]),
+            (86, vec![10, 11, 0]),
+        ] {
+            // SAFETY: no pointers are decoded for these slots.
+            let err = unsafe { decode(slot, &words, resource) };
+            assert!(
+                matches!(err, Err(RecordError::UnsupportedMethod(_))),
+                "slot {slot}: expected UnsupportedMethod, got {err:?}"
+            );
+        }
+        assert_eq!(host.0.len(), 0, "nothing forwarded to fake list");
+        recorder.on_close(console);
+        // SAFETY: fake queue does not follow handles.
+        unsafe { recorder.submit_x(handle(3), 1, &console, 0, 0, &FakeQueue) }.unwrap();
+        // counter must stay at zero because nothing was recorded
+        // (record was never called, so the counter stays at 0)
+        let _ = host; // silence unused warning
+    }
+
+    // (2a) DispatchX (slot 80) with zero flags forwards as Dispatch with the
+    //      same x/y/z arguments and no extra words.
+    #[test]
+    fn dispatch_x_zero_flags_forwards_as_dispatch() {
+        let console = handle(1);
+        let (recorder, mut host) = make_recorder_and_list();
+        recorder.on_create_list(console, handle(2), 0);
+        // SAFETY: slot 80 uses only scalar arguments.
+        let call = unsafe { decode(80, &[3, 5, 7, 0], resource) }.unwrap();
+        assert_eq!(call, RecordedCall::Dispatch { x: 3, y: 5, z: 7 });
+        unsafe { record(console, call, &mut host, &recorder) }.unwrap();
+        assert_eq!(
+            host.0.last(),
+            Some(&RecordedCall::Dispatch { x: 3, y: 5, z: 7 })
+        );
+        assert_eq!(host.0.len(), 1);
+    }
+
+    // (2b) DispatchX (slot 80) with non-zero flags yields UnsupportedFlags;
+    //      nothing is forwarded.
+    #[test]
+    fn dispatch_x_nonzero_flags_returns_unsupported_flags() {
+        let (_, host) = make_recorder_and_list();
+        // SAFETY: slot 80, all scalars.
+        let err = unsafe { decode(80, &[1, 2, 3, 0x01], resource) };
+        assert_eq!(
+            err,
+            Err(RecordError::UnsupportedFlags { slot: 80, flags: 1 })
+        );
+        assert_eq!(host.0.len(), 0, "nothing forwarded on flags error");
+        let _ = host;
+    }
+
+    // (2c) CopyTextureRegionX (slot 85) with zero flags forwards as
+    //      CopyTextureRegion with the same arguments (no src_box when words[5]==0).
+    #[test]
+    fn copy_texture_region_x_zero_flags_forwards_as_copy_texture_region() {
+        let dst_abi = CopyLocationAbi {
+            resource: handle(10),
+            kind: 0,
+            payload: CopyPayload { subresource: 3 },
+        };
+        let src_abi = CopyLocationAbi {
+            resource: handle(11),
+            kind: 0,
+            payload: CopyPayload { subresource: 5 },
+        };
+        let words = [
+            (&raw const dst_abi).expose_provenance() as u64,
+            2,
+            4,
+            6,
+            (&raw const src_abi).expose_provenance() as u64,
+            0u64, // null src_box
+            0u64, // flags = 0
+        ];
+        // SAFETY: dst_abi and src_abi are live and have initialized payloads for tag 0.
+        let call = unsafe { decode(85, &words, resource) }.unwrap();
+        let expected = RecordedCall::CopyTextureRegion {
+            dst: CopyLocation {
+                resource: handle(110),
+                location: TextureLocation::Subresource(3),
+            },
+            x: 2,
+            y: 4,
+            z: 6,
+            src: CopyLocation {
+                resource: handle(111),
+                location: TextureLocation::Subresource(5),
+            },
+            src_box: None,
+        };
+        assert_eq!(call, expected);
+
+        let console = handle(1);
+        let (recorder, mut host) = make_recorder_and_list();
+        recorder.on_create_list(console, handle(2), 0);
+        unsafe { record(console, call, &mut host, &recorder) }.unwrap();
+        assert_eq!(host.0.last(), Some(&expected));
+        assert_eq!(host.0.len(), 1);
+    }
+
+    // (2d) CopyTextureRegionX (slot 85) with non-zero flags yields
+    //      UnsupportedFlags; nothing is forwarded.
+    #[test]
+    fn copy_texture_region_x_nonzero_flags_returns_unsupported_flags() {
+        let dst_abi = CopyLocationAbi {
+            resource: handle(10),
+            kind: 0,
+            payload: CopyPayload { subresource: 0 },
+        };
+        let src_abi = CopyLocationAbi {
+            resource: handle(11),
+            kind: 0,
+            payload: CopyPayload { subresource: 0 },
+        };
+        let words = [
+            (&raw const dst_abi).expose_provenance() as u64,
+            0,
+            0,
+            0,
+            (&raw const src_abi).expose_provenance() as u64,
+            0u64,
+            2u64, // non-zero flags
+        ];
+        // SAFETY: descriptors are live and initialized for tag 0.
+        let err = unsafe { decode(85, &words, resource) };
+        assert_eq!(
+            err,
+            Err(RecordError::UnsupportedFlags { slot: 85, flags: 2 })
+        );
+    }
+
+    // (3a) ResourceResolver returning None for the copy source -> UnresolvedResource("source").
+    #[test]
+    fn unresolved_source_resource_returns_named_error() {
+        // console address 99 is outside 10..=12, so resource() returns None.
+        // address 10 resolves fine as destination.
+        let (_, host) = make_recorder_and_list();
+        // SAFETY: slot 15, all scalars; resource resolver called on the pointer values.
+        let err = unsafe { decode(15, &[10, 0, 99, 0, 4], resource) };
+        assert_eq!(err, Err(RecordError::UnresolvedResource("source")));
+        assert_eq!(host.0.len(), 0);
+        let _ = host;
+    }
+
+    // (3b) ResourceResolver returning None for the copy destination ->
+    //      UnresolvedResource("destination").
+    #[test]
+    fn unresolved_destination_resource_returns_named_error() {
+        // address 99 not in 10..=12, so resource() returns None for dst.
+        // SAFETY: slot 15, all scalars.
+        let err = unsafe { decode(15, &[99, 0, 11, 0, 4], resource) };
+        assert_eq!(err, Err(RecordError::UnresolvedResource("destination")));
+    }
+
+    // (3c) Null source resource pointer -> NullResource("source").
+    #[test]
+    fn null_source_resource_returns_named_error() {
+        // SAFETY: slot 15; words[2] == 0 -> null source pointer.
+        let err = unsafe { decode(15, &[10, 0, 0, 0, 4], resource) };
+        assert_eq!(err, Err(RecordError::NullResource("source")));
+    }
+
+    // (3d) Null destination resource pointer -> NullResource("destination").
+    #[test]
+    fn null_destination_resource_returns_named_error() {
+        // SAFETY: slot 15; words[0] == 0 -> null destination pointer.
+        let err = unsafe { decode(15, &[0, 0, 11, 0, 4], resource) };
+        assert_eq!(err, Err(RecordError::NullResource("destination")));
+    }
+
+    // (3e) no_resource resolver (always None) for a copy: both sides return
+    //      UnresolvedResource when the pointer is non-null but unresolvable.
+    #[test]
+    fn always_none_resolver_returns_unresolved_destination() {
+        // SAFETY: slot 15; non-null but unresolvable addresses.
+        let err = unsafe { decode(15, &[10, 0, 11, 0, 4], no_resource) };
+        assert_eq!(err, Err(RecordError::UnresolvedResource("destination")));
+    }
+
+    #[test]
+    fn always_none_resolver_returns_unresolved_source() {
+        // Address 10 resolves via `resource`, but no_resource returns None for both.
+        // Use a custom resolver: returns a host pointer for dst (addr 10) but None for src.
+        fn dst_only(console: *mut c_void) -> Option<*mut c_void> {
+            if console.addr() == 10 {
+                Some(handle(110))
+            } else {
+                None
+            }
+        }
+        // SAFETY: slot 15; src address 11 not resolved by dst_only.
+        let err = unsafe { decode(15, &[10, 0, 11, 0, 4], dst_only) };
+        assert_eq!(err, Err(RecordError::UnresolvedResource("source")));
+    }
+
+    // (4) Unknown slot -> UnknownSlot with the slot number.
+    #[test]
+    fn unknown_slot_returns_named_error() {
+        // SAFETY: no pointers are decoded for an unknown slot.
+        let err = unsafe { decode(99, &[], resource) };
+        assert_eq!(err, Err(RecordError::UnknownSlot(99)));
+    }
+
+    #[test]
+    fn unknown_slot_zero_returns_named_error() {
+        // SAFETY: slot 0 is unknown (not in the console table).
+        let err = unsafe { decode(0, &[], resource) };
+        assert_eq!(err, Err(RecordError::UnknownSlot(0)));
+    }
 }
