@@ -76,6 +76,9 @@ impl Dump {
             else {
                 continue;
             };
+            if arenas.contains_key(&number) {
+                return Err(Error::DuplicateArena(number));
+            }
             let file = File::open(&path).map_err(|source| Error::io(&path, source))?;
             let len = file
                 .metadata()
@@ -250,6 +253,7 @@ pub enum Error {
     Pages(ParseError),
     Header(HeaderError),
     NoArenas(PathBuf),
+    DuplicateArena(u32),
     ArenaMissing(u32),
     Unmapped(u64),
     Bounds {
@@ -275,6 +279,7 @@ impl fmt::Display for Error {
             Error::Pages(error) => write!(f, "{error}"),
             Error::Header(error) => write!(f, "{error}"),
             Error::NoArenas(dir) => write!(f, "{} has no arena-*.bin files", dir.display()),
+            Error::DuplicateArena(arena) => write!(f, "duplicate numeric arena ID {arena}"),
             Error::ArenaMissing(arena) => write!(f, "arena-{arena}.bin is not open"),
             Error::Unmapped(address) => write!(f, "title address {address:#x} is not mapped"),
             Error::Bounds {
@@ -410,5 +415,26 @@ mod tests {
             dump.read_vec(0x20000, 4),
             Err(Error::Unmapped(0x20000))
         ));
+    }
+
+    #[test]
+    fn rejects_duplicate_numeric_arena_ids_and_reads_a_single_arena() {
+        let duplicate = Fixture::new("duplicate");
+        fs::write(duplicate.dir.join("pages.txt"), "0x10000 7 0x0\n").unwrap();
+        fs::write(duplicate.dir.join("arena-7.bin"), [1, 2, 3, 4]).unwrap();
+        fs::write(duplicate.dir.join("arena-007.bin"), [5, 6, 7, 8]).unwrap();
+
+        let error = match Dump::open(&duplicate.dir) {
+            Ok(_) => panic!("duplicate arena ID was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("7"));
+
+        let single = Fixture::new("single");
+        fs::write(single.dir.join("pages.txt"), "0x10000 7 0x0\n").unwrap();
+        fs::write(single.dir.join("arena-7.bin"), [1, 2, 3, 4]).unwrap();
+
+        let dump = Dump::open(&single.dir).unwrap();
+        assert_eq!(dump.read_vec(0x10000, 4).unwrap(), [1, 2, 3, 4]);
     }
 }
