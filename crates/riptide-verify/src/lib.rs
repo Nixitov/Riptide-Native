@@ -8,7 +8,10 @@ pub mod intrinsics;
 use std::fmt;
 
 pub use call_sites::{ArgumentShape, CallClass, CallSite, calls, verify_with_calls};
-use riptide_dxbc::{Container as Dxbc, ErrorKind, psv0::RuntimeVersion};
+use riptide_dxbc::{
+    Container as Dxbc, ErrorKind,
+    psv0::{Psv0, ResourceBinding, ResourceBindingInfo1, RuntimeVersion},
+};
 use riptide_dxil::{ConstKind, MdDef, Module, TyId, TypeDef};
 
 const BITCODE_MAGIC: &[u8; 4] = b"BC\xc0\xde";
@@ -88,6 +91,11 @@ pub enum DiagnosticKind {
     ValidatorVersionMetadata,
     PsvRuntimeInfoSize,
     Psv0Missing,
+    Psv0Malformed,
+    PsvStageMismatch,
+    PsvResourceCountMissing,
+    PsvResourceMismatch,
+    ResourceMetadata,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -113,7 +121,19 @@ pub fn verify(bytes: &[u8]) -> Result<Report, Vec<Diagnostic>> {
     verify_module(bytes).map(|(report, _)| report)
 }
 
+/// Also check compute PSV0 structure and compare its bindings to `!dx.resources`.
+pub fn verify_with_psv0(bytes: &[u8]) -> Result<Report, Vec<Diagnostic>> {
+    verify_module_with_psv0(bytes, true).map(|(report, _)| report)
+}
+
 fn verify_module(bytes: &[u8]) -> Result<(Report, Module), Vec<Diagnostic>> {
+    verify_module_with_psv0(bytes, false)
+}
+
+fn verify_module_with_psv0(
+    bytes: &[u8],
+    check_psv0: bool,
+) -> Result<(Report, Module), Vec<Diagnostic>> {
     use DiagnosticKind::*;
 
     let mut errors = Vec::new();
@@ -207,23 +227,19 @@ fn verify_module(bytes: &[u8]) -> Result<(Report, Module), Vec<Diagnostic>> {
         let expected = module
             .as_ref()
             .and_then(|(summary, _)| summary.validator_version)
-            .map(|(major, minor)| {
-                (
-                    (major, minor),
-                    RuntimeVersion::for_validator(major, minor).size(),
-                )
-            });
+            .map(|(major, minor)| ((major, minor), RuntimeVersion::for_validator(major, minor)));
         match (size, expected) {
             (None, _) => push(
                 &mut errors,
                 PsvRuntimeInfoSize,
                 "The PSV0 runtime-info size word is missing.",
             ),
-            (Some(size), Some(((major, minor), expected))) if size != expected => push(
+            (Some(size), Some(((major, minor), expected))) if size != expected.size() => push(
                 &mut errors,
                 PsvRuntimeInfoSize,
                 format!(
-                    "The PSV0 runtime-info size is {size} B, but the module's !dx.valver {major}.{minor} requires {expected} B."
+                    "The PSV0 runtime-info size is {size} B, but the module's !dx.valver {major}.{minor} requires {} B.",
+                    expected.size()
                 ),
             ),
             (Some(size), _) if size as usize > payload.len() - 4 => push(
@@ -236,6 +252,16 @@ fn verify_module(bytes: &[u8]) -> Result<(Report, Module), Vec<Diagnostic>> {
                 ValidatorVersionMetadata,
                 "PSV0 is present, but the module has no readable !dx.valver.",
             ),
+            (_, Some((_, version)))
+                if check_psv0
+                    && let Some((summary, parsed)) = &module
+                    && summary
+                        .shader_model
+                        .as_ref()
+                        .is_some_and(|m| m.stage == "cs") =>
+            {
+                check_compute_psv0(payload, version, parsed, &mut errors);
+            }
             _ => {}
         }
     }
@@ -265,6 +291,181 @@ fn verify_module(bytes: &[u8]) -> Result<(Report, Module), Vec<Diagnostic>> {
         )),
         _ => Err(errors),
     }
+}
+
+fn check_compute_psv0(
+    payload: &[u8],
+    version: RuntimeVersion,
+    module: &Module,
+    errors: &mut Vec<Diagnostic>,
+) {
+    use DiagnosticKind::*;
+
+    let count_offset = 4 + version.size() as usize;
+    let Some(count) = word(payload, count_offset) else {
+        push(
+            errors,
+            PsvResourceCountMissing,
+            "The compute PSV0 resource-count word is missing or truncated.",
+        );
+        return;
+    };
+    // V0 has no stage tag. In V1+ it is the first byte after the V0 prefix.
+    if version != RuntimeVersion::V0 {
+        let stage = payload[4 + RuntimeVersion::V0.size() as usize];
+        if stage != 5 {
+            push(
+                errors,
+                PsvStageMismatch,
+                format!("PSV0 declares shader kind {stage}, but the module declares compute (5)."),
+            );
+            return;
+        }
+    }
+    let has_kind = !matches!(version, RuntimeVersion::V0 | RuntimeVersion::V1);
+    let expected_stride = if has_kind { 24 } else { 16 };
+    if count != 0
+        && let Some(stride) = word(payload, count_offset + 4)
+        && stride != expected_stride
+    {
+        push(
+            errors,
+            PsvResourceMismatch,
+            format!("The PSV0 resource record stride is {stride} B; expected {expected_stride} B."),
+        );
+        return;
+    }
+    let psv = match Psv0::parse(payload) {
+        Ok(psv) => psv,
+        Err(error) => {
+            push(errors, Psv0Malformed, format!("Cannot read {error}."));
+            return;
+        }
+    };
+    let Some(declarations) = resource_bindings(module, has_kind) else {
+        push(
+            errors,
+            ResourceMetadata,
+            "The compute module has unreadable !dx.resources binding metadata.",
+        );
+        return;
+    };
+    if psv.resources().len() != declarations.len() {
+        push(
+            errors,
+            PsvResourceMismatch,
+            format!(
+                "The PSV0 resource count is {count}, but !dx.resources declares {}.",
+                declarations.len()
+            ),
+        );
+    } else if let Some((index, (actual, expected))) = psv
+        .resources()
+        .iter()
+        .zip(&declarations)
+        .enumerate()
+        .find(|(_, (actual, expected))| actual != expected)
+    {
+        push(
+            errors,
+            PsvResourceMismatch,
+            format!(
+                "PSV0 resource record {index} is {actual:?}; !dx.resources requires {expected:?}."
+            ),
+        );
+    }
+}
+
+fn resource_bindings(module: &Module, has_kind: bool) -> Option<Vec<ResourceBinding>> {
+    let (srv, uav, cbv, sampler) = match named(module, "dx.resources") {
+        [] => return Some(Vec::new()),
+        [id] => match *md_node(module, *id)? {
+            [srv, uav, cbv, sampler] => (srv, uav, cbv, sampler),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    // DXC assembles CBVs, samplers, SRVs, then UAVs, preserving order within each list.
+    let mut bindings = Vec::new();
+    for (list, fixed_fields, is_uav) in [
+        (cbv, Some((2, 13)), false),
+        (sampler, Some((1, 14)), false),
+        (srv, None, false),
+        (uav, None, true),
+    ] {
+        let Some(list) = list else { continue };
+        for &id in md_node(module, list)? {
+            let entry = md_node(module, id?)?;
+            // Resource metadata common prefix: ID, variable, name, space,
+            // lower bound and range size. UINT_MAX marks an unbounded range.
+            let word = |index: usize| resource_integer(module, *entry.get(index)?);
+            let space = word(3)?;
+            let lower_bound = word(4)?;
+            let upper_bound = match word(5)? {
+                u32::MAX => u32::MAX,
+                size => lower_bound.checked_add(size.checked_sub(1)?)?,
+            };
+            let (resource_type, resource_kind, flags) = if let Some((ty, kind)) = fixed_fields {
+                (ty, kind, 0)
+            } else {
+                let kind = word(6)?;
+                // DXIL resource kind IDs are also the PSV0 kind IDs.
+                // The older PSV0 type field encodes the class and coarse shape.
+                if !is_uav {
+                    let ty = match kind {
+                        11 | 16 => 4, // RawBuffer or RTAccelerationStructure
+                        12 => 5,      // StructuredBuffer
+                        1..=10 | 15 => 3,
+                        _ => return None,
+                    };
+                    (ty, kind, 0)
+                } else {
+                    let ty = match kind {
+                        11 => 7,
+                        12 if md_int(module, *entry.get(8)?, 1)? != 0 => 9,
+                        12 => 8,
+                        1..=10 | 17..=18 => 6,
+                        _ => return None,
+                    };
+                    let flags = if has_kind {
+                        uav_flags(module, *entry.get(10)?)?
+                    } else {
+                        0
+                    };
+                    (ty, kind, flags)
+                }
+            };
+            bindings.push(ResourceBinding {
+                resource_type,
+                space,
+                lower_bound,
+                upper_bound,
+                info1: has_kind.then_some(ResourceBindingInfo1 {
+                    resource_kind,
+                    flags,
+                }),
+                extension: Vec::new(),
+            });
+        }
+    }
+    Some(bindings)
+}
+
+fn uav_flags(module: &Module, props: Option<u32>) -> Option<u32> {
+    let Some(id) = props else { return Some(0) };
+    let pairs = md_node(module, id)?;
+    let (pairs, rest) = pairs.as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    // DXIL UAV property tag 3 maps to PSV0 UsedByAtomic64 (bit 0).
+    let mut flags = 0;
+    for &[tag, value] in pairs {
+        if resource_integer(module, tag)? == 3 {
+            flags = u32::from(resource_integer(module, value)? != 0);
+        }
+    }
+    Some(flags)
 }
 
 fn read_program(program: &[u8], errors: &mut Vec<Diagnostic>) -> Option<(ModuleSummary, Module)> {
@@ -416,6 +617,17 @@ fn md_string(module: &Module, id: Option<u32>) -> Option<&str> {
 }
 
 fn md_integer(module: &Module, id: Option<u32>) -> Option<u32> {
+    u32::try_from(md_int(module, id, 32)?).ok()
+}
+
+fn resource_integer(module: &Module, id: Option<u32>) -> Option<u32> {
+    let value = md_int(module, id, 32)?;
+    u32::try_from(value)
+        .or_else(|_| i32::try_from(value).map(|v| v as u32))
+        .ok()
+}
+
+fn md_int(module: &Module, id: Option<u32>, width: u32) -> Option<i64> {
     let MdDef::Value { ty, value } = *module.metadata.defs.get(id? as usize)? else {
         return None;
     };
@@ -423,11 +635,11 @@ fn md_integer(module: &Module, id: Option<u32>) -> Option<u32> {
         .constants
         .defs
         .get(value.checked_sub(module.constants_base())? as usize)?;
-    if ty != constant.ty || module.types.get(TyId(ty)) != Some(&TypeDef::Integer(32)) {
+    if ty != constant.ty || module.types.get(TyId(ty)) != Some(&TypeDef::Integer(width)) {
         return None;
     }
     match constant.kind {
-        ConstKind::Integer(value) => u32::try_from(value).ok(),
+        ConstKind::Integer(value) => Some(value),
         ConstKind::Null => Some(0),
         _ => None,
     }

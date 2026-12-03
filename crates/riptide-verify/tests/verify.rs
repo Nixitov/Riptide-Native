@@ -2,7 +2,7 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 use riptide_dxbc::{
     Container, ErrorKind,
-    psv0::{Psv0, RuntimeVersion},
+    psv0::{ComputeResourceBinding, ComputeResourceKind, Psv0, ResourceViewKind, RuntimeVersion},
 };
 use riptide_dxil_writer::{Module, Target, Term};
 use riptide_verify::{
@@ -12,6 +12,8 @@ use riptide_verify::{
 const CS: &[u8] = include_bytes!("../../riptide-dxbc/tests/fixtures/cs_6_0.dxbc");
 const VS: &[u8] = include_bytes!("../../riptide-dxbc/tests/fixtures/vs_6_0.dxbc");
 const PS: &[u8] = include_bytes!("../../riptide-dxbc/tests/fixtures/ps_6_0.dxbc");
+const CS_RESOURCES: &[u8] =
+    include_bytes!("../../riptide-dxbc/tests/fixtures/cs_resources/cs_6_0.dxbc");
 const CONTROL_60: &[u8] = include_bytes!("fixtures/control-sm60.bc");
 const CONTROL_65: &[u8] = include_bytes!("fixtures/control-sm65.bc");
 
@@ -263,6 +265,206 @@ fn names_the_psv0_drift() {
     bytes[offset] -= 1;
     sign(&mut bytes);
     assert_eq!(kinds(&bytes), [DiagnosticKind::PsvRuntimeInfoSize]);
+}
+
+#[test]
+fn checks_compute_psv0_only_on_request() {
+    let binding = ComputeResourceBinding {
+        kind: ComputeResourceKind::Uav {
+            kind: ResourceViewKind::StructuredBuffer,
+            has_counter: true,
+            used_by_atomic64: true,
+        },
+        space: 3,
+        first_register: 2,
+        last_register: u32::MAX,
+    };
+    let psv = Psv0::build_compute_with_resources([1, 1, 1], RuntimeVersion::V2, "main", &[binding])
+        .unwrap()
+        .to_bytes();
+    let with_psv = |range, payload: &[u8]| writer_compute_with_psv0(6, range, payload);
+
+    let correct = with_psv(Some(u32::MAX), &psv);
+    let default = run_verify(&correct, &[]);
+    assert!(default.status.success(), "{default:?}");
+    let checked = run_verify(&correct, &["--check-psv0"]);
+    assert!(checked.status.success(), "{checked:?}");
+    assert_eq!(default.stdout, checked.stdout);
+    assert!(checked.stderr.is_empty());
+
+    let count = 4 + RuntimeVersion::V2.size() as usize;
+    let mut wrong_stage = psv.clone();
+    wrong_stage[4 + RuntimeVersion::V0.size() as usize] = 0; // Pixel.
+    let mut wrong_binding = psv.clone();
+    set_word(&mut wrong_binding, count + 12, 4); // Register space.
+    let mut wrong_kind = psv.clone();
+    set_word(&mut wrong_kind, count + 24, 11); // Raw instead of structured.
+    let mut wrong_stride = psv.clone();
+    set_word(&mut wrong_stride, count + 4, 20);
+    wrong_stride.drain(count + 28..count + 32);
+    let unbounded = Some(u32::MAX);
+    for (range, payload, expected) in [
+        (None, psv.as_slice(), "PsvResourceMismatch"),
+        (unbounded, &psv[..count], "PsvResourceCountMissing"),
+        (unbounded, &psv[..count + 4], "Psv0Malformed"),
+        (unbounded, &wrong_stage, "PsvStageMismatch"),
+        (unbounded, &wrong_binding, "PsvResourceMismatch"),
+        (unbounded, &wrong_kind, "PsvResourceMismatch"),
+        (unbounded, &wrong_stride, "PsvResourceMismatch"),
+        (Some(0), &psv, "ResourceMetadata"),
+    ] {
+        let bytes = with_psv(range, payload);
+        // These are valid retail checksums and the legacy checks accept them.
+        let default = run_verify(&bytes, &[]);
+        assert!(default.status.success(), "{default:?}");
+        assert!(default.stderr.is_empty());
+        let checked = run_verify(&bytes, &["--check-psv0"]);
+        assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+        assert!(checked.stdout.is_empty());
+        let stderr = std::str::from_utf8(&checked.stderr).unwrap();
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert_eq!(stderr.split_once(": ").unwrap().0, expected, "{stderr}");
+        print!("{stderr}");
+    }
+}
+
+#[test]
+fn checks_legacy_compute_psv0_without_a_stage_or_kind_field() {
+    let psv = Psv0::build_compute_with_resources(
+        [1, 1, 1],
+        RuntimeVersion::V0,
+        "main",
+        &[ComputeResourceBinding {
+            kind: ComputeResourceKind::Uav {
+                kind: ResourceViewKind::StructuredBuffer,
+                has_counter: true,
+                used_by_atomic64: false,
+            },
+            space: 3,
+            first_register: 2,
+            last_register: 4,
+        }],
+    )
+    .unwrap()
+    .to_bytes();
+    let bytes = writer_compute_with_psv0(0, Some(3), &psv);
+    let output = run_verify(&bytes, &["--check-psv0"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+}
+
+fn writer_compute_with_psv0(validator_minor: u32, range: Option<u32>, payload: &[u8]) -> Vec<u8> {
+    let mut module = Module::default();
+    let void = module.void();
+    let main_ty = module.func_ty(void, vec![]);
+    module.function("main", main_ty, None, true);
+    let block = module.new_block();
+    module.terminate(block, Term::Ret);
+
+    let cs = module.md_str("cs");
+    let mut i32_md = |value| {
+        let constant = module.i32(value);
+        module.md_value(constant)
+    };
+    let [zero, one, two, three, six, twelve, minor, range_size] =
+        [0, 1, 2, 3, 6, 12, validator_minor, range.unwrap_or(0)].map(&mut i32_md);
+    let model = module.md_node(vec![Some(cs), Some(six), Some(zero)]);
+    module.named_md("dx.shaderModel", vec![model]);
+    let version = module.md_node(vec![Some(one), Some(zero)]);
+    module.named_md("dx.version", vec![version]);
+    let valver = module.md_node(vec![Some(one), Some(minor)]);
+    module.named_md("dx.valver", vec![valver]);
+
+    if range.is_some() {
+        let buffer_ty = module.named_struct("struct.RWStructuredBuffer", vec![]);
+        let ptr_ty = module.ptr(buffer_ty);
+        let buffer = module.undef(ptr_ty);
+        let buffer = module.md_value(buffer);
+        let name = module.md_str("output");
+        let no = module.bool(false);
+        let no = module.md_value(no);
+        let yes = module.bool(true);
+        let yes = module.md_value(yes);
+        let mut properties = vec![Some(one), Some(six)]; // Element stride.
+        if validator_minor >= 6 {
+            properties.extend([Some(three), Some(one)]); // Used by 64-bit atomics.
+        }
+        let properties = module.md_node(properties);
+        let mut operands = [
+            zero, buffer, name, three, two, range_size, twelve, no, yes, no,
+        ]
+        .map(Some)
+        .to_vec();
+        operands.push(Some(properties));
+        let binding = module.md_node(operands);
+        let uavs = module.md_node(vec![Some(binding)]);
+        let resources = module.md_node(vec![None, Some(uavs), None, None]);
+        module.named_md("dx.resources", vec![resources]);
+    }
+    let bitcode = module.write(Target::host());
+    Container::parse(&repack(&bitcode, None))
+        .unwrap()
+        .replace_part(*b"PSV0", payload)
+        .unwrap()
+}
+
+fn run_verify(bytes: &[u8], flags: &[&str]) -> std::process::Output {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "verify-psv0-{}-{}.dxbc",
+        std::process::id(),
+        std::thread::current().name().unwrap()
+    ));
+    fs::write(&path, bytes).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_riptide-verify"))
+        .args(flags)
+        .arg(&path)
+        .output()
+        .unwrap();
+    fs::remove_file(path).unwrap();
+    output
+}
+
+#[test]
+fn dxc_fixtures_verify_with_psv0_check_and_default_output_is_unchanged() {
+    for bytes in [
+        CS,
+        VS,
+        PS,
+        CS_RESOURCES,
+        include_bytes!("fixtures/f16/half2-minmax.dxbc"),
+        include_bytes!("fixtures/f16/half2-add-mul.dxbc"),
+        include_bytes!("fixtures/f16/half-scalar-min.dxbc"),
+        include_bytes!("fixtures/f16/i32-half2-bitcast.dxbc"),
+    ] {
+        let default = run_verify(bytes, &[]);
+        let checked = run_verify(bytes, &["--check-psv0"]);
+        assert!(default.status.success(), "{default:?}");
+        assert!(checked.status.success(), "{checked:?}");
+        assert!(default.stderr.is_empty() && checked.stderr.is_empty());
+        assert_eq!(checked.stdout, default.stdout);
+        if bytes == CS {
+            assert_eq!(
+                default.stdout,
+                b"checksum: ok (DXC retail c12eed44421742388c83668cc60fcf8f)\n\
+parts (payload sizes):\n\
+\x20 SFI0 offset=0x3c size=8 B\n\
+\x20 ISG1 offset=0x4c size=8 B\n\
+\x20 OSG1 offset=0x5c size=8 B\n\
+\x20 PSV0 offset=0x6c size=84 B\n\
+\x20 STAT offset=0xc8 size=928 B [bitcode magic]\n\
+\x20 HASH offset=0x470 size=20 B\n\
+\x20 DXIL offset=0x48c size=888 B [bitcode magic]\n\
+module:\n\
+\x20 triple: dxil-ms-dx\n\
+\x20 !dx.version: 1.0\n\
+\x20 !dx.valver: 1.10\n\
+\x20 !dx.shaderModel: cs 6.0\n\
+\x20 !dx.entryPoints: main\n\
+\x20 xbox.* declarations: 0\n\
+ok: 2060 B, 7 parts, dxil-ms-dx, cs 6.0\n"
+            );
+        }
+    }
 }
 
 #[test]

@@ -1,16 +1,14 @@
 use std::{env, fs, path::Path, process::ExitCode};
 
-use riptide_verify::{CallClass, verify, verify_with_calls};
+use riptide_verify::{CallClass, verify, verify_with_calls, verify_with_psv0};
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    let (path, show_calls) = match (args.next(), args.next(), args.next()) {
-        (Some(path), None, None) if path != "--calls" => (path, false),
-        (Some(flag), Some(path), None) | (Some(path), Some(flag), None)
-            if flag == "--calls" && path != "--calls" =>
-        {
-            (path, true)
-        }
+    let is_flag = |arg: &std::ffi::OsStr| arg == "--calls" || arg == "--check-psv0";
+    let (path, flag) = match (args.next(), args.next(), args.next()) {
+        (Some(path), None, None) if !is_flag(&path) => (path, None),
+        (Some(flag), Some(path), None) if is_flag(&flag) && !is_flag(&path) => (path, Some(flag)),
+        (Some(path), Some(flag), None) if is_flag(&flag) && !is_flag(&path) => (path, Some(flag)),
         _ => {
             eprintln!("Usage: riptide-verify <container>");
             return ExitCode::from(2);
@@ -24,10 +22,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = if show_calls {
-        verify_with_calls(&bytes)
-    } else {
-        verify(&bytes).map(|report| (report, Vec::new()))
+    let show_calls = flag.as_deref().is_some_and(|flag| flag == "--calls");
+    let result = match flag.as_deref() {
+        Some(flag) if flag == "--calls" => verify_with_calls(&bytes),
+        Some(_) => verify_with_psv0(&bytes).map(|report| (report, Vec::new())),
+        None => verify(&bytes).map(|report| (report, Vec::new())),
     };
     match result {
         Ok((report, sites)) => {
