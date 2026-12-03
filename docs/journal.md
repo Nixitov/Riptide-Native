@@ -3476,3 +3476,22 @@ presents, removed absent, draws=0. PHASE-GUARD 0, slot 25 0. #88 stays open;
 depth UAV guard, zero-clear deviation, identity, pack/profile, slot pin,
 allocator fix, flag-1 deviation, #52, colour twin, placed contents, #344, #447
 and the debug-layer gap unchanged.
+
+## 2026-12-03 - #483: the per-frame getter returns 0 for a 256x256 texture
+
+Run 28's field probe at the populate store reads the record chain:
+`[record]` -> object -> inner, with `f18=0` and `f20` a host `ResourceObject`.
+`[f20]` is the resource vtable and `[vt+0x58]` is
+`riptide_loader::hle::d3d12_xs::resource_gpu_address` (ResourceVTable slot 11),
+which returns `ResourceObject.gpu_address` at `+0x60`. The record's resource is
+title `0xd1ee90000` (run 29: `0xd1ee60000`), `dimension=3` 256x256 format 41,
+`gpu=0`. D3D12's `GetGPUVirtualAddress` is buffer-only, so a texture stores 0;
+the wrapper's `+0x18` is also 0, and the mapping
+`0x700000000..0xD00000000` returns 0. Run 29 with the UI pack drops the
+"no translation" lines to 0 but still has `native_refused=2682`,
+`SetPipelineState=0`, 25 refused dispatches, `Streaming Requests: 5`,
+`Game State: Game Init`, `Frame: 0`; the entry thread is on the CRT exit path
+while the render thread presents 37 frames. The exact main-return branch is not
+logged; the refused init work is the best-supported cause. The destructor then
+memsets the 0 pointer. #88 open; depth-53 UAV skip, slot 25, identity,
+pack/profile, phase guard unchanged.

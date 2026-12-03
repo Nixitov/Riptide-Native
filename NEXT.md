@@ -401,11 +401,16 @@ shutdown `memset` through a null pointer. Run 25 named the object: the slot is a
 VCRUNTIME's memset aligns the null destination up by `0x40` (`R9=-0x40`, `R8=0x40000-0x40=0x3ffc0`), so the
 fault address `0x40` is an artifact, not a stored pointer. The populate site is named: `0x2913480`
 (`mov [rsi+0x10], rax`) stored the getter result `0x0` for the record at `0x76b4250` (and `0x76b42f0` for
-`0x76b4300`); the getter `0x4fd2940` returned 0. The title's own crash log records `Game State: Game Init`,
-`Frame: 0`; the entry thread (tid 9984) is on the CRT exit path while the render thread (16436) still presents.
-PHASE-GUARD 0, slot 25 0. #88 stays open. Follow-on: why `0x4fd2940` returns 0 and why `main` returned at Game
-Init. Evidence:
-`docs/evidence/2026-12-03/2026-12-03-native-0x40-is-memset-alignment.md`. `#344 pitch_texels` is queued;
+`0x76b4300`); the getter `0x4fd2940` returned 0. Run 28/29 name #483: `f20` is the host `ResourceObject` for the
+256x256 texture `0xd1ee90000`/`0xd1ee60000`; `[vt+0x58]` is `resource_gpu_address` (resource vtable slot 11) and
+returns `gpu_address=0` (a texture has no `GetGPUVirtualAddress`); the mapping `0x700000000..0xD00000000`
+excludes 0. Run 29 with the UI pack drops the "no translation" lines but `native_refused=2682`;
+`SetPipelineState=0` and 25 dispatch E_NOTIMPL, while the crash log says `Game State: Game Init`, `Frame: 0`,
+`Streaming Requests: 5`. The entry thread returns through the CRT exit path while the render thread presents
+(37 frames); the exact return branch is not logged, but the refused init work is the best-supported cause.
+PHASE-GUARD 0, slot 25 0. #88 stays open. Evidence:
+`docs/evidence/2026-12-03/2026-12-03-native-0x40-is-memset-alignment.md` and
+`docs/evidence/2026-12-03/2026-12-03-native-getter-null-and-game-init-exit.md`. `#344 pitch_texels` is queued;
 **do not change `xg.rs`** until the title's call site for the value is checked.
 `RIPTIDE_CBV_UNTRANSLATED` is a crawl aid (null descriptor, loud), not a fix. Rebuild is
 content-scoped (3/2); the debug probe is hash-scoped. Writer port #91 proceeds in parallel; the

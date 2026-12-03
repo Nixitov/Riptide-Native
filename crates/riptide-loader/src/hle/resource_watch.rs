@@ -22,7 +22,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_POINTERS,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE,
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
     VirtualProtect, VirtualQuery,
 };
 
@@ -126,6 +127,40 @@ fn protect(address: u64, len: u64, protection: u32) -> bool {
     let mut old = 0u32;
     // SAFETY: the caller passes a range inside the process's own address space.
     unsafe { VirtualProtect(address as *const c_void, len as usize, protection, &mut old) != 0 }
+}
+
+/// A committed, readable range that is not a guard page. Used by the debug
+/// probes only; a failed check is a zero, never a fault.
+fn readable(address: u64, len: u64) -> bool {
+    let Some(info) = query(address) else {
+        return false;
+    };
+    if info.State != MEM_COMMIT || info.Protect & PAGE_GUARD != 0 {
+        return false;
+    }
+    let end = address.saturating_add(len);
+    let region_end = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
+    if end > region_end {
+        return false;
+    }
+    matches!(
+        info.Protect & 0xFF,
+        PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
+/// Read a qword for the debug probes; 0 when the address is not readable.
+fn read_qword(address: u64) -> u64 {
+    if address == 0 || !readable(address, 8) {
+        return 0;
+    }
+    // SAFETY: readable checked the committed, non-guard page.
+    unsafe { std::ptr::read_volatile(address as *const u64) }
 }
 
 /// Observe the first CPU touch of every page in `[address, address + len)` for
@@ -625,6 +660,46 @@ unsafe extern "system" fn guard_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
                             c.R11,
                             c.Rsp,
                             c.Rbp,
+                        );
+                    }
+                }
+                // The populate store is the lazy getter's result. Read the
+                // record chain it fed so the object and fields are named.
+                if !context.is_null()
+                    && crate::boot::main_base().is_some_and(|base| rip == base as u64 + 0x2913480)
+                {
+                    // SAFETY: the context the system passes; the record is on
+                    // the committed title page.
+                    let record = unsafe { (*context).Rsi };
+                    let object = read_qword(record);
+                    let inner = read_qword(object.wrapping_add(8));
+                    let f18 = read_qword(inner.wrapping_add(0x18));
+                    let f20 = read_qword(inner.wrapping_add(0x20));
+                    let vt = read_qword(f20);
+                    let method = read_qword(vt.wrapping_add(0x58));
+                    eprintln!(
+                        "SLOT-RECORD record={record:#x} object={object:#x} inner={inner:#x} f18={f18:#x} f20={f20:#x} vt={vt:#x} {} method={method:#x} {}",
+                        crate::boot::describe(vt as usize),
+                        crate::boot::describe(method as usize),
+                    );
+                    if let Some(base) = crate::boot::main_base() {
+                        let map_base = read_qword(base as u64 + 0x9e1dad0);
+                        let map_size = read_qword(base as u64 + 0x9e1dac8);
+                        let map_off = read_qword(base as u64 + 0x9e1dac0);
+                        eprintln!(
+                            "SLOT-RECORD map base={map_base:#x} size={map_size:#x} off={map_off:#x} f18_in_range={}",
+                            f18 >= map_base && f18 < map_base.saturating_add(map_size),
+                        );
+                    }
+                    if f20 != 0 {
+                        let title_address = read_qword(f20.wrapping_add(0x58));
+                        let gpu_address = read_qword(f20.wrapping_add(0x60));
+                        let dimension = read_qword(f20.wrapping_add(0x10)) & 0xffff_ffff;
+                        let width = read_qword(f20.wrapping_add(0x20));
+                        let height = read_qword(f20.wrapping_add(0x28)) & 0xffff_ffff;
+                        let format = read_qword(f20.wrapping_add(0x30)) & 0xffff_ffff;
+                        eprintln!(
+                            "SLOT-RECORD resource title={title_address:#x} gpu={gpu_address:#x} dimension={dimension} width={width} height={height} format={format}"
                         );
                     }
                 }

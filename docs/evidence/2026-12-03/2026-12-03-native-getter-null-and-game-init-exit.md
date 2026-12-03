@@ -1,61 +1,137 @@
 # #483: the per-frame getter returns 0 and the title exits at Game Init Frame 0
 
-**Status:** investigating. This is the follow-on to #482 (merged `848d1e4`).
+**Status:** object, field, virtual method and null condition named. The
+main-return path is explained from the state and the refused init work; the
+exact return branch is not logged.
+
+Follow-on to #482 (merged `848d1e4`).
 
 - Baseline run: 25.
-- Report: `%TEMP%\opencode\riptide-wall-25\wall-report.md`
-- Log: `%TEMP%\opencode\riptide-wall-25\stderr.log`
-- Crash log: `%TEMP%\opencode\riptide-wall-25\cache\temp\run-20261203-153247-22216.crash.log`
-- Dump: `%TEMP%\opencode\riptide-wall-25\cache\temp\99a3b748-357f-4147-94f7-26672d42565e.dmp`
+- Field probe run: 28 (`RIPTIDE_WATCH_SLOT=0x76b4260`).
+- Pack run: 29 (`RIPTIDE_WATCH_SLOT=0x76b4260`, `RIPTIDE_NATIVE_PACK=<ui-release.hsh>`).
+
+| run | report | log |
+|---|---|---|
+| 28 | `%TEMP%\opencode\riptide-wall-28\wall-report.md` | `%TEMP%\opencode\riptide-wall-28\stderr.log` |
+| 29 | `%TEMP%\opencode\riptide-wall-29\wall-report.md` | `%TEMP%\opencode\riptide-wall-29\stderr.log`; crash log `cache\temp\run-20261203-162344-22488.crash.log` |
+
+Run 29: exit `3221225477` (`0xC0000005`), 37 presents, no device removal,
+`draws=0`, `SetPipelineState=0`, `native_refused=2682`.
 
 ## Live checklist
 
-- [x] Populate store named (#482): `0x2913480` `mov [rsi+0x10], rax` writes `0x76b4260` (record `0x76b4250`) and `0x76b4300` (record `0x76b42f0`) with the getter result.
-- [ ] Name the object and fields the getter reads: `[record]` -> object, `[object+8]`, `[object+8]+0x18`, `[object+8]+0x20`.
-- [ ] Name the virtual method at `[[object+8]+0x20]+0x58` and its result.
-- [ ] Name the mapping globals `0x9e1dad0` (base), `0x9e1dac8` (size), `0x9e1dac0` (offset) and the translation rule.
-- [ ] Name the condition that makes the getter return 0.
-- [ ] Explain why the title's `main` returned at Game Init / Frame 0 while the render thread was still presenting.
-- [ ] Re-run the bounded harness with the field probe and record the result.
-- [ ] Keep the depth-53 UAV skip, slot 25, identity, pack/profile and phase guard.
+- [x] Populate store named (#482): `0x2913480` `mov [rsi+0x10], rax` writes `0x76b4260`/`0x76b4300`.
+- [x] Object and fields named: `[record]` -> title wrapper, `[object+8]` -> inner wrapper, `[inner+0x18]` = 0, `[inner+0x20]` -> host `ResourceObject`.
+- [x] Virtual method named: `[f20]` -> resource vtable, `[vt+0x58]` -> `riptide_loader::hle::d3d12_xs::resource_gpu_address` (ResourceVTable slot 11).
+- [x] Mapping named: `0x9e1dad0` base `0x700000000`, `0x9e1dac8` size `0x600000000`, `0x9e1dac0` offset `0x100000000`.
+- [x] Null condition named: the host resource is a 256x256 TEXTURE2D, so `GetGPUVirtualAddress` (buffer-only) is 0; the wrapper's `+0x18` is also 0, and 0 is outside the mapping range.
+- [x] Main-return explanation: the entry thread returned through the CRT exit path while the game was at Game Init/Frame 0 with `Streaming Requests: 5` and refused init dispatches; exact branch not logged.
+- [x] Re-run with the field probe (28) and with the UI pack (29).
+- [x] Depth-53 UAV skip, slot 25, identity, pack/profile and phase guard kept.
 
-## Starting facts
+## The getter object and field (run 28)
 
-From #482 / run 25:
+The field probe runs at the populate store, after the record's `+0`/`+8`
+fields are set, and reads the record chain:
 
 ```text
-SLOT-WRITE #7 target=0x7ff8d1254260 at=0x7ff8d1254260
-  rip=...+0x2913480 old=0x0  regs rax=0x0 rsi=0x7ff8d1254250
+SLOT-RECORD record=0x7ff8d1254250 object=0xd1e465fe0 inner=0xd1ee84420
+  f18=0x0 f20=0x2077696fb30 vt=0x7ff76cfa1928 method=0x7ff76ce2a600
+SLOT-RECORD map base=0x700000000 size=0x600000000 off=0x100000000 f18_in_range=false
+SLOT-RECORD resource title=0xd1ee90000 gpu=0x0 dimension=3 width=256 height=256 format=41
 ```
 
-The crash log records:
+`f20` is a host `ResourceObject` (the HLE console resource). The symbolizer
+(`dbghelp!SymFromAddr` on `run.pdb`, run-28 module base) names the method at
+`vt+0x58` as `riptide_loader::hle::d3d12_xs::resource_gpu_address`; the source
+sets it as `ResourceVTable` slot 11 (`table[11] = resource_gpu_address`).
+
+The method returns `ResourceObject.gpu_address`, which is `+0x60` of the
+object. The probe reads the object's description at `+0x10`:
+
+```text
+title_address +0x58 = 0xd1ee90000
+gpu_address   +0x60 = 0x0
+desc +0x10: dimension=3 width=256 height=256 format=41
+```
+
+Run 29 sees the same structure on the same record with `title=0xd1ee60000`,
+`gpu=0`, `dimension=3 256x256 format=41`.
+
+## The mapping and the null condition
+
+`0x4fd2980` chooses the value: `[object+0x18]` (here 0) when `[object+0x20]`
+is null, otherwise the `[rdx+0x58]` virtual result. Here `[object+0x20]` is the
+`ResourceObject`, so it calls `resource_gpu_address` and gets `gpu_address = 0`.
+
+`0x4fd2940` then maps that value through:
+
+```text
+base 0x9e1dad0 = 0x700000000
+size 0x9e1dac8 = 0x600000000
+off  0x9e1dac0 = 0x100000000
+```
+
+The rule is `va - base + off` when `va` is in `[base, base + size)`, otherwise
+`va` unchanged. Both inputs are `0`: `f18 = 0` is outside the range, and the
+virtual result `gpu_address = 0` is outside. So the getter returns `0`.
+
+The condition is a **texture resource**: `ResourceObject.desc.dimension == 3`.
+D3D12's `GetGPUVirtualAddress` is defined for buffers only; for a texture it
+returns 0. Our `finish_resource` stores `gpu(host_resource)` in
+`ResourceObject.gpu_address`, so a texture stores 0. The title wrapper's own
+`+0x18` (the title/console VA field) is also 0. The per-frame record therefore
+receives a null pointer and the exit destructor memsets it.
+
+This is not a size mistaken for a pointer and not an uninitialised global: the
+populate store ran, and the value it stored is the host texture's
+`gpu_address`, which is 0 by API.
+
+## Why the title is on the CRT/exit path at Game Init Frame 0 (run 29)
+
+The title's own crash log records:
 
 ```text
 Game Running Time: 0h:0m:0s
-Game State: Game Init [T:173814079]
+Game State: Game Init [T:176871353]
 Frame: 0
+Streaming Requests: 5
 ```
 
-The crashing thread is the title entry thread (tid `0x2700`/9984); the render
-thread (tid 16436) was still presenting 44 frames. The stack is
-`0x5ebea10 <- 0x5b82eb0 <- 0x5b82dd0 <- 0x2620a8b` (CRT exit cleanup after
-`main` returned).
+The crashing thread is the loader's `title-main` thread (the title entry
+thread); the render/present thread is separate (tid 6972 in run 29). The stack
+is `0x5ebea10 <- 0x5b82eb0 <- 0x5b82dd0 <- 0x2620a8b`: the CRT exit cleanup
+after the title's `main` returned. The render thread was still presenting
+(37 frames), so the teardown raced the game.
 
-## Getter shape
+The init work was still refused at that point:
 
-`0x2913410` lazily fills `record+0x10`:
+- `SetPipelineState=0` and 25 `Dispatch without a bound host pipeline
+  (SetPipelineState missing) -> E_NOTIMPL` from `game_scarlett_master.exe+0x1236d2`.
+- With the UI pack loaded (`RIPTIDE_NATIVE_PACK`), the "has no translation"
+  lines drop to 0, but `native_refused=2682`, so many graphics PSOs are still
+  not in the pack.
+- The title's state is still `Game Init`, `Frame: 0`, with 5 streaming
+  requests outstanding.
 
-```text
-0x291346c mov rax, qword ptr [rsi]          ; record->object
-0x291346f mov rax, qword ptr [rax + 8]
-0x2913473 mov rcx, qword ptr [rax + 0x18]
-0x2913477 mov rdx, qword ptr [rax + 0x20]
-0x291347b call 0x4fd2940
-0x2913480 mov qword ptr [rsi + 0x10], rax
-```
+The evidence supports the title taking its Game Init exit path because the
+pipeline/dispatch/streaming work never completed: the compute dispatches are
+refused, the streaming requests remain, and the game never reaches the first
+frame. The exact return branch is not logged (there is no title fatal message
+before the AV); the timeout/stall wording is the best-supported reading, not a
+proven timer.
 
-`0x4fd2940` calls `0x4fd2980` (returns `rcx` when `rdx == 0`, else the
-`[rdx]+0x58` virtual result) and maps the result through
-`0x9e1dad0`/`0x9e1dac8`/`0x9e1dac0`.
+The exit cleanup then re-populates the per-frame record, calls
+`resource_gpu_address` on the 256x256 texture, gets 0, and the destructor
+memsets 0 at `0x76b4260`; VCRUNTIME aligns it to `0x40` (see #482).
 
-No fix is applied here: the memset and the pointer are not patched.
+## Wall state
+
+- Run 29: 37 presents, no device removal, `draws=0`, `SetPipelineState=0`,
+  `native_refused=2682`; the same `0x40` AV.
+- The depth-53 UAV stays skipped as a named deviation; slot 25 and the
+  `0x31d50` phase guard are untouched.
+- #88 stays open: this is still a Game Init teardown, not the pipeline bind or
+  a draw. The getter's 0 is named; the next work is to make the host texture's
+  address available to the title (or to explain why the title treats a texture
+  as a buffer), without patching the memset or fabricating a pointer.
