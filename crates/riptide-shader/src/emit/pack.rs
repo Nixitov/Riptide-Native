@@ -13,6 +13,10 @@ use crate::resource::RootIndexedView;
 
 const MAGIC: &[u8; 4] = b"RTHS";
 const VERSION: u32 = 1;
+const USER_RECORD_BYTES: usize = 3 * 4 + 1;
+const SAMPLER_RECORD_BYTES: usize = 4 * 4;
+const STATIC_SAMPLER_RECORD_BYTES: usize = 10 * 4;
+const INDEXED_VIEW_RECORD_BYTES: usize = 2 * 8 + 3 + 2 * 4;
 
 /// Why a pack entry cannot be decoded.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -166,6 +170,14 @@ impl<'a> Reader<'a> {
     fn count(&mut self) -> Result<usize, PackError> {
         usize::try_from(self.u32()?).map_err(|_| PackError::Truncated)
     }
+
+    fn array_count(&mut self, record_bytes: usize) -> Result<usize, PackError> {
+        let count = self.count()?;
+        if count > (self.bytes.len() - self.at) / record_bytes {
+            return Err(PackError::Truncated);
+        }
+        Ok(count)
+    }
 }
 
 /// Decode one [`HostShader`] pack entry.
@@ -181,7 +193,7 @@ pub fn decode_host_shader(bytes: &[u8]) -> Result<HostShader, PackError> {
     let stage = stage_from(reader.u8()?)?;
     let dxil_len = reader.count()?;
     let dxil = reader.take(dxil_len)?.to_vec();
-    let user_count = reader.count()?;
+    let user_count = reader.array_count(USER_RECORD_BYTES)?;
     let mut user_data = Vec::with_capacity(user_count);
     for _ in 0..user_count {
         user_data.push(UserData {
@@ -191,7 +203,7 @@ pub fn decode_host_shader(bytes: &[u8]) -> Result<HostShader, PackError> {
             dword: reader.u32()?,
         });
     }
-    let sampler_count = reader.count()?;
+    let sampler_count = reader.array_count(SAMPLER_RECORD_BYTES)?;
     let mut samplers = Vec::with_capacity(sampler_count);
     for _ in 0..sampler_count {
         let mut words = [0u32; 4];
@@ -200,7 +212,7 @@ pub fn decode_host_shader(bytes: &[u8]) -> Result<HostShader, PackError> {
         }
         samplers.push(words);
     }
-    let static_count = reader.count()?;
+    let static_count = reader.array_count(STATIC_SAMPLER_RECORD_BYTES)?;
     let mut static_samplers = Vec::with_capacity(static_count);
     for _ in 0..static_count {
         let filter = reader.u32()?;
@@ -228,7 +240,7 @@ pub fn decode_host_shader(bytes: &[u8]) -> Result<HostShader, PackError> {
         *slot = reader.take(len)?.to_vec();
     }
     let [root_cbvs, root_srvs, root_uavs] = slots;
-    let indexed_count = reader.count()?;
+    let indexed_count = reader.array_count(INDEXED_VIEW_RECORD_BYTES)?;
     let mut root_indexed_views = Vec::with_capacity(indexed_count);
     for _ in 0..indexed_count {
         root_indexed_views.push(RootIndexedView {
@@ -302,6 +314,30 @@ mod tests {
         let bytes = encode_host_shader(&host);
         let decoded = decode_host_shader(&bytes).expect("decode");
         assert_eq!(decoded, host);
+        assert_eq!(encode_host_shader(&decoded), bytes);
+    }
+
+    #[test]
+    fn oversized_array_counts_are_truncated() {
+        // RTHS v1, compute stage, empty DXIL and seven empty binding arrays.
+        let mut empty = b"RTHS\x01\x00\x00\x00\x02\x00\x00\x00\x00".to_vec();
+        let counts_start = empty.len();
+        empty.extend_from_slice(&[0; 7 * 4]);
+        for (name, field) in [
+            ("user data", 0),
+            ("samplers", 1),
+            ("static samplers", 2),
+            ("root indexed views", 6),
+        ] {
+            let mut bytes = empty.clone();
+            let offset = counts_start + field * 4;
+            bytes[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert_eq!(
+                decode_host_shader(&bytes),
+                Err(PackError::Truncated),
+                "{name}"
+            );
+        }
     }
 
     #[test]
