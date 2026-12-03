@@ -1333,6 +1333,8 @@ fn configure_host_waves(host: *mut c_void) {
     let luid = unsafe {
         host_method::<HostGetAdapterLuid>(host, pc::device::GET_ADAPTER_LUID)(host, &mut luid_out)
     };
+    // The host build writes the LUID through the out slot; the return is not
+    // the LUID. Fall back to the return for the value-ABI shape.
     let luid = if luid_out != 0 { luid_out } else { luid };
     let Some(factory) = dxgi_factory() else {
         eprintln!("WAVE-HOST no DXGI factory for LUID {luid:#x}; translator keeps no host limit");

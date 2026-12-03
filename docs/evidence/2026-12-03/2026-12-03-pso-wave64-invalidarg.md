@@ -93,27 +93,32 @@ default (0) and every console wave64 program kept `WaveSize(64)`.
 ## Offline 32-lane measurement
 
 The same 390 dumps were translated with the translator told the host
-limit is 32:
+limit is 32. At the unknown-host default `dxc` reports `WaveSize=64` for
+all 390; this branch's `riptide-dxil` reader (before `a2cfc9a`) can read
+284 of those modules, and the other 106 fail on record code 38. At
+`host_max_wave=32` the 32-lane lowering adds code-38 (`SIToFP`) casts to
+modules that were readable, so the pack-builder split is:
 
 ```text
-host_max_wave=0                    host_max_wave=32
-Some(64) 284                       Some(64)   0
-no wave size 106 (reader gap)      Some(32)  56
-                                   none     318
-                                   refused   16
+host_max_wave=32, before a2cfc9a     host_max_wave=32, with a2cfc9a
+packaged 57                          packaged 374 (Some(32) 56, none 318)
+record code 38 317                   record code 38 0
+wave32 refusal 16                    wave32 refusal 16
 ```
 
-The 106 in the first column are modules that this branch's
-`riptide-dxil` reader cannot parse (record code 38, `SIToFP`); `dxc`
-still reports `WaveSize=64` for all of them. The native checkout
-(`research/483-pso-gap`) has the code-38 reader and verified them at pack
-build time.
+So 317 is the reader gap at `host_max_wave=32`, not a wave-size class:
+the combined tree needs the reader from `a2cfc9a` on
+`origin/research/483-pso-gap` (and `test/525-live`) as well as this
+branch's wave-cap wiring. This branch alone keys only 57/390. With the
+reader cherry-picked, `native_pack` over all 390 dumps produces 374
+one-entry packs, 16 refusals by name, and no `record code 38`; merging
+them produces a 374-entry pack (14,821,693 bytes).
 
 All 374 emitted modules in the second column were written and validated:
 
 ```text
-checked: 374
-dxc -dumpbin exit 0: 374
+dxc -dumpbin checked: 374, exit 0: 374
+riptide-verify checked: 374, exit 0: 374
 ```
 
 The 16 refusals are named, not handed to the host:
@@ -141,15 +146,15 @@ port.
 ## Fix in this branch
 
 `crates/riptide-render/src/host.rs` maps the adapter vendor to the
-translator's host settings:
+translator's wave cap:
 
 ```text
-NVIDIA 0x10DE -> max 32, nvidia        AMD 0x1002 -> max 64, rdna
-Intel  0x8086 -> max 32                other      -> unknown (0)
+NVIDIA 0x10DE -> 32    AMD 0x1002 -> 64
+Intel  0x8086 -> 32    other      -> unknown (0)
 ```
 
-and applies the wave cap with `set_host_max_wave`. The vendor's float
-forms (`set_host_nvidia`/`set_host_rdna`) are left as they were: this
+and applies it with `set_host_max_wave`. The vendor's float forms
+(`set_host_nvidia`/`set_host_rdna`) are left as they were: this
 branch changes only the wave decision, so the accepted shaders keep the
 lowering they already had. Both sides that build the pack key call it:
 
@@ -167,21 +172,27 @@ entries were keyed with `host_max_wave=0` and will miss.
 
 ## Tests and gates
 
-Red first: `host::tests::applying_a_profile_sets_the_translator_and_its_pack_key`
-failed with `left: 0, right: 32` while `apply` did not call the setters; it
+Red first: `host::tests::a_profile_sets_the_wave_cap_and_the_pack_key`
+failed with `left: 0, right: 32` while `apply` did not call the setter; it
 passes after. Also:
 
 ```text
-cargo test -p riptide-render --lib host::     3 passed
+cargo test -p riptide-render --lib host::     2 passed
+cargo test -p riptide-dxil                    32 + 1 + 3 + 1 passed
 cargo test -p riptide-loader                 238 passed + 3 + 1
 cargo test -p riptide-render                 all suites pass (0 failed)
 cargo fmt --all -- --check                   clean
 cargo clippy --workspace --all-targets -- -D warnings  clean
+native_pack over the 390 dumps               374 packaged, 16 wave32 refusals
 ```
 
 ## Remaining
 
-- 374/390 can stop failing once the pack is rebuilt with `host_max_wave=32`.
+- 374/390 can stop failing once the pack is rebuilt with
+  `host_max_wave=32` **and** the record-code-38 reader from `a2cfc9a`
+  (`origin/research/483-pso-gap`). This branch alone packages only
+  57/390 (317 `record code 38`, 16 wave32 refusals); the combined tree
+  packages 374 and refuses 16 by name.
 - 16/390 need the paired-lane lowering (fork #854); until then the
   builder refuses them by name, so they reach the loader as a pack miss
   (`E_FAIL`), not as `E_INVALIDARG`.
