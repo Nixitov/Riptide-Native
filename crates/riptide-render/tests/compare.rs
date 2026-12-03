@@ -185,6 +185,28 @@ fn identical_diff_keeps_source_rgb_with_opaque_alpha() {
 }
 
 #[test]
+fn diff_image_highlights_alpha_only_changes_on_black_pixels() {
+    let a = [0, 0, 0, 0];
+    let b = [0, 0, 0, 1];
+    let diff = diff_image(
+        Image {
+            width: 1,
+            height: 1,
+            pitch: 4,
+            data: &a,
+        },
+        Image {
+            width: 1,
+            height: 1,
+            pitch: 4,
+            data: &b,
+        },
+    )
+    .unwrap();
+    assert_eq!(diff.data, [4, 4, 4, 255]);
+}
+
+#[test]
 fn wide_png_uses_multiple_stored_blocks_and_round_trips() {
     let width = 200;
     let height = 100;

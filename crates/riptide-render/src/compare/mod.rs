@@ -49,8 +49,9 @@ pub struct RgbaImage {
 }
 
 /// Build a visual difference mask. Changed pixels use the absolute RGB difference
-/// amplified by four (saturating); unchanged pixels retain their source RGB.
-/// Every output pixel has alpha 255. Thus highlights are exactly differing pixels.
+/// amplified by four (saturating); alpha-only changes use an amplified grayscale
+/// highlight. Unchanged pixels retain their source RGB. Every output pixel has
+/// alpha 255. Thus highlights are exactly differing pixels.
 pub fn diff_image(a: Image<'_>, b: Image<'_>) -> Result<RgbaImage, CompareError> {
     compare(a, b)?;
     let row = a
@@ -67,6 +68,9 @@ pub fn diff_image(a: Image<'_>, b: Image<'_>) -> Result<RgbaImage, CompareError>
         for (pa, pb) in pixels_a.iter().zip(pixels_b) {
             if pa == pb {
                 data.extend_from_slice(&[pa[0], pa[1], pa[2], 255]);
+            } else if pa[..3] == pb[..3] {
+                let highlight = pa[3].abs_diff(pb[3]).saturating_mul(4);
+                data.extend_from_slice(&[highlight, highlight, highlight, 255]);
             } else {
                 data.extend(
                     pa[..3]
