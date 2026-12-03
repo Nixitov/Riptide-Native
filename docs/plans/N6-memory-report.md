@@ -101,7 +101,7 @@ A future checker should report every error and exit non-zero when it finds one.
 | `budget_profile_mismatch` | Each budget value must match the selected `MemoryUsage.*.cap`. |
 | `usage_over_budget` | Each measured value must be less than or equal to its budget. |
 | `charged_fields_mismatch` | Require exactly the four named `MemoryUsage` fields. |
-| `directory_count_mismatch` | `directory_mapped_pages + directory_holes` must equal `directory_entries_total`. |
+| `directory_count_mismatch` | `directory_mapped_pages + directory_holes` must equal `directory_entries_total`; `directory_aliases` must equal `alias_pages_measured` and be fewer than mapped pages (or zero when none are mapped); after a successful directory write, `shader_directory_entries_measured` must be at least `directory_entries_total`. |
 | `directory_write_to_failed` | A measurement row must report a successful `Directory::write_to`. |
 | `peak_rss_not_produced` | A measurement row must contain a sampled peak RSS value. |
 | `gpu_local_bytes_not_produced` | A measurement row must contain a live GPU-local usage value. |

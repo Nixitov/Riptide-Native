@@ -111,6 +111,20 @@ def _check_measurement(fields, error):
             error("directory_count_mismatch", f"directory_entries_total must equal {DIRECTORY_ENTRIES}")
         if mapped is not None and holes is not None and mapped + holes != total:
             error("directory_count_mismatch", "mapped pages + holes must equal directory_entries_total")
+    aliases = fields.get("directory_aliases")
+    measured_aliases = fields.get("alias_pages_measured")
+    if aliases is not None and measured_aliases is not None and aliases != measured_aliases:
+        error("directory_count_mismatch", "directory_aliases must equal alias_pages_measured")
+    if mapped is not None and aliases is not None:
+        if mapped == 0 and aliases != 0:
+            error("directory_count_mismatch", "directory_aliases must be zero when directory_mapped_pages is zero")
+        elif mapped > 0 and aliases >= mapped:
+            error("directory_count_mismatch", "directory_aliases must be fewer than directory_mapped_pages")
+    measured_entries = fields.get("shader_directory_entries_measured")
+    if (fields.get("directory_write_to_status") == "ok" and total is not None
+            and measured_entries is not None and measured_entries < total):
+        error("directory_count_mismatch",
+              "shader_directory_entries_measured must cover directory_entries_total after a successful write")
 
     if fields.get("directory_write_to_status") != "ok":
         error("directory_write_to_failed", "directory_write_to_status must be 'ok'")

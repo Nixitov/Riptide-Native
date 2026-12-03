@@ -170,6 +170,40 @@ class MemoryReportTest(unittest.TestCase):
         row = {**_measurement(), "directory_entries_total": 5, "directory_holes": 0}
         self._fails(self._run(row), "directory_count_mismatch")
 
+    def test_measured_directory_counts_are_consistent(self):
+        cases = (
+            ("directory_count_mismatch", {"directory_aliases": 2}),
+            ("directory_count_mismatch", {
+                "directory_aliases": 5, "alias_pages_measured": 5,
+                "directory_mapped_pages": 5, "directory_holes": 2_097_147,
+            }),
+            ("directory_count_mismatch", {
+                "directory_aliases": 1, "alias_pages_measured": 1,
+                "directory_mapped_pages": 0, "directory_holes": 2_097_152,
+            }),
+            ("directory_count_mismatch", {"shader_directory_entries_measured": 2_097_151}),
+        )
+        for rule, updates in cases:
+            with self.subTest(updates=updates):
+                self._fails(self._run({**_measurement(), **updates}), rule)
+
+    def test_valid_all_hole_directory_and_default_additional_charge(self):
+        all_holes = {
+            **_measurement(),
+            "directory_mapped_pages": 0,
+            "directory_holes": 2_097_152,
+            "directory_aliases": 0,
+            "alias_pages_measured": 0,
+        }
+        default = {**_measurement(), "profile": "Default"}
+        for field in default:
+            if field.endswith("_budget"):
+                default[field] = 18_446_744_073_709_551_615
+        default["shader_directory_entries_measured"] += 9
+        for row in (all_holes, default):
+            result = self._run(row)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_independent_errors_on_the_same_row(self):
         result = self._run({**_measurement(), "profile": "custom", "directory_write_to_status": "error"})
         self._fails(result, "unknown_profile")
