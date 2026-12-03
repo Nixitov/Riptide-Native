@@ -69,7 +69,14 @@ fn strict_copy_check_names_the_missing_texture_a_transition() {
 #[cfg(windows)]
 mod gpu {
     use super::*;
+    use riptide_dxbc::{Container, psv0::Psv0};
+    use riptide_pack::{Pack, PackBuilder, Stage};
     use riptide_render::compare::{Image, compare};
+    use riptide_render::pso::{
+        ComputePipelineDesc, ComputeState, GraphicsPipelineDesc, PipelineDevice, PipelineKind,
+        RootDescriptor, RootParameter, RootParameterKind, RootSignatureDesc, ShaderVisibility,
+        build_and_create,
+    };
     use riptide_texture::{Desc, Dimension, Layout, Swizzle};
     use std::ffi::c_void;
     use std::mem::transmute_copy;
@@ -84,6 +91,8 @@ mod gpu {
     const IID_LIST: GUID = GUID::from_u128(0x5b160d0f_ac1b_4185_8ba8_b3ae42a5a455);
     const IID_FENCE: GUID = GUID::from_u128(0x0a753dcf_c4d8_4b91_adf6_be5a60d95a76);
     const IID_RESOURCE: GUID = GUID::from_u128(0x696442be_a72e_4059_bc79_5b5c98040fad);
+    const IID_ROOT_SIGNATURE: GUID = GUID::from_u128(0xc54a6b66_72df_4ee8_8be5_a946a1429214);
+    const IID_PIPELINE_STATE: GUID = GUID::from_u128(0x765a30f3_f624_4c6f_a828_ace948622445);
 
     const D3D_FEATURE_LEVEL_12_0: u32 = 0xc000;
     const DIRECT: u32 = 0; // D3D12_COMMAND_LIST_TYPE_DIRECT
@@ -101,6 +110,12 @@ mod gpu {
     #[link(name = "d3d12")]
     unsafe extern "system" {
         fn D3D12CreateDevice(adapter: Ptr, level: u32, iid: *const GUID, out: Out) -> HRESULT;
+        fn D3D12SerializeRootSignature(
+            desc: *const NativeRootDesc,
+            version: u32,
+            blob: Out,
+            errors: Out,
+        ) -> HRESULT;
     }
 
     #[repr(C)]
@@ -174,6 +189,7 @@ mod gpu {
         end: BUFFER_BYTES,
     };
 
+    #[derive(Debug)]
     struct Com(Ptr);
 
     impl Com {
@@ -275,7 +291,7 @@ mod gpu {
         }
     }
 
-    fn native_barrier(barrier: Barrier, resources: &[Com; 4]) -> ResourceBarrier {
+    fn native_barrier(barrier: Barrier, resources: &[(&str, &Com)]) -> ResourceBarrier {
         let Barrier::Transition {
             resource,
             subresource,
@@ -284,9 +300,9 @@ mod gpu {
             flags,
         } = barrier
         else {
-            panic!("unexpected barrier in a copy: {barrier:?}");
+            panic!("expected a transition: {barrier:?}");
         };
-        let name = ["upload", "texture A", "texture B", "readback"][resource as usize];
+        let (name, object) = resources[resource as usize];
         println!(
             "{name} (resource {resource}) subresource {subresource}: {:#05x} -> {:#05x}, flags {flags:?}",
             before.bits(),
@@ -295,10 +311,27 @@ mod gpu {
         ResourceBarrier {
             kind: 0, // D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
             flags: flags as u32,
-            resource: resources[resource as usize].0,
+            resource: object.0,
             subresource,
             before: before.bits(),
             after: after.bits(),
+        }
+    }
+
+    fn record_uses(
+        list: &Com,
+        tracker: &mut StateTracker,
+        uses: &[Event],
+        resources: &[(&str, &Com)],
+    ) {
+        let native: Vec<_> = plan(tracker, uses)
+            .into_iter()
+            .map(|barrier| native_barrier(barrier, resources))
+            .collect();
+        if !native.is_empty() {
+            type Barriers = unsafe extern "system" fn(Ptr, u32, *const ResourceBarrier);
+            // SAFETY: list is open and the translated barriers refer to live resources.
+            unsafe { list.method::<Barriers>(26)(list.0, native.len() as u32, native.as_ptr()) };
         }
     }
 
@@ -374,12 +407,386 @@ mod gpu {
         compare_readback(&expected, &copy_and_readback(&device, &upload));
     }
 
+    const COMPUTE_SOURCE: &[u8] =
+        include_bytes!("../../riptide-verify/tests/fixtures/f16/half2-minmax.hlsl");
+    const COMPUTE_DXIL: &[u8] =
+        include_bytes!("../../riptide-verify/tests/fixtures/f16/half2-minmax.dxbc");
+    const ROOT_PARAMETERS: [RootParameter<'static>; 2] = [
+        RootParameter {
+            parameter: RootParameterKind::Srv(RootDescriptor {
+                shader_register: 0,
+                register_space: 0,
+                flags: 0,
+            }),
+            shader_visibility: ShaderVisibility::All,
+        },
+        RootParameter {
+            parameter: RootParameterKind::Uav(RootDescriptor {
+                shader_register: 0,
+                register_space: 0,
+                flags: 0,
+            }),
+            shader_visibility: ShaderVisibility::All,
+        },
+    ];
+
+    #[repr(C)]
+    struct NativeRootParameter {
+        kind: u32,
+        data: NativeRootParameterData,
+        visibility: u32,
+    }
+
+    #[repr(C)]
+    union NativeRootParameterData {
+        descriptor: [u32; 2],
+        // The other union arms determine its native size and alignment.
+        constants_layout: [u32; 3],
+        table_layout: [usize; 2],
+    }
+
+    #[repr(C)]
+    struct NativeRootDesc {
+        num_parameters: u32,
+        parameters: *const NativeRootParameter,
+        num_static_samplers: u32,
+        static_samplers: Ptr,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct NativeComputeDesc {
+        root_signature: Ptr,
+        cs: *const u8,
+        cs_len: usize,
+        node_mask: u32,
+        cached_pso: *const c_void,
+        cached_pso_len: usize,
+        flags: u32,
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("HRESULT {0:#010x}")]
+    struct ComError(HRESULT);
+
+    struct ComputeDevice<'a> {
+        device: &'a Com,
+    }
+
+    impl PipelineDevice for ComputeDevice<'_> {
+        type RootSignature = Com;
+        type Pipeline = Com;
+        type Error = ComError;
+
+        fn create_root_signature(&mut self, desc: &RootSignatureDesc<'_>) -> Result<Com, ComError> {
+            assert_eq!(desc.parameters, ROOT_PARAMETERS);
+            assert!(desc.static_samplers.is_empty());
+            assert_eq!(desc.flags, 0);
+            let parameters: [RootParameter<'_>; 2] = desc.parameters.try_into().unwrap();
+            let parameters = parameters.map(|parameter| {
+                let (kind, descriptor) = match parameter.parameter {
+                    RootParameterKind::Srv(descriptor) => (3, descriptor),
+                    RootParameterKind::Uav(descriptor) => (4, descriptor),
+                    _ => unreachable!("expected a root SRV or UAV"),
+                };
+                assert_eq!(descriptor.flags, 0); // The v1.0 serializer has no descriptor flags.
+                NativeRootParameter {
+                    kind,
+                    data: NativeRootParameterData {
+                        descriptor: [descriptor.shader_register, descriptor.register_space],
+                    },
+                    visibility: parameter.shader_visibility as u32,
+                }
+            });
+            let native = NativeRootDesc {
+                num_parameters: parameters.len() as u32,
+                parameters: parameters.as_ptr(),
+                num_static_samplers: 0,
+                static_samplers: null_mut(),
+                flags: desc.flags,
+            };
+            type CreateRoot =
+                unsafe extern "system" fn(Ptr, u32, Ptr, usize, *const GUID, Out) -> HRESULT;
+            // SAFETY: the v1.0 descriptor is live through serialization. The blob stays
+            // live while ID3D12Device creates the root signature from its bytes.
+            unsafe {
+                let blob =
+                    Com::receive(|out| D3D12SerializeRootSignature(&native, 1, out, null_mut()))
+                        .map_err(ComError)?;
+                let ptr = blob.method::<unsafe extern "system" fn(Ptr) -> Ptr>(3)(blob.0);
+                let len = blob.method::<unsafe extern "system" fn(Ptr) -> usize>(4)(blob.0);
+                let create = self.device.method::<CreateRoot>(16);
+                Com::receive(|out| create(self.device.0, 0, ptr, len, &IID_ROOT_SIGNATURE, out))
+                    .map_err(ComError)
+            }
+        }
+
+        fn create_graphics_pipeline(
+            &mut self,
+            _: &GraphicsPipelineDesc<'_, Com>,
+        ) -> Result<Com, ComError> {
+            unreachable!("compute-only test adapter")
+        }
+
+        fn create_compute_pipeline(
+            &mut self,
+            desc: &ComputePipelineDesc<'_, Com>,
+        ) -> Result<Com, ComError> {
+            let native = NativeComputeDesc {
+                root_signature: desc.root_signature.0,
+                cs: desc.cs.as_ptr(),
+                cs_len: desc.cs.len(),
+                node_mask: desc.node_mask,
+                cached_pso: null(),
+                cached_pso_len: 0,
+                flags: desc.flags,
+            };
+            type CreateCompute = unsafe extern "system" fn(
+                Ptr,
+                *const NativeComputeDesc,
+                *const GUID,
+                Out,
+            ) -> HRESULT;
+            // SAFETY: slot 11 is ID3D12Device::CreateComputePipelineState;
+            // the root signature and shader outlive the call.
+            unsafe {
+                let create = self.device.method::<CreateCompute>(11);
+                Com::receive(|out| create(self.device.0, &native, &IID_PIPELINE_STATE, out))
+                    .map_err(ComError)
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real D3D12 GPU"]
+    fn gpu_compute_dispatch_and_uav_readback() {
+        let container = Container::parse(COMPUTE_DXIL).unwrap();
+        let psv_part = container
+            .parts
+            .iter()
+            .find(|part| part.fourcc == *b"PSV0")
+            .unwrap();
+        let psv = Psv0::parse(&COMPUTE_DXIL[psv_part.data_range.clone()]).unwrap();
+        let threads = psv.runtime().v2.as_ref().unwrap().thread_group_size;
+        assert_eq!(threads, [1, 1, 1]);
+        let bindings: Vec<_> = psv
+            .resources()
+            .iter()
+            .map(|binding| {
+                (
+                    binding.resource_type,
+                    binding.space,
+                    binding.lower_bound,
+                    binding.upper_bound,
+                )
+            })
+            .collect();
+        assert_eq!(bindings, [(4, 0, 0, 0), (7, 0, 0, 0)]); // Raw t0 and raw u0, space 0.
+
+        let device = create(
+            // SAFETY: null selects the default adapter; the IID and output match ID3D12Device.
+            |out| unsafe {
+                D3D12CreateDevice(null_mut(), D3D_FEATURE_LEVEL_12_0, &IID_DEVICE, out)
+            },
+            "D3D12CreateDevice",
+        );
+        let mut builder = PackBuilder::default();
+        let key = builder
+            .add(
+                Stage::Cs,
+                COMPUTE_SOURCE,
+                b"cs_6_5 main -enable-16bit-types",
+                COMPUTE_DXIL.to_vec(),
+            )
+            .unwrap();
+        let (bytes, _) = builder.build().unwrap();
+        let pso = build_and_create(
+            &mut ComputeDevice { device: &device },
+            &mut Pack::parse(&bytes).unwrap(),
+            &[key],
+            &RootSignatureDesc {
+                parameters: &ROOT_PARAMETERS,
+                ..Default::default()
+            },
+            PipelineKind::Compute(ComputeState::default()),
+        )
+        .expect("create compute PSO from the pack");
+
+        // Packed positive finite binary16 values: (1, 3) and (4, 2).
+        // For these values, unsigned order is numeric order in each 16-bit lane.
+        let a = [0x3c00_u16, 0x4200];
+        let b = [0x4400_u16, 0x4000];
+        let input = [a, b]
+            .into_iter()
+            .flatten()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let expected = [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[0].max(b[0]),
+            a[1].max(b[1]),
+        ]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+        const BYTES: usize = 8;
+        const SEED: u8 = 0xa5;
+        assert_eq!(input.len(), BYTES);
+        assert!(expected.iter().all(|&byte| byte != SEED));
+
+        let buffer_desc = ResourceDesc {
+            dimension: 1, // BUFFER
+            alignment: 0,
+            width: BYTES as u64,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0, // UNKNOWN
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1, // ROW_MAJOR
+            flags: 0,
+        };
+        let upload = resource(
+            &device,
+            2,
+            &ResourceDesc {
+                width: 2 * BYTES as u64,
+                ..buffer_desc
+            },
+            State::GENERIC_READ,
+        );
+        let uav = resource(
+            &device,
+            1,
+            &ResourceDesc {
+                flags: 4,
+                ..buffer_desc
+            },
+            State::COPY_DEST,
+        );
+        let readback = resource(&device, 3, &buffer_desc, State::COPY_DEST);
+        with_mapping(
+            &upload,
+            EMPTY_RANGE,
+            Range {
+                begin: 0,
+                end: 2 * BYTES,
+            },
+            |ptr| {
+                // SAFETY: the mapped upload buffer has room for the input and the seed.
+                unsafe {
+                    input.as_ptr().copy_to_nonoverlapping(ptr, BYTES);
+                    ptr.add(BYTES).write_bytes(SEED, BYTES);
+                }
+            },
+        );
+
+        const UAV: ResourceId = 1;
+        const OUTPUT: ResourceId = 2;
+        let resources = [("upload", &upload), ("UAV", &uav), ("readback", &readback)];
+        let mut tracker = StateTracker::new(TrackerMode::Auto);
+        for (id, state) in [State::GENERIC_READ, State::COPY_DEST, State::COPY_DEST]
+            .into_iter()
+            .enumerate()
+        {
+            tracker.register(id as ResourceId, 1, state).unwrap();
+        }
+        let commands = direct_commands(&device);
+        let list = &commands.list;
+        type GpuAddress = unsafe extern "system" fn(Ptr) -> u64;
+        type CopyBuffer = unsafe extern "system" fn(Ptr, Ptr, u64, Ptr, u64, u64);
+        type SetObject = unsafe extern "system" fn(Ptr, Ptr);
+        type SetRootAddress = unsafe extern "system" fn(Ptr, u32, u64);
+        type Dispatch = unsafe extern "system" fn(Ptr, u32, u32, u32);
+        let groups = [1, 1, 1];
+        assert_eq!(
+            std::array::from_fn::<_, 3, _>(|i| groups[i] * threads[i]),
+            [1, 1, 1]
+        );
+
+        // SAFETY: the command list is open, the signatures match its slots, and
+        // the buffers and PSO stay live through the fence. Both raw addresses
+        // start at offset 0. The shader reads and writes only the first 8 bytes.
+        unsafe {
+            let copy = list.method::<CopyBuffer>(15);
+            record_uses(list, &mut tracker, &copy_uses((UPLOAD, UAV)), &resources);
+            copy(list.0, uav.0, 0, upload.0, BYTES as u64, BYTES as u64);
+            record_uses(
+                list,
+                &mut tracker,
+                &[
+                    Event::Use {
+                        resource: UPLOAD,
+                        subresource: 0,
+                        required_state: State::NON_PIXEL_SHADER_RESOURCE,
+                    },
+                    Event::Use {
+                        resource: UAV,
+                        subresource: 0,
+                        required_state: State::UNORDERED_ACCESS,
+                    },
+                ],
+                &resources,
+            );
+            list.method::<SetObject>(25)(list.0, pso.pipeline.0); // SetPipelineState
+            list.method::<SetObject>(29)(list.0, pso.root_signature.0); // SetComputeRootSignature
+            let srv_address = upload.method::<GpuAddress>(11)(upload.0);
+            let uav_address = uav.method::<GpuAddress>(11)(uav.0);
+            assert!(srv_address != 0 && uav_address != 0);
+            list.method::<SetRootAddress>(39)(list.0, 0, srv_address); // SetComputeRootShaderResourceView
+            list.method::<SetRootAddress>(41)(list.0, 1, uav_address); // SetComputeRootUnorderedAccessView
+            let [x, y, z] = groups;
+            list.method::<Dispatch>(14)(list.0, x, y, z);
+            println!(
+                "Dispatch({x}, {y}, {z}), threads per group {threads:?}, root SRV t0 and UAV u0"
+            );
+
+            record_uses(list, &mut tracker, &copy_uses((UAV, OUTPUT)), &resources);
+            copy(list.0, readback.0, 0, uav.0, 0, BYTES as u64);
+        }
+        assert_eq!(tracker.counters().emitted, 2);
+        submit_and_wait(commands);
+        println!("fence 1 passed");
+
+        let mut actual = [0; BYTES];
+        with_mapping(
+            &readback,
+            Range {
+                begin: 0,
+                end: BYTES,
+            },
+            EMPTY_RANGE,
+            |ptr| {
+                // SAFETY: the completed copy initialized BYTES in the mapped buffer.
+                unsafe { ptr.copy_to_nonoverlapping(actual.as_mut_ptr(), BYTES) };
+            },
+        );
+        let expected_hash = blake3::hash(&expected);
+        let actual_hash = blake3::hash(&actual);
+        println!("expected BLAKE3: {expected_hash}");
+        println!("readback BLAKE3: {actual_hash}");
+        assert!(
+            actual.iter().all(|&byte| byte != SEED),
+            "UAV still contains seed bytes: {actual:02x?}"
+        );
+        assert_eq!(actual, expected.as_slice());
+        assert_eq!(actual_hash, expected_hash);
+    }
+
     fn rgba8_pixel(x: usize, y: usize) -> [u8; 4] {
         [x as u8, y as u8, (x ^ y) as u8, 255]
     }
 
-    fn copy_and_readback(device: &Com, upload: &[u8]) -> Vec<u8> {
-        assert_eq!(upload.len(), BUFFER_BYTES);
+    struct DirectCommands {
+        list: Com,
+        _allocator: Com,
+        queue: Com,
+        fence: Com,
+    }
+
+    fn direct_commands(device: &Com) -> DirectCommands {
         #[repr(C)]
         struct QueueDesc {
             kind: u32,
@@ -400,7 +807,7 @@ mod gpu {
             node_mask: 0,
         };
         // SAFETY: device is ID3D12Device. The list and allocator are both direct.
-        let (queue, allocator, list, fence) = unsafe {
+        unsafe {
             let queue = create(
                 |out| device.method::<CreateQueue>(8)(device.0, &desc, &IID_QUEUE, out),
                 "CreateCommandQueue",
@@ -427,9 +834,53 @@ mod gpu {
                 |out| device.method::<CreateFence>(36)(device.0, 0, 0, &IID_FENCE, out),
                 "CreateFence",
             );
-            (queue, allocator, list, fence)
-        };
+            DirectCommands {
+                list,
+                _allocator: allocator,
+                queue,
+                fence,
+            }
+        }
+    }
 
+    fn submit_and_wait(commands: DirectCommands) {
+        let DirectCommands {
+            list, queue, fence, ..
+        } = &commands;
+        // SAFETY: this is an open graphics command list.
+        unsafe {
+            check(
+                list.method::<unsafe extern "system" fn(Ptr) -> HRESULT>(9)(list.0),
+                "Close",
+            );
+        }
+        // SAFETY: event creation takes no custom security descriptor or name.
+        let event = unsafe { CreateEventW(null(), 0, 0, null()) };
+        assert!(
+            !event.is_null(),
+            "CreateEventW: {}",
+            std::io::Error::last_os_error()
+        );
+        let event = FenceEvent(event);
+        type Execute = unsafe extern "system" fn(Ptr, u32, *const Ptr);
+        type Signal = unsafe extern "system" fn(Ptr, Ptr, u64) -> HRESULT;
+        type SetEvent = unsafe extern "system" fn(Ptr, u64, HANDLE) -> HRESULT;
+        type GetCompleted = unsafe extern "system" fn(Ptr) -> u64;
+        // SAFETY: the list is closed, and its queue, fence, allocator and resources remain live.
+        unsafe {
+            check(
+                fence.method::<SetEvent>(9)(fence.0, 1, event.0),
+                "SetEventOnCompletion",
+            );
+            queue.method::<Execute>(10)(queue.0, 1, &list.0);
+            check(queue.method::<Signal>(14)(queue.0, fence.0, 1), "Signal");
+            assert_eq!(WaitForSingleObject(event.0, 10_000), WAIT_OBJECT_0);
+            assert_eq!(fence.method::<GetCompleted>(8)(fence.0), 1); // MAX means device removal.
+        }
+    }
+
+    fn copy_and_readback(device: &Com, upload: &[u8]) -> Vec<u8> {
+        assert_eq!(upload.len(), BUFFER_BYTES);
         let texture_desc = ResourceDesc {
             dimension: 3, // TEXTURE2D
             alignment: 0,
@@ -501,56 +952,22 @@ mod gpu {
             *const CopyLocation,
             *const c_void,
         );
-        type Barriers = unsafe extern "system" fn(Ptr, u32, *const ResourceBarrier);
+        let names = ["upload", "texture A", "texture B", "readback"];
+        let named = std::array::from_fn::<_, 4, _>(|i| (names[i], &resources[i]));
         let mut tracker = tracker(TrackerMode::Auto);
+        let commands = direct_commands(device);
+        let list = &commands.list;
         // SAFETY: list is an open ID3D12GraphicsCommandList. The resources remain live
         // until after the fence, and the copy locations match their descriptions.
         unsafe {
             let copies = list.method::<CopyTexture>(16); // CopyTextureRegion
-            let barriers = list.method::<Barriers>(26); // ResourceBarrier
             for (src, dst) in COPIES {
-                let native: Vec<_> = plan(&mut tracker, &copy_uses((src, dst)))
-                    .into_iter()
-                    .map(|barrier| native_barrier(barrier, &resources))
-                    .collect();
-                if !native.is_empty() {
-                    barriers(list.0, native.len() as u32, native.as_ptr());
-                }
+                record_uses(list, &mut tracker, &copy_uses((src, dst)), &named);
                 copies(list.0, &location(dst), 0, 0, 0, &location(src), null());
             }
-            check(
-                list.method::<unsafe extern "system" fn(Ptr) -> HRESULT>(9)(list.0),
-                "Close",
-            );
         }
         assert_eq!(tracker.counters().emitted, 2);
-
-        // SAFETY: event creation takes no custom security descriptor or name.
-        let event = unsafe { CreateEventW(null(), 0, 0, null()) };
-        assert!(
-            !event.is_null(),
-            "CreateEventW: {}",
-            std::io::Error::last_os_error()
-        );
-        let event = FenceEvent(event);
-        type Execute = unsafe extern "system" fn(Ptr, u32, *const Ptr);
-        type Signal = unsafe extern "system" fn(Ptr, Ptr, u64) -> HRESULT;
-        type SetEvent = unsafe extern "system" fn(Ptr, u64, HANDLE) -> HRESULT;
-        type GetCompleted = unsafe extern "system" fn(Ptr) -> u64;
-        // SAFETY: the list is closed, and its queue, fence, allocator and resources remain live.
-        unsafe {
-            check(
-                fence.method::<SetEvent>(9)(fence.0, 1, event.0),
-                "SetEventOnCompletion",
-            );
-            queue.method::<Execute>(10)(queue.0, 1, &list.0);
-            check(queue.method::<Signal>(14)(queue.0, fence.0, 1), "Signal");
-            assert_eq!(WaitForSingleObject(event.0, 10_000), WAIT_OBJECT_0);
-            assert_eq!(fence.method::<GetCompleted>(8)(fence.0), 1); // MAX means device removal.
-        }
-        drop(list);
-        drop(allocator);
-
+        submit_and_wait(commands);
         let mut readback = vec![0; BUFFER_BYTES];
         with_mapping(
             &resources[READBACK as usize],
