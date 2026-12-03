@@ -28,6 +28,7 @@ Run 29: exit `3221225477` (`0xC0000005`), 37 presents, no device removal,
 - [x] Null condition named: the host resource is a 256x256 TEXTURE2D, so `GetGPUVirtualAddress` (buffer-only) is 0; the wrapper's `+0x18` is also 0, and 0 is outside the mapping range.
 - [x] Resource-type decision: the title's parsed descriptor is `dimension=3` TEXTURE2D 256x256 format 41; the zero VA is correct, so the exit cause is elsewhere.
 - [x] First refused init call named: the first `Dispatch` at run-30 line 67383, from `+0x1236d2`, on the task path `+0x2215eca -> +0x23cf104 -> +0x23cf210 -> +0x4fd1ae5 -> +0x4fd1c3e -> +0x122216 -> +0x1236d2`.
+- [x] Bind reason named: no slot-25 call (`SetPipelineState=0`), no `SetPipelineState1`/state object, and no bind on another list; the title has no PSO because `Device.CreateGraphicsPipelineStateX` (slot 57) is a loader stub (`E_NOTIMPL`, first hit `+0x247757e`, run 30 line 5521) and the compute shaders are not in the UI pack (`SHADER-PREPARE ... (Cs) is not in the pack`, `native_refused=2682`).
 - [x] Main-return explanation: the title-main thread waits for the init/streaming task; the refused dispatch leaves 5 streaming requests outstanding and the Game Init exit follows.
 - [ ] Exact title-main return branch (the first refused call and task path are named; the return branch is not logged).
 - [x] Re-run with the field probe (28), the UI pack (29) and the dispatch stack probe (30).
@@ -155,6 +156,36 @@ The refused dispatch means the GPU work and its fence never complete, the five
 streaming requests remain, and the Game Init exit follows that wait. This names
 the first refused call and its task path; the exact title-main return branch is
 still not logged.
+
+## Why no host pipeline is bound at the first Dispatch (run 30)
+
+The title never calls slot 25:
+
+- Report `SetPipelineState=0`; the log has no `NATIVE-BIND pipeline` and no
+  `D3D12-LIST pipeline` line.
+- No `SetPipelineState1`/state-object call appears in the log. The console list
+  vtable slot 25 is the bind (`list_vtable` table[25] = `list_pipeline`); the
+  list calls before the first dispatch are slots 44/47/48/50/70/75/126, and the
+  `0x31d50` phase guard has 0 hits.
+- It is not a bind on a different list: the slot-25 counter is global 0 and the
+  first dispatch's list has no `native` pipeline.
+
+The bind is skipped because the title has no PSO to bind:
+
+- `Device.CreateGraphicsPipelineStateX` (console slot 57) is a loader stub:
+  `create_graphics_pipeline_state_x` returns `E_NOTIMPL` by design (the console
+  description is not decoded yet; source around `d3d12_xs.rs:2257-2281`). Its
+  first hit is `game_scarlett_master.exe+0x247757e` (run 30 line 5521).
+- The compute shaders are not in the UI pack:
+  `SHADER-PREPARE native console shader ... (Cs) is not in the pack` (run 30
+  lines ~5480-5540), and `native_refused=2682`.
+- With no registered host PSO, the title's `[rax+0xc8]` bind path is skipped
+  (see #88): `SetPipelineState=0`, the phase guard stays 0, and the 25
+  dispatches are recorded on a list with no host pipeline and refused.
+
+So the first Dispatch is not a title that forgot to call slot 25: the title's
+PSO creation was refused before it, by the slot-57 stub and the compute pack
+misses, so the bind never happens.
 
 The evidence supports the title taking its Game Init exit path because the
 pipeline/dispatch/streaming work never completed: the compute dispatches are

@@ -3499,3 +3499,18 @@ init `Dispatch` (line 67383): its stack is the task path
 elsewhere. The exact main-return branch is not logged; the refused init work is
 the best-supported cause. The destructor then memsets the 0 pointer. #88 open;
 depth-53 UAV skip, slot 25, identity, pack/profile, phase guard unchanged.
+
+## 2026-12-03 - #483: no host pipeline is bound at the first Dispatch
+
+Run 30 has no slot-25 `SetPipelineState` call (`SetPipelineState=0`, no
+`NATIVE-BIND pipeline`/`D3D12-LIST pipeline`), no `SetPipelineState1`/state
+object, and no bind on another list. The bind is skipped because the title has
+no PSO: `Device.CreateGraphicsPipelineStateX` (console slot 57) is a loader stub
+`create_graphics_pipeline_state_x` returning E_NOTIMPL (first hit
+`game_scarlett_master.exe+0x247757e`, run 30 line 5521), and the compute shaders
+are not in the UI pack (`SHADER-PREPARE ... (Cs) is not in the pack`,
+`native_refused=2682`). The title's `[rax+0xc8]` bind path is skipped; the 25
+dispatches are recorded on a list with no pipeline. The first Dispatch is on the
+command-list task path and the title-main waits for it; the exact Game Init
+return branch is still follow-on. #88 open; depth-53 UAV skip, slot 25,
+identity, pack/profile, phase guard unchanged.
