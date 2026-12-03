@@ -253,6 +253,15 @@ name = "riptide-bcpack"
 version = "0.0.0"
 
 [[package]]
+name = "riptide-cmd"
+version = "0.0.0"
+dependencies = [
+ "riptide-pack",
+ "riptide-render",
+ "thiserror",
+]
+
+[[package]]
 name = "riptide-dump"
 version = "0.0.0"
 

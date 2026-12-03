@@ -1,0 +1,116 @@
+//! Preflight and replay one synthetic indexed draw list without a device.
+
+use std::{cmp::Ordering, collections::HashSet};
+
+use riptide_pack::{PackReader, PipelineKey, Stage};
+use riptide_render::{
+    barrier::{
+        ALL_SUBRESOURCES, Barrier, BarrierError, Event, ResourceId, ResourceStates, StateTracker,
+        TrackerMode,
+    },
+    pipeline_source::{PackSource, PipelineSource, SourceError},
+};
+
+/// List-wide state and the expected number of entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub list_id: u64,
+    pub entry_count: usize,
+    pub vertex_shader: PipelineKey,
+    pub pixel_shader: PipelineKey,
+    pub index_buffer: ResourceId,
+    pub initial_index_state: ResourceStates,
+}
+
+/// One indexed draw with an ID independent of its position in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub id: u64,
+    pub index_count_per_instance: u32,
+    pub instance_count: u32,
+    pub start_index: u32,
+    pub base_vertex: i32,
+    pub start_instance: u32,
+}
+
+/// A list header followed by entries in recording order.
+#[derive(Clone, Copy, Debug)]
+pub struct CommandList<'a> {
+    pub header: Header,
+    pub entries: &'a [Entry],
+}
+
+/// Device-free representation of an emitted host call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostCall {
+    ResourceBarrier { entry_id: u64, barrier: Barrier },
+    DrawIndexedInstanced(Entry),
+    Close { list_id: u64 },
+    ExecuteCommandLists { list_id: u64 },
+}
+
+/// Why a list could not be replayed.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReplayError {
+    #[error("duplicate command ID {id}")]
+    DuplicateId { id: u64 },
+    #[error("truncated command list: expected {expected} entries, got {actual}")]
+    Truncated { expected: usize, actual: usize },
+    #[error("extra command entries: expected {expected}, got {actual}")]
+    ExtraEntries { expected: usize, actual: usize },
+    #[error(transparent)]
+    Pack(#[from] SourceError),
+    #[error(transparent)]
+    Barrier(#[from] BarrierError),
+}
+
+/// Check the entry count, IDs, pack, and barriers before emitting any calls.
+/// On success, emit each draw in list order, then close and submit the list.
+pub fn replay(
+    list: CommandList<'_>,
+    pack: &mut PackReader,
+    mut emit: impl FnMut(HostCall),
+) -> Result<(), ReplayError> {
+    let CommandList { header, entries } = list;
+    let expected = header.entry_count;
+    let actual = entries.len();
+    match actual.cmp(&expected) {
+        Ordering::Less => return Err(ReplayError::Truncated { expected, actual }),
+        Ordering::Greater => return Err(ReplayError::ExtraEntries { expected, actual }),
+        Ordering::Equal => {}
+    }
+    let mut ids = HashSet::new();
+    for entry in entries {
+        if !ids.insert(entry.id) {
+            return Err(ReplayError::DuplicateId { id: entry.id });
+        }
+    }
+    let mut source = PackSource::new(pack);
+    source.resolve(&header.vertex_shader, Stage::Vs)?;
+    source.resolve(&header.pixel_shader, Stage::Ps)?;
+
+    let mut tracker = StateTracker::new(TrackerMode::Auto);
+    tracker.register(header.index_buffer, 1, header.initial_index_state)?;
+    let mut calls = Vec::new();
+    for &entry in entries {
+        for barrier in tracker.process(Event::Use {
+            resource: header.index_buffer,
+            subresource: ALL_SUBRESOURCES,
+            required_state: ResourceStates::INDEX_BUFFER,
+        })? {
+            calls.push(HostCall::ResourceBarrier {
+                entry_id: entry.id,
+                barrier,
+            });
+        }
+        calls.push(HostCall::DrawIndexedInstanced(entry));
+    }
+
+    for call in calls {
+        emit(call);
+    }
+    let list_id = header.list_id;
+    emit(HostCall::Close { list_id });
+    emit(HostCall::ExecuteCommandLists { list_id });
+    Ok(())
+}
