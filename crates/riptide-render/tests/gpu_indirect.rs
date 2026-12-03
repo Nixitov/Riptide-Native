@@ -325,9 +325,12 @@ fn draw_and_readback(
     );
 
     let counts = readback_bytes(&count_readback, CASES.len() * COUNT_BYTES);
-    let mut counts = counts.chunks_exact(COUNT_BYTES);
+    let (counts, []) = counts.as_chunks::<COUNT_BYTES>() else {
+        panic!("incomplete count readback");
+    };
+    let mut counts = counts.iter().copied();
     readbacks.map(|readback| {
-        let count = u32::from_le_bytes(counts.next().unwrap().try_into().unwrap());
+        let count = u32::from_le_bytes(counts.next().unwrap());
         (readback_bytes(&readback, COPY_BYTES), count)
     })
 }
