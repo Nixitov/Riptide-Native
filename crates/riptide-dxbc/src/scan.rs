@@ -136,7 +136,11 @@ impl Candidate<'_> {
             // Let the parser report the truncated header or invalid size.
             header
         };
-        let parsed = match Container::parse(source) {
+        let parsed = match if source.windows(4).any(|tag| tag == b"XDAT") {
+            Container::parse_console(source)
+        } else {
+            Container::parse(source)
+        } {
             Ok(parsed) => parsed,
             Err(error) => {
                 return writeln!(

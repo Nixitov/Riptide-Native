@@ -4,6 +4,7 @@ use std::{
     process::{Command, Output},
 };
 
+use riptide_dxbc::{Container, ErrorKind};
 use riptide_pack::{
     Census,
     cache::source_hash,
@@ -53,6 +54,56 @@ fn fixture(kind: u32, xdat: bool) -> Vec<u8> {
         bytes[68..72].copy_from_slice(b"XDAT");
     }
     bytes[size - 8..].copy_from_slice(b"BC\xc0\xdeTEST");
+    bytes
+}
+
+fn console_112_fixture() -> Vec<u8> {
+    let bitcode = b"BC\xc0\xdeTEST";
+    let mut bytes = vec![0; 220];
+    bytes[0..4].copy_from_slice(b"DXBC");
+    bytes[4..20].fill(0x5a);
+    word(&mut bytes, 20, 1);
+    word(&mut bytes, 24, 220);
+    word(&mut bytes, 28, 2);
+    word(&mut bytes, 32, 40);
+    word(&mut bytes, 36, 52);
+    bytes[40..44].copy_from_slice(b"SFI0");
+    word(&mut bytes, 44, 4);
+    bytes[48..52].copy_from_slice(b"demo");
+    bytes[52..56].copy_from_slice(b"DXIL");
+    word(&mut bytes, 56, 160);
+    let base = 60;
+    word(&mut bytes, base, 0x0005_0065);
+    word(&mut bytes, base + 4, 40);
+    bytes[base + 8..base + 12].copy_from_slice(b"DXIL");
+    word(&mut bytes, base + 12, 0x105);
+    word(&mut bytes, base + 16, 0x70);
+    word(&mut bytes, base + 20, bitcode.len() as u32);
+    bytes[base + 24..base + 28].copy_from_slice(b"XDAT");
+    word(&mut bytes, base + 28, 5);
+    word(&mut bytes, base + 32, 0x24);
+    for (i, (kind, offset, size)) in [
+        (0x07u32, 96u32, 32u32),
+        (0x0a, 128, 8),
+        (0x0d, 136, 8),
+        (0x0d, 144, 8),
+        (0x0d, 152, 8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = base + 36 + i * 12;
+        word(&mut bytes, at, kind);
+        word(&mut bytes, at + 4, offset);
+        word(&mut bytes, at + 8, size);
+    }
+    word(&mut bytes, base + 112, 0x10);
+    word(&mut bytes, base + 116, bitcode.len() as u32);
+    bytes[base + 120..base + 128].copy_from_slice(bitcode);
+    bytes[base + 128..base + 136].copy_from_slice(b"xbopdemo");
+    bytes[base + 136..base + 144].copy_from_slice(b"tail0001");
+    bytes[base + 144..base + 152].copy_from_slice(b"tail0002");
+    bytes[base + 152..base + 160].copy_from_slice(b"tail0003");
     bytes
 }
 
@@ -126,6 +177,47 @@ stage MS {ms_hash} -
             .all(|row| row.outcome == PipelineOutcome::Hit)
     );
     print!("{text}");
+}
+
+#[test]
+fn scans_console_xdat_and_builds_a_pack_by_source_hash() {
+    let dir = TestDir::new("console-xdat");
+    let module = dir.0.join("console.dll");
+    let bytes = console_112_fixture();
+    fs::write(&module, &bytes).unwrap();
+    let hash = hash_name(&bytes);
+    let text = stdout(scan(&module, &[]));
+    assert_eq!(
+        text,
+        format!("pipeline console.dll+0x0 compute\nstage CS {hash} -\n")
+    );
+    let census = Census::parse(&text).unwrap();
+    let blobs = dir.0.join("blobs");
+    fs::create_dir(&blobs).unwrap();
+    fs::write(blobs.join(hash.to_hex().as_str()), b"translated console").unwrap();
+    let report = build_pack(&census, &blobs, &dir.0.join("out.hsh")).unwrap();
+    assert_eq!(report.pipelines.len(), 1);
+    assert_eq!(report.pipelines[0].outcome, PipelineOutcome::Hit);
+}
+
+#[test]
+fn malformed_console_xdat_reports_named_error() {
+    let dir = TestDir::new("bad-console-xdat");
+    let module = dir.0.join("bad.dll");
+    let mut bytes = console_112_fixture();
+    word(&mut bytes, 60 + 36 + 4, 0xffff);
+    let error = Container::parse_console(&bytes).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::XdatEntryOffset);
+    fs::write(&module, bytes).unwrap();
+    let mut output = Vec::new();
+    riptide_dxbc::scan::write_census(
+        &module,
+        riptide_dxbc::scan::ScanLimits::default(),
+        &mut output,
+    )
+    .unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("skip-malformed module=bad.dll offset=0x0 error=XdatEntryOffset"));
 }
 
 #[test]
