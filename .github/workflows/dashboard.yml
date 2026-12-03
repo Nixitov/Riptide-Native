@@ -1,6 +1,13 @@
 name: Dashboard
 
 on:
+  push:
+    branches: [master]
+    # The job commits only these two generated files; ignoring them stops the bot's
+    # own push from re-triggering the workflow.
+    paths-ignore:
+      - README.md
+      - docs/status.svg
   schedule:
     - cron: "23 4 * * *"
   workflow_dispatch:
