@@ -150,6 +150,78 @@ class RunWallTest(unittest.TestCase):
         for line in stdout.splitlines() + stderr.splitlines():
             self.assertIn(line, combined)
 
+    def test_run_214_real_log_shapes_are_not_absent(self):
+        out = self.root / "run-214"
+        crash = out / "cache" / "temp" / "run-20261203-134430-15216.crash.log"
+        log = (
+            "D3D12-DEVICE mode=real feature=12_0\n"
+            "D3D12-PSO graphics object=0x100 root=0x200 vs=3532 ps=3829 rtv=87 "
+            "targets=1 topology=Triangle\n"
+            "D3D12-PSO compute object=0x300 root=0x400 cs=0x500 bytes=38248 "
+            "node_mask=0 flags=0x0 extensions=0 extended=0x0\n"
+            "SHADER-TRANSLATED original=1264 dxil=2680 stage=Cs user_data_dwords=8 "
+            "root=0x1fafba8e9a0 node_mask=1 flags=0x0 blake3=40f2f9ed6d702c11\n"
+            "SHADER-PREPARE native console shader: native container aaaa is not in "
+            "the translation pack: pipeline aaaa\n"
+            "SHADER-PREPARE native console shader: native container bbbb is not in "
+            "the translation pack: pipeline bbbb\n"
+            "SHADER-PREPARE native console shader: native container aaaa is not in "
+            "the translation pack: pipeline aaaa\n"
+            "D3D12-LIST Dispatch without a bound host pipeline (SetPipelineState "
+            "missing) from=game_scarlett_master.exe+0x1236d2 -> E_NOTIMPL\n"
+            "D3D12-STREAM after close: lists=1 lists_per_frame=n/a (no frame marker "
+            "yet) frames=0 calls=3 draws=0 skipped_views=0 skipped_draws=0 "
+            "dispatches=0 copies=0\n"
+            "D3D12-PRESENT image tid=23736 width=3840 height=2160 bytes=33177600 "
+            "nonzero=0 equal=true psnr_db=inf hash=0x7f2c361deb0f2325 "
+            "plane_hash=0x7f2c361deb0f2325\n"
+            "D3D12-PRESENT accepted presents=22 (see the image line above; 0 draws "
+            "is still not a frame)\n"
+            "DEVICE-REMOVED-TRANSITION first=true seq=1 "
+            "label=Device.CreateShaderResourceView tid=21056 before=0x00000000 "
+            "after=0x887a0001 (DXGI_ERROR_INVALID_CALL)\n"
+            "DEVICE-REMOVED first=true label=Device.CreateCommittedResource.before "
+            "tid=21056 reason=0x887a0001 (DXGI_ERROR_INVALID_CALL)\n"
+            "BREAKPOINT rip=0x7ff8ca862834 game_scarlett_master.exe+0xcc2834\n"
+            "BEHAVIOR call #15 CreatePlacedResourceX hr=0xffffffff80004001 backing "
+            "host CreateCommittedResource failed va=0xdb07f0000\n"
+        )
+        crash_log = "Game State: Game Init [T:167319557]\nFrame: 0\n"
+        code = (
+            "import pathlib, sys; "
+            "sys.stderr.write(" + repr(log) + "); sys.stderr.flush(); "
+            "path = pathlib.Path(sys.argv[1]); "
+            "path.parent.mkdir(parents=True, exist_ok=True); "
+            "path.write_text(" + repr(crash_log) + ")"
+        )
+        result = self._invoke(
+            out, [sys.executable, "-c", code, str(crash)]
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self._report(out)
+        for counter in (
+            "- pso=2",
+            "- removed=1",
+            "- presents=22",
+            "- draws=0",
+            "- translated=1",
+            "- native_refused=2",
+            "- SetPipelineState=0",
+        ):
+            self.assertIn(counter, report)
+        self.assertIn(
+            "- Game State: 1 line(s), last: Game State: Game Init [T:167319557]",
+            report,
+        )
+        self.assertIn(
+            "- D3D12-PRESENT image: 1 line(s), last: D3D12-PRESENT image tid=23736",
+            report,
+        )
+        self.assertIn("verdict: assert-after-removal", report)
+        self.assertIn("downstream", report)
+        self.assertIn("CreatePlacedResourceX", report)
+
     def test_timeout_kills_and_is_reported(self):
         out = self.root / "timeout"
         started = time.monotonic()

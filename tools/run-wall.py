@@ -25,6 +25,15 @@ COUNTER_KEYS = (
 )
 MARKERS = ("Game State", "D3D12-PRESENT image")
 COUNTER_RE = re.compile(r"\b(" + "|".join(COUNTER_KEYS) + r")=(\d+)\b")
+PSO_OBJECT_RE = re.compile(r"^D3D12-PSO (?:graphics|compute) object=")
+REMOVAL_TRANSITION_RE = re.compile(r"^DEVICE-REMOVED-TRANSITION\b")
+REMOVAL_RE = re.compile(r"^DEVICE-REMOVED\b")
+TRANSLATED_RE = re.compile(r"^SHADER-TRANSLATED\b")
+NATIVE_REFUSED_RE = re.compile(
+    r"^SHADER-PREPARE native console shader: native container ([0-9a-fA-F]+)"
+)
+SET_PIPELINE_RE = re.compile(r"^D3D12-LIST SetPipelineState\b")
+SET_PIPELINE_BIND_RE = re.compile(r"^NATIVE-BIND pipeline\b")
 
 STDOUT_LOG = "stdout.log"
 STDERR_LOG = "stderr.log"
@@ -83,16 +92,82 @@ def kill_tree(process):
         pass
 
 
-def analyse(text):
+def marker_hit(marker, line):
+    if marker == "Game State":
+        return re.match(r"^\s*Game\s*State\s*:", line, re.IGNORECASE) is not None
+    stripped = line.lstrip()
+    if not stripped.startswith("D3D12-PRESENT image "):
+        return False
+    rest = stripped.removeprefix("D3D12-PRESENT image ")
+    return not (rest.startswith("copy failed") or rest.startswith("plane "))
+
+
+def crash_log_texts(out):
+    try:
+        paths = sorted(Path(out).rglob("*.crash.log"))
+    except OSError:
+        return []
+    texts = []
+    for path in paths[:20]:
+        try:
+            texts.append(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+    return texts
+
+
+def analyse(text, extra_texts=()):
     lines = text.splitlines()
+    all_lines = lines + [
+        line for extra in extra_texts for line in extra.splitlines()
+    ]
     counters = {}
-    markers = {}
-    for line in lines:
+    for line in all_lines:
         for match in COUNTER_RE.finditer(line):
             key = match.group(1)
             counters[key] = max(counters.get(key, 0), int(match.group(2)))
+
+    def bump(key, value):
+        counters[key] = max(counters.get(key, 0), value)
+
+    pso_objects = sum(1 for line in all_lines if PSO_OBJECT_RE.match(line))
+    if pso_objects:
+        bump("pso", pso_objects)
+
+    transitions = sum(1 for line in all_lines if REMOVAL_TRANSITION_RE.match(line))
+    observations = sum(1 for line in all_lines if REMOVAL_RE.match(line))
+    if transitions or observations:
+        bump("removed", transitions or observations)
+
+    translated = sum(1 for line in all_lines if TRANSLATED_RE.match(line))
+    if translated:
+        bump("translated", translated)
+
+    refused = [
+        match.group(1)
+        for line in all_lines
+        if (match := NATIVE_REFUSED_RE.match(line)) is not None
+    ]
+    native_lines = sum(
+        1 for line in all_lines if line.startswith("SHADER-PREPARE native console shader:")
+    )
+    if refused or native_lines:
+        bump("native_refused", len(set(refused)) if refused else native_lines)
+
+    set_calls = sum(
+        1
+        for line in all_lines
+        if SET_PIPELINE_RE.match(line) or SET_PIPELINE_BIND_RE.match(line)
+    )
+    if set_calls:
+        bump("SetPipelineState", set_calls)
+    elif any("SetPipelineState" in line for line in all_lines):
+        counters.setdefault("SetPipelineState", 0)
+
+    markers = {}
+    for line in all_lines:
         for marker in MARKERS:
-            if marker in line:
+            if marker_hit(marker, line):
                 count, _ = markers.get(marker, (0, ""))
                 markers[marker] = (count + 1, line.strip())
     return lines, counters, markers
@@ -310,7 +385,8 @@ def main() -> int:
     except OSError as exc:
         print(f"run-wall: cannot read {combined_path}: {exc}", file=sys.stderr)
         text = ""
-    lines, counters, markers = analyse(text)
+    crash_texts = crash_log_texts(out)
+    lines, counters, markers = analyse(text, crash_texts)
 
     if timed_out:
         code = TIMEOUT_CODE
@@ -323,6 +399,8 @@ def main() -> int:
         log_text = f"{len(lines)} line(s)"
     else:
         log_text = "empty"
+    if crash_texts:
+        log_text += f"; crash logs: {len(crash_texts)}"
 
     report = render_report(
         command_text(args.command),
