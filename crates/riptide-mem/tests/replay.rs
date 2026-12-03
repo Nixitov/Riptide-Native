@@ -197,7 +197,7 @@ fn replay_budget_failures_are_named_and_room_is_reused_after_release() {
 fn scatter_budget_failure_keeps_prefix_and_leaves_failing_entry_unchanged() {
     let mut budget = MemoryBudget::low_memory();
     budget.alias_pages = 0;
-    let mut replay = Replay::new(budget);
+    let mut replay = Replay::new(budget).with_transcript();
     replay
         .run(
             &b"1 0 XMemVirtualAlloc at=0x10000 size=0x30000 kind=0x2000 flags=0\n\
@@ -229,6 +229,7 @@ fn scatter_budget_failure_keeps_prefix_and_leaves_failing_entry_unchanged() {
     ));
     assert_eq!(replay.space().usage(), before);
     assert_eq!(replay.space().query(0x30000), PageState::Reserved);
+    assert!(replay.scatter_transcript().is_empty());
 }
 
 #[test]
@@ -245,6 +246,51 @@ fn null_page_scatter_unmaps_without_materialising_a_page_list() {
     assert_eq!(report.scatter_calls, 1);
     assert_eq!(report.scatter_zero_entries, 2);
     assert_eq!(report.scatter_nonzero_entries, 0);
+}
+
+#[test]
+fn scatter_transcript_preserves_call_and_entry_order_including_empty_calls_and_unmaps() {
+    let events = "\
+1 0 XMemVirtualAlloc at=0x10000 size=0x30000 kind=0x2000 flags=0
+2 0 XMemAllocatePhysicalPages pages=32,48
+3 0 XMemMapPhysicalPages address=0x10000 n=1 pages=32
+9 0 XMemMapPhysicalPagesScatter n=3 addresses=0x30000,0x10000,0x30000 pages=32,0,48
+6 89 XMemMapPhysicalPagesScatter n=0 addresses=- pages=-
+4 89 XMemMapPhysicalPagesScatter n=2 addresses=0x30000,0x20000 pages=null";
+    let mut replay = Replay::new(MemoryBudget::default_profile());
+    replay.run(events.as_bytes(), Mode::Strict).unwrap();
+    assert!(replay.scatter_transcript().is_empty());
+
+    let run_with_transcript = || {
+        let mut recorded = Replay::new(MemoryBudget::default_profile()).with_transcript();
+        recorded.run(events.as_bytes(), Mode::Strict).unwrap();
+        let report = recorded.report();
+        assert_eq!(report.scatter_calls, replay.report().scatter_calls);
+        assert_eq!(
+            report.scatter_nonzero_entries,
+            replay.report().scatter_nonzero_entries
+        );
+        assert_eq!(
+            report.scatter_zero_entries,
+            replay.report().scatter_zero_entries
+        );
+        assert_eq!(recorded.transcript().len(), 1);
+        recorded
+            .scatter_transcript()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    let rows = run_with_transcript();
+    assert_eq!(
+        rows,
+        [
+            "9 0 0x30000 32 0x10000 0 0x30000 48",
+            "6 89",
+            "4 89 0x30000 0 0x20000 0",
+        ]
+    );
+    assert_eq!(run_with_transcript(), rows);
 }
 
 #[test]

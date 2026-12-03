@@ -118,6 +118,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 map.seq, map.frame, map.address, map.trace_page
             );
         }
+        println!("applied scatter map transcript (seq frame [VA trace-page]...):");
+        for call in replay.scatter_transcript() {
+            println!("{call}");
+        }
     }
     Ok(())
 }

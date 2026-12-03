@@ -53,6 +53,8 @@ def transcript_rows(source):
             continue
         if not in_transcript or not text:
             continue
+        if text == SCATTER_HEADER:
+            break
         fields = text.split()
         if len(fields) != 4:
             raise ValueError(f"transcript line {line_number}: expected seq frame VA trace-page")

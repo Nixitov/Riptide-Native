@@ -36,6 +36,14 @@ class ReplayParityTest(unittest.TestCase):
         self.assertTrue(parity.check(parity.trace_rows(trace(*rows)),
                                      parity.transcript_rows(transcript(*rows)), io.StringIO()))
 
+    def test_one_page_mode_ignores_the_following_scatter_section(self):
+        rows = [(1, 0, 0x10000, 20)]
+        combined = io.StringIO(
+            transcript(*rows).getvalue()
+            + "applied scatter map transcript (seq frame [VA trace-page]...):\n2 0\n"
+        )
+        self.assertEqual(parity.transcript_rows(combined), rows)
+
     def test_permutation_with_identical_totals_fails_and_names_divergence(self):
         rows = [(1, 0, 0x10000, 20), (2, 0, 0x20000, 30)]
         output = io.StringIO()

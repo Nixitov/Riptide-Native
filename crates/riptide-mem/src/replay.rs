@@ -274,6 +274,25 @@ pub struct AppliedMap {
     pub trace_page: u64,
 }
 
+/// One fully applied scatter call, with `(address, trace_page)` pairs in
+/// application order. Trace page zero represents an unmap.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AppliedScatter {
+    pub seq: u64,
+    pub frame: u64,
+    pub entries: Vec<(u64, u64)>,
+}
+
+impl fmt::Display for AppliedScatter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.seq, self.frame)?;
+        for &(address, page) in &self.entries {
+            write!(f, " {address:#x} {page}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct EventCounts {
     single_page_maps: usize,
@@ -295,6 +314,7 @@ pub struct Replay {
     report: Report,
     transcript_enabled: bool,
     transcript: Vec<AppliedMap>,
+    scatter_transcript: Vec<AppliedScatter>,
 }
 
 impl Replay {
@@ -307,10 +327,11 @@ impl Replay {
             report: Report::default(),
             transcript_enabled: false,
             transcript: Vec::new(),
+            scatter_transcript: Vec::new(),
         }
     }
 
-    /// Enable recording of successful contiguous one-page maps.
+    /// Enable recording of successful contiguous one-page maps and scatter calls.
     pub fn with_transcript(mut self) -> Self {
         self.transcript_enabled = true;
         self
@@ -319,6 +340,11 @@ impl Replay {
     /// Successful one-page maps in trace order; empty unless enabled.
     pub fn transcript(&self) -> &[AppliedMap] {
         &self.transcript
+    }
+
+    /// Fully applied scatter calls in trace order; empty unless enabled.
+    pub fn scatter_transcript(&self) -> &[AppliedScatter] {
+        &self.scatter_transcript
     }
 
     /// Add named views of the same replay. Windows affect reporting only, not
@@ -477,26 +503,31 @@ impl Replay {
             Call::Unmap { address, n } => self.space.unmap(address, n)?,
             Call::Scatter { addresses, pages } => {
                 event.scatter_calls = 1;
-                match pages {
-                    Some(pages) => {
-                        event.scatter_zero_entries =
-                            pages.iter().filter(|&&page| page == 0).count();
-                        event.scatter_nonzero_entries = pages.len() - event.scatter_zero_entries;
-                        for (address, page) in addresses.into_iter().zip(pages) {
-                            if page == 0 {
-                                self.space.unmap(address, 1)?;
-                            } else {
-                                event.scatter_aliases += self.map_one(address, page)?;
-                            }
-                        }
+                if let Some(pages) = &pages {
+                    event.scatter_zero_entries = pages.iter().filter(|&&page| page == 0).count();
+                    event.scatter_nonzero_entries = pages.len() - event.scatter_zero_entries;
+                } else {
+                    event.scatter_zero_entries = addresses.len();
+                }
+                // An absent page array means unmap every address.
+                let pages = pages.as_deref().unwrap_or_default().iter().copied();
+                let entries = addresses
+                    .iter()
+                    .copied()
+                    .zip(pages.chain(std::iter::repeat(0)));
+                for (address, page) in entries.clone() {
+                    if page == 0 {
+                        self.space.unmap(address, 1)?;
+                    } else {
+                        event.scatter_aliases += self.map_one(address, page)?;
                     }
-                    None => {
-                        event.scatter_zero_entries = addresses.len();
-                        event.scatter_nonzero_entries = 0;
-                        for address in addresses {
-                            self.space.unmap(address, 1)?;
-                        }
-                    }
+                }
+                if self.transcript_enabled {
+                    self.scatter_transcript.push(AppliedScatter {
+                        seq,
+                        frame,
+                        entries: entries.collect(),
+                    });
                 }
             }
             Call::Observe => {}
