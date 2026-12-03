@@ -7991,6 +7991,28 @@ extern "system" fn list_dispatch(
             "D3D12-LIST Dispatch without a bound host pipeline (SetPipelineState missing) from={} -> E_NOTIMPL",
             describe_caller()
         );
+        // The first refusal is the init path's first missing-pipeline call.
+        static REFUSED_STACK: OnceLock<()> = OnceLock::new();
+        if REFUSED_STACK.set(()).is_ok() {
+            let mut frames = [std::ptr::null_mut(); 16];
+            // SAFETY: RtlCaptureStackBackTrace writes at most `frames.len()`
+            // entries and returns the count it wrote.
+            let count = unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+                    1,
+                    frames.len() as u32,
+                    frames.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            for (index, frame) in frames.iter().take(count as usize).enumerate() {
+                let address = *frame as usize;
+                eprintln!(
+                    "DISPATCH-REFUSED frame {index} {address:#x} {}",
+                    crate::boot::describe(address)
+                );
+            }
+        }
         return E_NOTIMPL as u32 as u64;
     };
     if native.binding.pipeline.host.stage != riptide_shader::HwStage::Cs {

@@ -14,6 +14,7 @@ Follow-on to #482 (merged `848d1e4`).
 |---|---|---|
 | 28 | `%TEMP%\opencode\riptide-wall-28\wall-report.md` | `%TEMP%\opencode\riptide-wall-28\stderr.log` |
 | 29 | `%TEMP%\opencode\riptide-wall-29\wall-report.md` | `%TEMP%\opencode\riptide-wall-29\stderr.log`; crash log `cache\temp\run-20261203-162344-22488.crash.log` |
+| 30 | `%TEMP%\opencode\riptide-wall-30\wall-report.md` | `%TEMP%\opencode\riptide-wall-30\stderr.log`; crash log `cache\temp\run-20261203-163214-23388.crash.log` |
 
 Run 29: exit `3221225477` (`0xC0000005`), 37 presents, no device removal,
 `draws=0`, `SetPipelineState=0`, `native_refused=2682`.
@@ -25,8 +26,11 @@ Run 29: exit `3221225477` (`0xC0000005`), 37 presents, no device removal,
 - [x] Virtual method named: `[f20]` -> resource vtable, `[vt+0x58]` -> `riptide_loader::hle::d3d12_xs::resource_gpu_address` (ResourceVTable slot 11).
 - [x] Mapping named: `0x9e1dad0` base `0x700000000`, `0x9e1dac8` size `0x600000000`, `0x9e1dac0` offset `0x100000000`.
 - [x] Null condition named: the host resource is a 256x256 TEXTURE2D, so `GetGPUVirtualAddress` (buffer-only) is 0; the wrapper's `+0x18` is also 0, and 0 is outside the mapping range.
-- [x] Main-return explanation: the entry thread returned through the CRT exit path while the game was at Game Init/Frame 0 with `Streaming Requests: 5` and refused init dispatches; exact branch not logged.
-- [x] Re-run with the field probe (28) and with the UI pack (29).
+- [x] Resource-type decision: the title's parsed descriptor is `dimension=3` TEXTURE2D 256x256 format 41; the zero VA is correct, so the exit cause is elsewhere.
+- [x] First refused init call named: the first `Dispatch` at run-30 line 67383, from `+0x1236d2`, on the task path `+0x2215eca -> +0x23cf104 -> +0x23cf210 -> +0x4fd1ae5 -> +0x4fd1c3e -> +0x122216 -> +0x1236d2`.
+- [x] Main-return explanation: the title-main thread waits for the init/streaming task; the refused dispatch leaves 5 streaming requests outstanding and the Game Init exit follows.
+- [ ] Exact title-main return branch (the first refused call and task path are named; the return branch is not logged).
+- [x] Re-run with the field probe (28), the UI pack (29) and the dispatch stack probe (30).
 - [x] Depth-53 UAV skip, slot 25, identity, pack/profile and phase guard kept.
 
 ## The getter object and field (run 28)
@@ -83,6 +87,23 @@ returns 0. Our `finish_resource` stores `gpu(host_resource)` in
 `+0x18` (the title/console VA field) is also 0. The per-frame record therefore
 receives a null pointer and the exit destructor memsets it.
 
+### Is the 256x256 resource meant to be a buffer?
+
+No. The title's own request, as parsed from its `CreateCommittedResource`
+record, is `dimension=3` (TEXTURE2D), `width=256 height=256`, `format=41`,
+`flags=0x300005`, `console_layout=0x100` (run 30 line 108128). The title's
+allocation-info call is `game_scarlett_master.exe+0x344188` and the
+`GetResourceAllocationInfo2` call is `+0xabfe0d`; the same committed-resource
+device method at `+0x193e1ba` is the caller named by the earlier
+`CreateCommittedResource3` failures. There is no dimension mismatch: the
+resource is a texture, and a zero host GPU address is correct for a texture.
+
+The getter's expected type is the remaining mismatch: the per-frame record's
+destructor treats the getter result as a CPU pointer, but `resource_gpu_address`
+returns the host GPU address, which is 0 for this texture. The title wrapper's
+`+0x18` CPU/console VA field is also 0. That is a separate address-type gap, not
+a "should have been a buffer" descriptor error; it is not patched here.
+
 This is not a size mistaken for a pointer and not an uninitialised global: the
 populate store ran, and the value it stored is the host texture's
 `gpu_address`, which is 0 by API.
@@ -113,6 +134,27 @@ The init work was still refused at that point:
   not in the pack.
 - The title's state is still `Game Init`, `Frame: 0`, with 5 streaming
   requests outstanding.
+
+The first refused init call is the first `Dispatch` (run 30 line 67383). Its
+stack is a command-list worker task, not the title-main thread:
+
+```text
+DISPATCH-REFUSED frame 0 +0x1236d2  list Dispatch wrapper
+DISPATCH-REFUSED frame 1 +0x122216  job/list flush
+DISPATCH-REFUSED frame 2 +0x4fd1c3e  job dispatcher
+DISPATCH-REFUSED frame 3 +0x4fd1ae5  job wrapper
+DISPATCH-REFUSED frame 4 +0x23cf247  command-list task
+DISPATCH-REFUSED frame 5 +0x23cf104  task loop
+DISPATCH-REFUSED frame 6 +0x2215eca  thread entry
+DISPATCH-REFUSED frame 7 KERNEL32 thread start
+DISPATCH-REFUSED frame 8 ntdll thread start
+```
+
+The title-main thread (tid 9984) separately waits for the init/streaming work.
+The refused dispatch means the GPU work and its fence never complete, the five
+streaming requests remain, and the Game Init exit follows that wait. This names
+the first refused call and its task path; the exact title-main return branch is
+still not logged.
 
 The evidence supports the title taking its Game Init exit path because the
 pipeline/dispatch/streaming work never completed: the compute dispatches are

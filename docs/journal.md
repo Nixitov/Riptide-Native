@@ -3491,7 +3491,11 @@ the wrapper's `+0x18` is also 0, and the mapping
 "no translation" lines to 0 but still has `native_refused=2682`,
 `SetPipelineState=0`, 25 refused dispatches, `Streaming Requests: 5`,
 `Game State: Game Init`, `Frame: 0`; the entry thread is on the CRT exit path
-while the render thread presents 37 frames. The exact main-return branch is not
-logged; the refused init work is the best-supported cause. The destructor then
-memsets the 0 pointer. #88 open; depth-53 UAV skip, slot 25, identity,
-pack/profile, phase guard unchanged.
+while the render thread presents 37 frames. Run 30 catches the first refused
+init `Dispatch` (line 67383): its stack is the task path
+`+0x2215eca -> +0x23cf104 -> +0x23cf210 -> +0x4fd1ae5 -> +0x4fd1c3e ->
++0x122216 -> +0x1236d2`, not the title-main thread. The 256x256 resource is
+`dimension=3` TEXTURE2D, so its zero VA is correct and the exit cause is
+elsewhere. The exact main-return branch is not logged; the refused init work is
+the best-supported cause. The destructor then memsets the 0 pointer. #88 open;
+depth-53 UAV skip, slot 25, identity, pack/profile, phase guard unchanged.

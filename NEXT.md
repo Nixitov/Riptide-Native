@@ -406,7 +406,10 @@ fault address `0x40` is an artifact, not a stored pointer. The populate site is 
 returns `gpu_address=0` (a texture has no `GetGPUVirtualAddress`); the mapping `0x700000000..0xD00000000`
 excludes 0. Run 29 with the UI pack drops the "no translation" lines but `native_refused=2682`;
 `SetPipelineState=0` and 25 dispatch E_NOTIMPL, while the crash log says `Game State: Game Init`, `Frame: 0`,
-`Streaming Requests: 5`. The entry thread returns through the CRT exit path while the render thread presents
+`Streaming Requests: 5`. Run 30's first refused init `Dispatch` (line 67383) has the task-path stack
+`+0x2215eca -> +0x23cf104 -> +0x23cf210 -> +0x4fd1ae5 -> +0x4fd1c3e -> +0x122216 -> +0x1236d2`, not the
+title-main thread; the 256x256 resource is `dimension=3` TEXTURE2D, so its zero VA is correct and the exit
+cause is elsewhere. The entry thread returns through the CRT exit path while the render thread presents
 (37 frames); the exact return branch is not logged, but the refused init work is the best-supported cause.
 PHASE-GUARD 0, slot 25 0. #88 stays open. Evidence:
 `docs/evidence/2026-12-03/2026-12-03-native-0x40-is-memset-alignment.md` and
