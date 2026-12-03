@@ -1,4 +1,5 @@
 use crate::pacing::{FramePacing, PresentFrame};
+use crate::present_stats::PresentStats;
 use std::cell::OnceCell;
 use std::ffi::c_void;
 use std::ptr::{NonNull, null, null_mut};
@@ -315,6 +316,27 @@ impl Swapchain {
             .pacing
             .record(status, sync_interval, flags, Instant::now());
         Ok(PresentResult { status, frame })
+    }
+
+    /// Calls [`Self::present`] and, when `stats` is `Some`, records accepted frames.
+    /// `accepted_at_ns` is when the host accepted the present, in nanoseconds
+    /// from a common monotonic origin. An out-of-order timestamp does not
+    /// update the statistics or change the DXGI result.
+    pub fn present_with_stats(
+        &mut self,
+        sync_interval: u32,
+        flags: u32,
+        accepted_at_ns: u64,
+        stats: Option<&mut PresentStats>,
+    ) -> Result<PresentResult, PresentError> {
+        let result = self.present(sync_interval, flags)?;
+        // DXGI_STATUS_OCCLUDED does not submit a frame, so it adds no sample.
+        if result.frame.is_some()
+            && let Some(stats) = stats
+        {
+            let _ = stats.record(accepted_at_ns);
+        }
+        Ok(result)
     }
 
     /// Releases cached back buffers and resizes in pixels. Zero uses the

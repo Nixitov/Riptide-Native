@@ -1,4 +1,5 @@
 use super::*;
+use crate::present_stats::PresentStats;
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use windows_sys::Win32::Foundation::{
@@ -141,87 +142,63 @@ fn success_occlusion_and_other_failure_do_not_query_device() {
 }
 
 #[test]
-fn present_result_table_pins_error_variants_and_reason_queries() {
+fn present_result_table_pins_stats_and_reason_queries() {
     const DXGI_STATUS_OCCLUDED: HRESULT = 0x087a_0001;
-    // swapchain.rs:300-317 queries only removal/reset, then checks other
-    // failures; DXGI Present documents S_OK and OCCLUDED as non-errors.
+    const DXGI_PRESENT_TEST: u32 = 1;
     let cases = [
-        (S_OK, Ok(S_OK), 0),
-        (DXGI_STATUS_OCCLUDED, Ok(DXGI_STATUS_OCCLUDED), 0),
+        (S_OK, 0, Ok(S_OK), 0, true),
+        (S_OK, DXGI_PRESENT_TEST, Ok(S_OK), 0, false),
+        (DXGI_STATUS_OCCLUDED, 0, Ok(DXGI_STATUS_OCCLUDED), 0, false),
         (
             0x887a_0005_u32 as HRESULT,
+            0,
             Err(PresentError::DeviceRemoved {
                 present_hr: 0x887a_0005_u32 as HRESULT,
                 reason_hr: E_FAIL,
             }),
             1,
+            false,
         ),
         (
             0x887a_0007_u32 as HRESULT,
+            0,
             Err(PresentError::DeviceRemoved {
                 present_hr: 0x887a_0007_u32 as HRESULT,
                 reason_hr: E_FAIL,
             }),
             1,
+            false,
         ),
-        (E_FAIL, Err(PresentError::Other(E_FAIL)), 0),
-        (E_OUTOFMEMORY, Err(PresentError::Other(E_OUTOFMEMORY)), 0),
+        (E_FAIL, 0, Err(PresentError::Other(E_FAIL)), 0, false),
+        (
+            E_OUTOFMEMORY,
+            0,
+            Err(PresentError::Other(E_OUTOFMEMORY)),
+            0,
+            false,
+        ),
     ];
-    for (status, expected, expected_queries) in cases {
+    for (status, flags, expected, expected_queries, records_sample) in cases {
         with_fake_swapchain(E_FAIL, |swapchain, chain, device| {
+            let mut stats = PresentStats::default();
+            stats.record(10).unwrap();
             chain.status.set(status);
             assert_eq!(
-                swapchain.present(1, 0).map(|result| result.status),
+                swapchain
+                    .present_with_stats(1, flags, 123, Some(&mut stats))
+                    .map(|result| result.status),
                 expected
             );
             assert_eq!(device.reason_queries.get(), expected_queries);
+            if records_sample {
+                assert_eq!(stats.timestamps_ns(), &[10, 123]);
+                assert_eq!(stats.intervals_ns(), &[113]);
+            } else {
+                assert_eq!(stats.timestamps_ns(), &[10]);
+                assert!(stats.intervals_ns().is_empty());
+            }
         });
     }
-}
-
-#[test]
-fn failed_present_does_not_record_pacing_or_stats_sample() {
-    use crate::pacing::FramePacing;
-    use crate::present_stats::PresentStats;
-    use std::time::Instant;
-
-    let timestamp = Instant::now();
-    let mut pacing = FramePacing::default();
-    let mut stats = PresentStats::default();
-    stats.record(7).unwrap();
-    let before = stats.timestamps_ns().to_vec();
-    // pacing.rs:25-27 rejects non-S_OK results; swapchain.rs:314-317
-    // records only returned frames. The explicit timestamp is deterministic.
-    let frame = pacing.record(E_FAIL, 1, 0, timestamp);
-    assert!(frame.is_none());
-    assert_eq!(stats.timestamps_ns(), before);
-
-    let frame = pacing.record(S_OK, 1, 0, timestamp).unwrap();
-    assert_eq!(frame.submitted_at, timestamp);
-    stats.record(123).unwrap();
-    assert_eq!(stats.timestamps_ns(), &[7, 123]);
-}
-
-#[test]
-fn occluded_swapchain_present_is_not_a_stats_interval_sample() {
-    use crate::present_stats::PresentStats;
-
-    const DXGI_STATUS_OCCLUDED: HRESULT = 0x087a_0001;
-    with_fake_swapchain(E_FAIL, |swapchain, chain, _device| {
-        let mut stats = PresentStats::default();
-        stats.record(10).unwrap();
-        chain.status.set(DXGI_STATUS_OCCLUDED);
-        let result = swapchain.present(1, 0).unwrap();
-        // swapchain.rs:314-317 and pacing.rs:19-21: occlusion is a status,
-        // not an accepted frame, so it must not become an interval sample.
-        if let Some(frame) = result.frame {
-            stats
-                .record(frame.submitted_at.elapsed().as_nanos() as u64)
-                .unwrap();
-        }
-        assert_eq!(stats.timestamps_ns(), &[10]);
-        assert!(stats.intervals_ns().is_empty());
-    });
 }
 
 #[repr(C)]

@@ -1,4 +1,4 @@
-//! Offline statistics for accepted host presents, not scanout.
+//! Statistics for accepted host presents recorded by the swapchain, not scanout.
 
 pub mod n5;
 
