@@ -8,6 +8,9 @@
 //! indentation, `#` followed by whitespace and one of `timeout`,
 //! `skip-file-cap`, `skip-container-cap`, `skip-malformed`, or `unknown-stage`
 //! starts a scan note. All other `#` lines are ignored, including unknown names.
+//! Graphics pipelines accept VS, PS, GS, HS, and DS; compute accepts CS; mesh
+//! accepts MS, AS, and PS. A mesh census may therefore include a pixel stage
+//! even though the scanner classifies a single PS row as graphics.
 
 use std::{collections::BTreeSet, fmt};
 
@@ -140,6 +143,16 @@ pub enum CensusError {
     UnknownKind { line: usize, kind: String },
     #[error("line {line}: unknown stage {stage:?}")]
     UnknownStage { line: usize, stage: String },
+    #[error(
+        "line {line}: pipeline {id:?} kind {kind} cannot declare stage {}",
+        stage_name(*stage)
+    )]
+    IncompatibleStage {
+        line: usize,
+        id: String,
+        kind: PipelineKind,
+        stage: Stage,
+    },
     #[error("line {line}: duplicate pipeline ID {id:?}")]
     DuplicatePipelineId { line: usize, id: String },
     #[error("line {line}: duplicate stage {}", stage_name(*stage))]
@@ -214,6 +227,14 @@ impl Census {
                             line,
                             stage: name.to_owned(),
                         })?;
+                    if !stage_matches_kind(pipeline.kind, stage) {
+                        return Err(CensusError::IncompatibleStage {
+                            line,
+                            id: pipeline.id.clone(),
+                            kind: pipeline.kind,
+                            stage,
+                        });
+                    }
                     if pipeline.stages.iter().any(|input| input.stage == stage) {
                         return Err(CensusError::DuplicateStage { line, stage });
                     }
@@ -261,6 +282,19 @@ fn finish_pipeline(
         .stages
         .sort_unstable_by_key(|input| input.stage as u8);
     Ok(pipeline)
+}
+
+fn stage_matches_kind(kind: PipelineKind, stage: Stage) -> bool {
+    match kind {
+        PipelineKind::Graphics => {
+            matches!(
+                stage,
+                Stage::Vs | Stage::Ps | Stage::Gs | Stage::Hs | Stage::Ds
+            )
+        }
+        PipelineKind::Compute => stage == Stage::Cs,
+        PipelineKind::Mesh => matches!(stage, Stage::Ms | Stage::As | Stage::Ps),
+    }
 }
 
 fn parse_flags(token: &str) -> Option<Vec<u8>> {

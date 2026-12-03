@@ -93,6 +93,27 @@ fn census_parses_the_fixture_and_names_invalid_lines() {
     ] {
         assert_eq!(Census::parse(&input).unwrap_err(), expected, "{input}");
     }
+    let incompatible = Census::parse(&format!(
+        "pipeline dispatch compute\nstage VS {VERTEX_HASH} -"
+    ))
+    .unwrap_err();
+    assert_eq!(
+        incompatible.to_string(),
+        "line 2: pipeline \"dispatch\" kind compute cannot declare stage VS"
+    );
+
+    let mesh_pixel = Census::parse(&format!(
+        "pipeline mesh_pair mesh\nstage MS {VERTEX_HASH} -\nstage PS {VERTEX_HASH} -"
+    ))
+    .unwrap();
+    assert_eq!(
+        mesh_pixel.pipelines()[0]
+            .stages
+            .iter()
+            .map(|input| input.stage)
+            .collect::<Vec<_>>(),
+        [Stage::Ps, Stage::Ms]
+    );
 }
 
 #[test]
@@ -218,13 +239,28 @@ fn cli_writes_the_pack_and_report_on_misses_but_fails_on_invalid_input() {
     assert_eq!(bytes, fs::read(stdout_path).unwrap());
 
     fs::write(&census, "pipeline broken compute\nstage CS bad -").unwrap();
+    let bad_hash_path = dir.0.join("bad-hash.hsh");
+    let result = build(&bad_hash_path).output().unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("line 2: bad source hash")
+    );
+    assert!(!bad_hash_path.exists());
+
+    fs::write(
+        &census,
+        format!("pipeline broken compute\nstage VS {VERTEX_HASH} -"),
+    )
+    .unwrap();
     let invalid_path = dir.0.join("invalid.hsh");
     let result = build(&invalid_path).output().unwrap();
     assert!(!result.status.success());
     assert!(
         String::from_utf8(result.stderr)
             .unwrap()
-            .contains("line 2: bad source hash")
+            .contains("line 2: pipeline \"broken\" kind compute cannot declare stage VS")
     );
     assert!(!invalid_path.exists());
 }
