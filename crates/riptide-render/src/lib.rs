@@ -2,6 +2,7 @@
 
 pub mod barrier;
 pub mod compare;
+pub mod host;
 pub mod indirect;
 pub mod indirect_exec;
 pub mod pipeline_source;

@@ -119,6 +119,12 @@ fn run(args: impl Iterator<Item = String>) -> ExitCode {
 }
 
 fn merge_packs(output: PathBuf, existing: PathBuf, containers: Vec<String>) {
+    // The translated entries join the pack key with the host's wave limit, and
+    // the runtime derives the same limit from its adapter, so the offline pack
+    // must be built for the host it will run on.
+    if riptide_render::host::configure_default().is_none() {
+        eprintln!("NATIVE-PACK host unknown; translator keeps no host wave limit");
+    }
     let mut builder = PackBuilder::default();
     let bytes = match std::fs::read(&existing) {
         Ok(bytes) => bytes,
@@ -215,6 +221,9 @@ fn merge_packs(output: PathBuf, existing: PathBuf, containers: Vec<String>) {
 }
 
 fn single_pack(input: PathBuf, output: PathBuf, node_mask: u32, pso_flags: u32) {
+    if riptide_render::host::configure_default().is_none() {
+        eprintln!("NATIVE-PACK host unknown; translator keeps no host wave limit");
+    }
     let container = match std::fs::read(&input) {
         Ok(bytes) => bytes,
         Err(error) => {

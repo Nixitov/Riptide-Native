@@ -1320,6 +1320,66 @@ fn create_dxgi_device(device: *mut c_void) -> *mut c_void {
     dxgi_device_new(found)
 }
 
+/// Tell the translator the host adapter's wave limit before the first
+/// translated shader is looked up. D3D12 refuses a pipeline whose DXIL asks for
+/// `WaveSize(64)` on a host of 32-lane waves (NVIDIA) with `E_INVALIDARG`; the
+/// limit joins the pack key, so it must match the offline pack's.
+fn configure_host_waves(host: *mut c_void) {
+    if host.is_null() {
+        return;
+    }
+    let mut luid_out = 0u64;
+    // SAFETY: the host device is live and the out slot is ours.
+    let luid = unsafe {
+        host_method::<HostGetAdapterLuid>(host, pc::device::GET_ADAPTER_LUID)(host, &mut luid_out)
+    };
+    let luid = if luid_out != 0 { luid_out } else { luid };
+    let Some(factory) = dxgi_factory() else {
+        eprintln!("WAVE-HOST no DXGI factory for LUID {luid:#x}; translator keeps no host limit");
+        return;
+    };
+    // SAFETY: the factory is a live COM object.
+    let enum_adapters = unsafe { host_method::<HostEnumAdapters1>(factory, 12) };
+    let release = unsafe { host_method::<HostRelease>(factory, 2) };
+    let mut vendor = None;
+    for index in 0..16u32 {
+        let mut adapter: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the factory, its method and our out pointer.
+        let hr = unsafe { enum_adapters(factory, index, &mut adapter) };
+        if hr < 0 || adapter.is_null() {
+            break;
+        }
+        // SAFETY: the adapter is a live COM object.
+        let get_desc = unsafe { host_method::<HostGetDesc1>(adapter, 10) };
+        let mut desc = [0u8; 0x138];
+        // SAFETY: the adapter, its method and our description buffer.
+        let hr = unsafe { get_desc(adapter, desc.as_mut_ptr().cast()) };
+        if hr >= 0 {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&desc[0x128..0x130]);
+            if u64::from_le_bytes(bytes) == luid {
+                // DXGI_ADAPTER_DESC1: VendorId at 0x100.
+                vendor = u32::from_le_bytes(desc[0x100..0x104].try_into().unwrap()).into();
+            }
+        }
+        // SAFETY: the adapter is a live COM object we own.
+        unsafe { host_method::<HostRelease>(adapter, 2)(adapter) };
+        if vendor.is_some() {
+            break;
+        }
+    }
+    // SAFETY: the factory is a live COM object we own.
+    unsafe { release(factory) };
+    match vendor {
+        Some(vendor) => {
+            riptide_render::host::configure_vendor(vendor);
+        }
+        None => {
+            eprintln!("WAVE-HOST no adapter for LUID {luid:#x}; translator keeps no host limit");
+        }
+    }
+}
+
 extern "system" fn device_query(
     this: *const DeviceObject,
     iid: *const [u8; 16],
@@ -12324,6 +12384,7 @@ fn create_device_with(
         eprintln!("D3D12-DEVICE core={path}");
     }
     eprintln!("D3D12-DEVICE mode=real host={host:p} feature=12_0");
+    configure_host_waves(host);
     S_OK
 }
 
