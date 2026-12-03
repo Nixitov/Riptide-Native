@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
-use riptide_pe::{ImageInfo, ImportSymbol};
+use riptide_pe::{ImageInfo, ImportModule, ImportSymbol};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Class {
@@ -53,9 +53,17 @@ fn classify(dll: &str) -> Class {
     }
 }
 
+fn import_modules(image: &ImageInfo) -> impl Iterator<Item = (&'static str, &ImportModule)> {
+    image
+        .imports
+        .iter()
+        .map(|module| ("ordinary", module))
+        .chain(image.delay_imports.iter().map(|module| ("delay", module)))
+}
+
 fn class_counts(image: &ImageInfo) -> BTreeMap<Class, (usize, usize)> {
     let mut counts = BTreeMap::new();
-    for module in &image.imports {
+    for (_, module) in import_modules(image) {
         let entry = counts.entry(classify(&module.dll)).or_insert((0, 0));
         entry.0 += 1;
         entry.1 += module.entries.len();
@@ -64,10 +72,8 @@ fn class_counts(image: &ImageInfo) -> BTreeMap<Class, (usize, usize)> {
 }
 
 fn ordinal_count(image: &ImageInfo) -> usize {
-    image
-        .imports
-        .iter()
-        .flat_map(|module| &module.entries)
+    import_modules(image)
+        .flat_map(|(_, module)| &module.entries)
         .filter(|entry| matches!(entry.symbol, ImportSymbol::Ordinal(_)))
         .count()
 }
@@ -126,7 +132,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         image.imports.len(),
         image.import_count()
     );
-    println!("delay_imports: {} modules", image.delay_imports.len());
+    println!(
+        "delay_imports: {} modules, {} symbols",
+        image.delay_imports.len(),
+        image
+            .delay_imports
+            .iter()
+            .map(|module| module.entries.len())
+            .sum::<usize>()
+    );
     println!("exports: {}", image.exports.len());
     for export in &image.exports {
         println!(
@@ -161,20 +175,19 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("\n== bound (dry-run classification; no IAT writes) ==");
     let by_class = counts;
-    let mut by_dll: Vec<_> = image
-        .imports
-        .iter()
-        .map(|module| {
+    let mut by_dll: Vec<_> = import_modules(&image)
+        .map(|(source, module)| {
             (
                 classify(&module.dll),
                 module.dll.as_str(),
+                source,
                 module.entries.len(),
             )
         })
         .collect();
     by_dll.sort();
-    for (class, dll, count) in &by_dll {
-        println!("  {:5} {dll}: {count}", class.name());
+    for (class, dll, source, count) in &by_dll {
+        println!("  {:5} [{source}] {dll}: {count}", class.name());
     }
     for (class, (modules, symbols)) in &by_class {
         println!("  {}: {modules} modules, {symbols} symbols", class.name());
@@ -189,14 +202,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("\n== failed / needs attention ==");
     let mut items = 0usize;
     println!("  parse: ok");
-    println!(
-        "  binding: not attempted (riptide-loader not built; the table above is a dry-run classification)"
-    );
-    for module in &image.imports {
+    println!("  binding: not attempted (the table above is a dry-run classification)");
+    for (source, module) in import_modules(&image) {
         let class = classify(&module.dll);
         if class == Class::Stub {
             println!(
-                "  unresolved DLL class: {} ({} symbols)",
+                "  unresolved DLL class: [{source}] {} ({} symbols)",
                 module.dll,
                 module.entries.len()
             );
@@ -204,7 +215,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         for entry in &module.entries {
             if matches!(entry.symbol, ImportSymbol::Ordinal(_)) {
-                println!("  ordinal import: {}!{}", module.dll, entry.symbol);
+                println!(
+                    "  ordinal import: [{source}] {}!{}",
+                    module.dll, entry.symbol
+                );
                 items += 1;
             }
         }
