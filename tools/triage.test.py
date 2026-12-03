@@ -3,7 +3,11 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 _TOOLS = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("triage", os.path.join(_TOOLS, "triage.py"))
@@ -37,6 +41,95 @@ BREAKPOINT rip=0x7ffe00001234 game.exe+0x1234
 """
 
 MINIMAL = "a line that is not a loader event\n"
+
+WATCH_LOG = """\
+D3D12-RESOURCE request va=0x10000000 dimension=1 width=182452224 height=1
+RESOURCE-WATCH deferred va=0x10000000 guarded=0 requested=182452224 (retry on the next mapping)
+RESOURCE-WATCH pending va=0x10000000 bytes=182452224 (pages are not committed yet; armed on XMemMapPhysicalPages)
+D3D12-RESOURCE request va=0x20000000 dimension=1 width=4096 height=1
+D3D12-RESOURCE request va=0x30000000 dimension=1 width=4096 height=1
+RESOURCE-WATCH pending va=0x30000000 bytes=4096 (pages are not committed yet; armed on XMemMapPhysicalPages)
+RESOURCE-WATCH armed va=0x30000000 requested=4096 guarded=4096 bytes=4096 protect=0x4 (first touch per page; no re-arm yet)
+RESOURCE-WATCH interval=1s watched=1 cpu_read_pages=0 cpu_write_pages=0 read_bytes=0 write_bytes=0 tail_read_pages=0 tail_write_pages=0 uploads=0 upload_bytes=0 copybacks=0 copyback_bytes=0 copyback_reason=no-read-observed maps=0 gpu_writes=0 failures=0 page=4096 first_touch=per-page
+RESOURCE-WATCH armed va=0x40000000 requested=10485760 guarded=10485760 bytes=10485760 protect=0x4 (first touch per page; no re-arm yet)
+DESC-INDEX-MAX watch va=0x40000000 bytes=10485760 logical=39845888 stride=32 watched=true
+RESOURCE-WATCH interval=1s watched=2 cpu_read_pages=0 cpu_write_pages=2560 read_bytes=0 write_bytes=10485760 tail_read_pages=0 tail_write_pages=0 uploads=0 upload_bytes=0 copybacks=0 copyback_bytes=0 copyback_reason=no-read-observed maps=0 gpu_writes=0 failures=0 page=4096 first_touch=per-page
+RESOURCE-WATCH released va=0x30000000 bytes=4096 read_pages=0 write_pages=0 failures=0
+"""
+
+
+class WatchCliTest(unittest.TestCase):
+    def run_triage(self, log, *options):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.log"
+            path.write_text(log, encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, os.path.join(_TOOLS, "triage.py"), str(path), "--resource-watch", *options],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+    def test_reports_each_state_and_keeps_descriptor_counts_aggregate(self):
+        result = self.run_triage(WATCH_LOG, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        watch = json.loads(result.stdout)
+        self.assertEqual(
+            watch["ranges"],
+            [
+                {"va": "0x10000000", "bytes": 182452224, "state": "pending-only"},
+                {"va": "0x20000000", "bytes": 4096, "state": "absent"},
+                {"va": "0x30000000", "bytes": 4096, "state": "armed-with-observed-zero"},
+                {"va": "0x40000000", "bytes": 10485760, "state": "unknown"},
+            ],
+        )
+        self.assertEqual([row["cpu_write_pages"] for row in watch["aggregates"]], [0, 2560])
+        self.assertEqual([row["watched"] for row in watch["aggregates"]], [1, 2])
+
+    def test_armed_zero_requires_a_later_complete_observation(self):
+        arm = "RESOURCE-WATCH armed va=0x1000 requested=4096 guarded=4096 bytes=4096 protect=0x4\n"
+        zero = "RESOURCE-WATCH frame=1 watched=1 cpu_read_pages=0 cpu_write_pages=0 failures=0\n"
+        cases = (
+            (arm + zero, "armed-with-observed-zero"),
+            (zero.replace("watched=1", "watched=0") + arm, "unknown"),
+            (arm + "RESOURCE-WATCH frame=1 watched=1 copybacks=0\n", "unknown"),
+            (arm + zero.replace("watched=1", "watched=2"), "unknown"),
+            (arm + zero.replace("failures=0", "failures=1"), "unknown"),
+            (arm + zero + arm.replace("va=0x1000", "va=0x2000") + zero.replace(
+                "watched=1 cpu_read_pages=0 cpu_write_pages=0",
+                "watched=2 cpu_read_pages=0 cpu_write_pages=1",
+            ), "unknown"),
+        )
+        for log, state in cases:
+            with self.subTest(log=log):
+                result = self.run_triage(log)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"va=0x1000 bytes=4096: {state}", result.stdout)
+
+    def test_missing_range_is_absent_but_attempt_without_status_is_unknown(self):
+        result = self.run_triage(MINIMAL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("resource watches: absent", result.stdout)
+        result = self.run_triage("RESOURCE-WATCH probe va=0x1000 VirtualQuery failed\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("va=0x1000 bytes=unknown: unknown", result.stdout)
+        result = self.run_triage("RESOURCE-WATCH interval=1s watched=0 cpu_write_pages=1\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("unmatched watch counts: unknown", result.stdout)
+
+    def test_malformed_watch_records_fail_with_line_number(self):
+        cases = (
+            "RESOURCE-WATCH pending va=not-hex bytes=4096\n",
+            "RESOURCE-WATCH armed va=0x1000 requested=4096 guarded=0 bytes=4096\n",
+            "RESOURCE-WATCH interval=1s watched=1 cpu_read_pages=bogus\n",
+            "RESOURCE-WATCH frame=oops watched=0\n",
+        )
+        for record in cases:
+            with self.subTest(record=record):
+                result = self.run_triage(MINIMAL + record)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("triage: line 2:", result.stderr)
+                self.assertEqual(result.stdout, "")
 
 
 class AnalysisTest(unittest.TestCase):

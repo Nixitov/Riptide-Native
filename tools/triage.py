@@ -27,9 +27,180 @@ MISSING_CALL_RE = re.compile(
 REBUILD_RE = re.compile(r"^SHADER-REBUILD\b")
 FENCE_RE = re.compile(r"^FENCE-ORACLE\b")
 
+WATCH_EVENT_RE = re.compile(r"^RESOURCE-WATCH (pending|armed|released|deferred|probe)\b")
+WATCH_SAMPLE_RE = re.compile(r"^RESOURCE-WATCH ((?:interval|frame)=[^ ]*)(?: (.*))?$")
+WATCH_REQUEST_RE = re.compile(
+    r"^D3D12-RESOURCE request va=(0x[0-9a-fA-F]+) dimension=1 width=([0-9]+)(?= |$)"
+)
+WATCH_DESCRIPTOR_RE = re.compile(
+    r"^DESC-(INDEX-MAX watch|HEAP-TAIL watch|HEAP-TAIL unbacked) "
+    r"va=(0x[0-9a-fA-F]+) bytes=([0-9]+)(?= |$).*?(?: watched=(true|false)(?= |$)|$)"
+)
+WATCH_BACKING_RE = re.compile(
+    r"^D3D12-RESOURCE backing va=(0x[0-9a-fA-F]+) .*? "
+    r"watch=(true|false) watch_bytes=([0-9]+)(?= |$)"
+)
+WATCH_COUNTERS = set(
+    "watched cpu_read_pages cpu_write_pages read_bytes write_bytes tail_read_pages "
+    "tail_write_pages uploads upload_bytes copybacks copyback_bytes maps gpu_writes failures page"
+    .split()
+)
+WATCH_LABELS = {"copyback_reason", "first_touch"}
+OBSERVATION_FIELDS = ("cpu_read_pages", "cpu_write_pages", "failures")
+PAGE = 4096
+
 
 def parse_hr(text: str) -> str:
     return f"0x{int(text, 16) & 0xFFFFFFFF:08x}"
+
+
+def watch_range(va, size):
+    base = int(va, 16)
+    start = base // PAGE * PAGE
+    end = (base + int(size) + PAGE - 1) // PAGE * PAGE
+    return start, end - start
+
+
+def watch_fields(text, numeric, labels=()):
+    fields = {}
+    for token in text.split():
+        name, _, value = token.partition("=")
+        if name in fields:
+            raise ValueError(f"duplicate {name}")
+        if name in numeric and re.fullmatch(r"[0-9]+", value):
+            fields[name] = int(value)
+        elif name in labels and value:
+            fields[name] = value
+        else:
+            raise ValueError(f"invalid field {token!r}")
+    return fields
+
+
+def analyse_watches(lines):
+    # Ranges use the guarded (page-aligned) VA and size, not a heap's logical end.
+    ranges = {}
+    probes = set()
+    active = set()
+    zero = set()
+    aggregates = []
+    unaccounted = False
+    unaccounted_ranges = set()
+
+    def mark_armed(key, states):
+        if "armed" in states and key not in active:
+            states.add("conflict")
+        states.discard("pending")
+        active.add(key)
+        states.add("armed")
+
+    for line_no, line in enumerate(lines, 1):
+        try:
+            if match := WATCH_SAMPLE_RE.match(line):
+                context, text = match.groups()
+                if not re.fullmatch(r"interval=[0-9]+s|frame=[0-9]+", context):
+                    raise ValueError(f"invalid resource-watch context {context!r}")
+                fields = watch_fields(text or "", WATCH_COUNTERS, WATCH_LABELS)
+                watched = fields["watched"]
+                aggregates.append({"line": line_no, "context": context, **fields})
+                # These are snapshots across all active watches, including descriptors.
+                # Never subtract counters or allocate a nonzero total to any range.
+                zero.difference_update(active)
+                if watched != len(active) or (
+                    watched == 0 and any(fields.get(k, 0) for k in OBSERVATION_FIELDS)
+                ):
+                    unaccounted = True
+                    unaccounted_ranges.update(ranges)
+                elif all(fields.get(k) == 0 for k in OBSERVATION_FIELDS):
+                    zero.update(active)
+            elif match := WATCH_EVENT_RE.match(line):
+                event = match[1]
+                va = re.match(r" va=(0x[0-9a-fA-F]+)(?: |$)", line[match.end():])
+                if va is None:
+                    raise ValueError(f"{event} is missing a valid va")
+                if event == "probe":
+                    probes.add(int(va[1], 16))
+                    continue
+                fields = watch_fields(
+                    line[match.end() + va.end():].split(" (", 1)[0],
+                    {"bytes", "requested", "guarded", "read_pages", "write_pages", "failures"},
+                    {"protect"},
+                )
+                size = fields["requested" if event == "deferred" else "bytes"]
+                key = watch_range(va[1], size)
+                if not size or event == "armed" and (
+                    fields.get("requested", size) != size or fields["guarded"] != size
+                ):
+                    raise ValueError(f"inconsistent {event} range")
+                states = ranges.setdefault(key, set())
+                if event == "armed":
+                    if "armed" in states:
+                        states.add("conflict")
+                    mark_armed(key, states)
+                elif event == "released":
+                    if key not in active:
+                        states.add("conflict")
+                    active.discard(key)
+                    zero.discard(key)
+                    if all(fields[k] == 0 for k in ("read_pages", "write_pages", "failures")):
+                        zero.add(key)
+                else:
+                    if event == "pending" and "armed" in states:
+                        states.add("conflict")
+                    states.add(event)
+            elif match := WATCH_REQUEST_RE.match(line):
+                if int(match[2]):
+                    ranges.setdefault(watch_range(match[1], match[2]), set()).add("resource")
+            elif match := WATCH_BACKING_RE.match(line):
+                key = watch_range(match[1], match[3])
+                states = ranges.setdefault(key, set())
+                states.add("resource")
+                if match[2] == "true":
+                    mark_armed(key, states)
+                else:
+                    states.add("deferred")
+            elif match := WATCH_DESCRIPTOR_RE.match(line):
+                key = watch_range(match[2], match[3])
+                states = ranges.setdefault(key, set())
+                states.add("descriptor")
+                if match[4] == "true":
+                    mark_armed(key, states)
+                elif match[4] == "false" or match[1] == "HEAP-TAIL unbacked":
+                    states.add("not-watched")
+                else:
+                    raise ValueError("descriptor watch is missing a valid watched status")
+        except KeyError as exc:
+            raise ValueError(f"line {line_no}: missing {exc.args[0]} in resource-watch record") from exc
+        except ValueError as exc:
+            raise ValueError(f"line {line_no}: {exc}") from exc
+
+    armed_bases = {base for (base, _), states in ranges.items() if "armed" in states}
+
+    def classify(key, states):
+        if "conflict" in states or {"resource", "descriptor"} <= states:
+            return "unknown"
+        if "armed" in states:
+            if key in zero and "not-watched" not in states:
+                return "armed-with-observed-zero"
+        elif "pending" in states:
+            if key not in unaccounted_ranges and key[0] not in armed_bases and "not-watched" not in states:
+                return "pending-only"
+        elif "not-watched" in states or (
+            key not in unaccounted_ranges and "deferred" not in states
+            and key[0] not in probes and key[0] not in armed_bases
+        ):
+            return "absent"
+        return "unknown"
+
+    rows = [
+        {"va": f"0x{base:x}", "bytes": size, "state": classify((base, size), states)}
+        for (base, size), states in sorted(ranges.items())
+    ]
+    known_bases = {base for base, _ in ranges}
+    rows.extend(
+        {"va": f"0x{base:x}", "bytes": None, "state": "unknown"}
+        for base in sorted(probes - known_bases)
+    )
+    return {"ranges": rows, "aggregates": aggregates, "unaccounted": unaccounted}
 
 
 def analyse(lines):
@@ -278,10 +449,30 @@ def render_text(report):
     return "\n".join(lines)
 
 
+def render_watches(report):
+    rows, aggregates = report["ranges"], report["aggregates"]
+    lines = ["resource watches:" if rows or report["unaccounted"] else "resource watches: absent"]
+    for row in rows:
+        size = row["bytes"] if row["bytes"] is not None else "unknown"
+        lines.append(f"  va={row['va']} bytes={size}: {row['state']}")
+    if report["unaccounted"]:
+        lines.append("  unmatched watch counts: unknown")
+    lines.append("resource-watch aggregates (all active watches, including descriptors):")
+    for sample in aggregates:
+        fields = " ".join(
+            f"{key}={value}" for key, value in sample.items() if key not in {"line", "context"}
+        )
+        lines.append(f"  line={sample['line']} {sample['context']} {fields}")
+    if not aggregates:
+        lines.append("  not present")
+    return "\n".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", nargs="?", help="loader log; stdin when omitted")
     parser.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    parser.add_argument("--resource-watch", action="store_true", help="classify resource-watch evidence")
     args = parser.parse_args()
 
     try:
@@ -292,6 +483,20 @@ def main() -> int:
     except OSError as exc:
         print(f"triage: {exc}", file=sys.stderr)
         return 2
+    except UnicodeError as exc:
+        if not args.resource_watch:
+            raise
+        print(f"triage: {exc}", file=sys.stderr)
+        return 2
+
+    if args.resource_watch:
+        try:
+            report = analyse_watches(lines)
+        except ValueError as exc:
+            print(f"triage: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_watches(report))
+        return 0
 
     report = analyse(lines)
     if args.json:
