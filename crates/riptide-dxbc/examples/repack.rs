@@ -17,8 +17,11 @@ use riptide_dxbc::{
 const USAGE: &str = "\
 Usage: repack --template <in> --dxil <bitcode> -o <out>
        [--psv0 <payload> | --build-psv0 x,y,z [--valver major.minor] [--entry-name name]]
-Builds compute PSV0 only. Set --valver and --entry-name from the replacement module
+Use a compute shader template with --build-psv0.
+Set --valver and --entry-name from the replacement module
 (defaults: 1.0 and main, as in the writer control).";
+
+const COMPUTE_SHADER_KIND: u32 = 5;
 
 fn repack(template: &[u8], bitcode: &[u8], psv0: Option<&[u8]>) -> Result<Vec<u8>, Box<dyn Error>> {
     let container = Container::parse(template)?;
@@ -132,6 +135,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Option<Args> {
 }
 
 fn run(args: Args) -> Result<(), Box<dyn Error>> {
+    let template = fs::read(args.template)?;
     let psv0 = match args.psv0 {
         Some(Psv0Input::File(path)) => {
             let payload = fs::read(path)?;
@@ -142,14 +146,20 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             threads,
             version,
             entry_name,
-        }) => Some(Psv0::build_compute(threads, version, &entry_name)?.to_bytes()),
+        }) => {
+            // ProgramVersion stores the DXIL shader kind in its high 16 bits.
+            if Container::parse(&template)?.program_version >> 16 != COMPUTE_SHADER_KIND {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "--build-psv0 requires a compute shader template",
+                )
+                .into());
+            }
+            Some(Psv0::build_compute(threads, version, &entry_name)?.to_bytes())
+        }
         None => None,
     };
-    let bytes = repack(
-        &fs::read(args.template)?,
-        &fs::read(args.bitcode)?,
-        psv0.as_deref(),
-    )?;
+    let bytes = repack(&template, &fs::read(args.bitcode)?, psv0.as_deref())?;
     fs::write(args.output, bytes)?;
     Ok(())
 }
@@ -168,8 +178,61 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::repack;
+    use std::path::PathBuf;
+
+    use super::{Args, Psv0, Psv0Input, RuntimeVersion, env, fs, repack, run};
     use riptide_dxbc::Container;
+
+    const REPLACEMENT_BITCODE: &[u8] = b"BC\xc0\xdeLOCAL";
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let path =
+                env::temp_dir().join(format!("riptide-repack-{name}-{}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn args(&self, template: &[u8], psv0: Psv0Input) -> Args {
+            let template_path = self.0.join("template.dxbc");
+            let bitcode_path = self.0.join("replacement.bc");
+            fs::write(&template_path, template).unwrap();
+            fs::write(&bitcode_path, REPLACEMENT_BITCODE).unwrap();
+            Args {
+                template: template_path.into_os_string(),
+                bitcode: bitcode_path.into_os_string(),
+                output: self.0.join("output.dxbc").into_os_string(),
+                psv0: Some(psv0),
+            }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn refuses_to_generate_compute_psv0_for_a_vertex_template_before_writing() {
+        let dir = TestDir::new("vertex-generated");
+        let args = dir.args(
+            include_bytes!("../tests/fixtures/vs_6_0.dxbc"),
+            Psv0Input::Compute {
+                threads: [1, 1, 1],
+                version: RuntimeVersion::V0,
+                entry_name: "main".to_owned(),
+            },
+        );
+        let output = PathBuf::from(&args.output);
+        let result = run(args);
+
+        assert!(!output.try_exists().unwrap(), "output file was written");
+        let error = result.expect_err("generated compute PSV0 for a vertex template");
+        assert!(error.to_string().contains("compute shader template"));
+    }
 
     #[test]
     fn replaces_bare_bitcode_and_updates_both_program_sizes() {
@@ -196,21 +259,54 @@ mod tests {
     }
 
     #[test]
-    fn also_replaces_psv0_with_the_control_layout() {
+    fn generates_compute_psv0_for_a_compute_template() {
+        let dir = TestDir::new("compute-generated");
         let template = include_bytes!("../tests/fixtures/cs_6_0.dxbc");
-        let replacement = riptide_dxbc::psv0::Psv0::build_compute(
-            [1, 1, 1],
-            riptide_dxbc::psv0::RuntimeVersion::V0,
-            "main",
-        )
-        .unwrap()
-        .to_bytes();
-        let bitcode = b"BC\xc0\xdeLOCAL";
-        let bytes = repack(template, bitcode, Some(&replacement)).unwrap();
+        let args = dir.args(
+            template,
+            Psv0Input::Compute {
+                threads: [4, 2, 1],
+                version: RuntimeVersion::V2,
+                entry_name: "main".to_owned(),
+            },
+        );
+        let bytes = run_and_read_output(args);
+        let psv0 = Psv0::parse(psv0_payload(&bytes)).unwrap();
+        assert_eq!(
+            psv0.runtime().v2.as_ref().unwrap().thread_group_size,
+            [4, 2, 1]
+        );
+    }
+
+    #[test]
+    fn accepts_explicit_psv0_for_a_vertex_template() {
+        let dir = TestDir::new("vertex-explicit");
+        let template = include_bytes!("../tests/fixtures/vs_6_0.dxbc");
+        let path = dir.0.join("explicit.psv0");
+        // An explicit payload does not use the generated-PSV0 stage guard.
+        let payload = Psv0::build_compute([1, 1, 1], RuntimeVersion::V0, "main")
+            .unwrap()
+            .to_bytes();
+        fs::write(&path, &payload).unwrap();
+
+        let args = dir.args(template, Psv0Input::File(path.into_os_string()));
+        let bytes = run_and_read_output(args);
+        assert_eq!(psv0_payload(&bytes), payload);
+    }
+
+    fn run_and_read_output(args: Args) -> Vec<u8> {
+        let output = args.output.clone();
+        run(args).unwrap();
+        let bytes = fs::read(output).unwrap();
         let after = Container::parse(&bytes).unwrap();
-        let part = after.parts.iter().find(|p| p.fourcc == *b"PSV0").unwrap();
-        assert_eq!(&bytes[part.data_range.clone()], replacement);
-        assert_eq!(&bytes[after.bitcode_range.clone()], bitcode);
+        assert_eq!(&bytes[after.bitcode_range.clone()], REPLACEMENT_BITCODE);
         assert_eq!(after.verify_checksum(), Ok(()));
+        bytes
+    }
+
+    fn psv0_payload(bytes: &[u8]) -> &[u8] {
+        let after = Container::parse(bytes).unwrap();
+        let part = after.parts.iter().find(|p| p.fourcc == *b"PSV0").unwrap();
+        &bytes[part.data_range.clone()]
     }
 }
