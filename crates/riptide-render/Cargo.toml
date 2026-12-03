@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+png.workspace = true
 riptide-pack = { path = "../riptide-pack" }
 thiserror.workspace = true
 

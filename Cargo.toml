@@ -16,6 +16,7 @@ object = { version = "0.41.0", default-features = false, features = ["read_core"
 thiserror = "2.0.21"
 # Content identity (CC0-1.0 OR Apache-2.0), same crate the reference used.
 blake3 = "1.8.7"
+png = "0.17.16"
 anyhow = "1.0.104"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

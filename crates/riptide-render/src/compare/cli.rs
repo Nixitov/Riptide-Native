@@ -1,4 +1,4 @@
-//! Command-line interface for comparing two raw RGBA8 frame files.
+//! Command-line interface for comparing raw RGBA8 or PNG frame files.
 //!
 //! # Exit codes
 //! - `0` – frames match (or PSNR ≥ threshold)
@@ -6,13 +6,13 @@
 //! - `2` – usage or I/O error
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::{fmt, fs};
+use std::{fmt, fs, io::Cursor};
 
 use super::{Comparison, Image, compare, diff_image, write_png};
 
-const USAGE: &str = "usage: frame_compare <a.raw> <b.raw> --width W --height H --pitch P \
+const USAGE: &str = "usage: frame_compare <a> <b> [--png | --width W --height H --pitch P] \
                      [--pitch-b P2] [--threshold-db T] [--diff OUT.png] \
                      [--json OUT.json] [--id ID]";
 
@@ -72,7 +72,12 @@ where
     let mut diff_path: Option<PathBuf> = None;
     let mut json_path: Option<PathBuf> = None;
     let mut id: Option<String> = None;
+    let mut png_input = false;
     while let Some(flag) = iter.next() {
+        if flag == "--png" && !png_input {
+            png_input = true;
+            continue;
+        }
         let value = iter.next().ok_or(USAGE)?;
         if flag == "--diff" && diff_path.is_none() {
             diff_path = Some(PathBuf::from(value));
@@ -106,24 +111,43 @@ where
             _ => return Err(USAGE.into()),
         }
     }
-    let (width, height, pitch) = (
-        width.ok_or(USAGE)?,
-        height.ok_or(USAGE)?,
-        pitch.ok_or(USAGE)?,
-    );
-    let data_a = read_file(&a)?;
-    let data_b = read_file(&b)?;
+    let (width, height, data_a, data_b, pitch_a, pitch_b) = if png_input {
+        if width.is_some() || height.is_some() || pitch.is_some() || pitch_b.is_some() {
+            return Err(USAGE.into());
+        }
+        let (width_a, height_a, data_a) = read_png(&a)?;
+        let (width_b, height_b, data_b) = read_png(&b)?;
+        if (width_a, height_a) != (width_b, height_b) {
+            return Err(format!(
+                "PNG dimensions differ: {}x{} vs {}x{}",
+                width_a, height_a, width_b, height_b
+            )
+            .into());
+        }
+        (width_a, height_a, data_a, data_b, width_a * 4, width_b * 4)
+    } else {
+        let (width, height, pitch) = (
+            width.ok_or(USAGE)?,
+            height.ok_or(USAGE)?,
+            pitch.ok_or(USAGE)?,
+        );
+        (
+            width,
+            height,
+            read_file(&a)?,
+            read_file(&b)?,
+            pitch,
+            pitch_b.unwrap_or(pitch),
+        )
+    };
     let image = |data, pitch| Image {
         width,
         height,
         pitch,
         data,
     };
-    let result = compare(
-        image(&data_a, pitch),
-        image(&data_b, pitch_b.unwrap_or(pitch)),
-    )
-    .map_err(|e| e.to_string())?;
+    let result =
+        compare(image(&data_a, pitch_a), image(&data_b, pitch_b)).map_err(|e| e.to_string())?;
     let bbox = match result.diff_bbox {
         Some((x0, y0, x1, y1)) => format!("{x0},{y0},{x1},{y1}"),
         None => "none".to_owned(),
@@ -153,11 +177,8 @@ where
     if code == 1
         && let Some(path) = diff_path
     {
-        let image = diff_image(
-            image(&data_a, pitch),
-            image(&data_b, pitch_b.unwrap_or(pitch)),
-        )
-        .map_err(|e| e.to_string())?;
+        let image = diff_image(image(&data_a, pitch_a), image(&data_b, pitch_b))
+            .map_err(|e| e.to_string())?;
         let file = fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         write_png(&image, file).map_err(|e| e.to_string())?;
     }
@@ -224,4 +245,97 @@ fn json_string(value: &str) -> String {
 
 fn read_file(path: &Path) -> Result<Vec<u8>, CliError> {
     fs::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
+const MAX_PNG_BYTES: u64 = 256 * 1024 * 1024;
+
+fn read_png(path: &Path) -> Result<(usize, usize, Vec<u8>), CliError> {
+    let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len()
+        > MAX_PNG_BYTES
+    {
+        return Err(format!("{}: PNG input exceeds 256 MiB", path.display()).into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PNG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_PNG_BYTES {
+        return Err(format!("{}: PNG input exceeds 256 MiB", path.display()).into());
+    }
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder.set_limits(png::Limits {
+        bytes: MAX_PNG_BYTES as usize,
+    });
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("{}: PNG decode: {e}", path.display()))?;
+    let info = reader.info();
+    let width = usize::try_from(info.width)
+        .map_err(|_| format!("{}: invalid PNG width", path.display()))?;
+    let height = usize::try_from(info.height)
+        .map_err(|_| format!("{}: invalid PNG height", path.display()))?;
+    if width == 0 || height == 0 {
+        return Err(format!("{}: PNG dimensions must be nonzero", path.display()).into());
+    }
+    let samples = reader.output_buffer_size();
+    if samples > MAX_PNG_BYTES as usize {
+        return Err(format!("{}: decoded PNG exceeds 256 MiB", path.display()).into());
+    }
+    let mut decoded = vec![0; samples];
+    let frame = reader
+        .next_frame(&mut decoded)
+        .map_err(|e| format!("{}: PNG decode: {e}", path.display()))?;
+    let color = frame.color_type;
+    decoded.truncate(frame.buffer_size());
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| format!("{}: PNG dimensions overflow", path.display()))?;
+    let channels = match color {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Indexed => {
+            return Err(format!(
+                "{}: PNG decoder did not expand indexed pixels",
+                path.display()
+            )
+            .into());
+        }
+    };
+    if decoded.len() != pixel_count.saturating_mul(channels) {
+        return Err(format!("{}: PNG decoded pixel length mismatch", path.display()).into());
+    }
+    let mut rgba = Vec::with_capacity(
+        pixel_count
+            .checked_mul(4)
+            .ok_or_else(|| format!("{}: PNG dimensions overflow", path.display()))?,
+    );
+    match color {
+        png::ColorType::Rgba => rgba.extend_from_slice(&decoded),
+        png::ColorType::Rgb => {
+            let (pixels, _) = decoded.as_chunks::<3>();
+            for pixel in pixels {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let (pixels, _) = decoded.as_chunks::<2>();
+            for pixel in pixels {
+                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &value in &decoded {
+                rgba.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        png::ColorType::Indexed => unreachable!("indexed pixels handled above"),
+    }
+    Ok((width, height, rgba))
 }
