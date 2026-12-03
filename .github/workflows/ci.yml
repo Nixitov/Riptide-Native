@@ -91,6 +91,17 @@ jobs:
       - name: Self-test loader triage
         run: python3 tools/triage.test.py
 
+      - name: Install the PE metadata test dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pe-metadata-venv"
+          "$RUNNER_TEMP/pe-metadata-venv/bin/python" -m pip install -r tools/requirements-ci.txt
+
+      - name: Self-test PE metadata tools
+        run: |
+          for test in tools/pe_census.test.py tools/pe_exports.test.py tools/hle-module-diff.test.py; do
+            "$RUNNER_TEMP/pe-metadata-venv/bin/python" "$test"
+          done
+
       - name: Check README progress
         run: python3 tools/progress.py --check --snapshot-date "$(date -u -d "@$(git log -1 --format=%ct -- docs/STATUS.md)" +%F)"
 
