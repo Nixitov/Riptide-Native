@@ -5,4 +5,5 @@ crates/riptide-render/tests/fixtures/gpu_draw.hlsl text eol=lf
 crates/riptide-dxbc/tests/fixtures/*.dxbc binary
 crates/riptide-dxil-writer/tests/golden/** text eol=lf
 crates/riptide-verify/tests/fixtures/*.bc binary
+crates/riptide-verify/tests/fixtures/call-48-root.dxbc.hex text eol=lf
 crates/riptide-verify/tests/fixtures/f16/*.dxbc binary

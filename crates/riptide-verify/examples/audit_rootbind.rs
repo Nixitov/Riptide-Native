@@ -56,6 +56,17 @@ type Slot = (char, u32);
 type Coverage = BTreeMap<Slot, Vec<Span>>;
 const REGISTER_END: u64 = u32::MAX as u64 + 1;
 
+struct RootBindings {
+    coverage: Coverage,
+    constants: Vec<RootConstants>,
+}
+
+struct RootConstants {
+    register: u32,
+    space: u32,
+    count: u32,
+}
+
 fn audit(shader: &[u8], root: &[u8], mut out: impl Write) -> Result<bool, String> {
     let report = verify_with_psv0(shader).map_err(|diagnostics| {
         diagnostics
@@ -88,7 +99,7 @@ fn audit(shader: &[u8], root: &[u8], mut out: impl Write) -> Result<bool, String
     if names.len() != psv.resources().len() {
         return Err("The DXIL resource name count does not match PSV0.".into());
     }
-    let root = root_slots(root)?;
+    let root = root_bindings(root)?;
     let report_row = |out: &mut dyn Write, result, (class, space): Slot, span: Span, name: &str| {
         let first = span.start;
         let last = span.end - 1;
@@ -117,7 +128,7 @@ fn audit(shader: &[u8], root: &[u8], mut out: impl Write) -> Result<bool, String
             || format!("<unnamed PSV0 record {index}>"),
             |name| name.escape_debug().to_string(),
         );
-        for (covered, segment) in segments(span.clone(), spans(&root, slot)) {
+        for (covered, segment) in segments(span.clone(), spans(&root.coverage, slot)) {
             passed &= covered;
             let result = if covered { "present" } else { "missing" };
             report_row(&mut out, result, slot, segment, &name).map_err(write_error)?;
@@ -125,7 +136,7 @@ fn audit(shader: &[u8], root: &[u8], mut out: impl Write) -> Result<bool, String
         declared.entry(slot).or_default().push(span);
     }
     merge_spans(&mut declared);
-    for (slot, ranges) in root {
+    for (slot, ranges) in root.coverage {
         for range in ranges {
             for (covered, segment) in segments(range, spans(&declared, slot)) {
                 if !covered {
@@ -133,6 +144,17 @@ fn audit(shader: &[u8], root: &[u8], mut out: impl Write) -> Result<bool, String
                         .map_err(write_error)?;
                 }
             }
+        }
+    }
+    if !root.constants.is_empty() {
+        writeln!(out, "ROOT CONSTANTS\t32-BIT VALUES").map_err(write_error)?;
+        for RootConstants {
+            register,
+            space,
+            count,
+        } in root.constants
+        {
+            writeln!(out, "b{register} space{space}\t{count}").map_err(write_error)?;
         }
     }
     Ok(passed)
@@ -192,7 +214,7 @@ fn records(bytes: &[u8], offset: u32, count: u32, stride: usize) -> Result<&[u8]
         .ok_or("Truncated record table.")
 }
 
-fn root_slots(bytes: &[u8]) -> Result<Coverage, String> {
+fn root_bindings(bytes: &[u8]) -> Result<RootBindings, String> {
     let payload = if bytes.starts_with(b"DXBC") {
         let parts = Container::parse_parts(bytes).map_err(|error| error.to_string())?;
         let mut parts = parts.iter().filter(|part| part.fourcc == *b"RTS0");
@@ -203,10 +225,10 @@ fn root_slots(bytes: &[u8]) -> Result<Coverage, String> {
     } else {
         bytes
     };
-    parse_root_slots(payload).map_err(|error| format!("RTS0: {error}"))
+    parse_root_bindings(payload).map_err(|error| format!("RTS0: {error}"))
 }
 
-fn parse_root_slots(payload: &[u8]) -> Result<Coverage, &'static str> {
+fn parse_root_bindings(payload: &[u8]) -> Result<RootBindings, &'static str> {
     // Serialized root signature offsets are relative to the RTS0 payload.
     let [version, count, params, sampler_count, samplers, _flags] = words_at(payload, 0)?;
     let (range_words, descriptor_words) = match version {
@@ -215,6 +237,7 @@ fn parse_root_slots(payload: &[u8]) -> Result<Coverage, &'static str> {
         _ => return Err("Unsupported root signature version."),
     };
     let mut slots = Coverage::new();
+    let mut constants = Vec::new();
     let mut add = |class, space, first: u32, count| {
         let start = u64::from(first);
         let end = if count == u32::MAX {
@@ -249,11 +272,22 @@ fn parse_root_slots(payload: &[u8]) -> Result<Coverage, &'static str> {
                     }
                 }
             }
-            1..=4 => {
-                let size = if kind == 1 { 3 } else { descriptor_words };
-                let descriptor = records(payload, offset, 1, size * 4)?;
+            1 => {
+                let [register, space, count] = words_at(payload, offset)?;
+                if visibility == 0 {
+                    // The block covers one b register, not one register per value.
+                    add('b', space, register, 1)?;
+                    constants.push(RootConstants {
+                        register,
+                        space,
+                        count,
+                    });
+                }
+            }
+            2..=4 => {
+                let descriptor = records(payload, offset, 1, descriptor_words * 4)?;
                 let [register, space] = words_at(descriptor, 0)?;
-                let class = ['b', 'b', 't', 'u'][kind as usize - 1];
+                let class = ['b', 't', 'u'][kind as usize - 2];
                 if visibility == 0 {
                     add(class, space, register, 1)?;
                 }
@@ -271,7 +305,10 @@ fn parse_root_slots(payload: &[u8]) -> Result<Coverage, &'static str> {
         }
     }
     merge_spans(&mut slots);
-    Ok(slots)
+    Ok(RootBindings {
+        coverage: slots,
+        constants,
+    })
 }
 
 fn spans(coverage: &Coverage, slot: Slot) -> &[Span] {
@@ -422,8 +459,20 @@ mod tests {
     }
 
     #[test]
-    fn reports_four_named_bindings_in_a_matching_root_signature() {
-        let (passed, report) = report(&compute(), &root(1));
+    fn reports_call_48_bindings_and_dword_count_from_dxc_root_signature() {
+        let hex = include_str!("../tests/fixtures/call-48-root.dxbc.hex");
+        let root = hex
+            .lines()
+            .flat_map(|line| (0..line.len()).step_by(2).map(move |i| &line[i..i + 2]))
+            .map(|pair| u8::from_str_radix(pair, 16).unwrap())
+            .collect::<Vec<_>>();
+        let rts0 = Container::parse_parts(&root)
+            .unwrap()
+            .into_iter()
+            .find(|part| part.fourcc == *b"RTS0")
+            .unwrap();
+        assert_eq!(&root[rts0.data_range][..4], &1u32.to_le_bytes());
+        let (passed, report) = report(&compute(), &root);
         assert!(passed);
         assert_eq!(
             report.lines().collect::<Vec<_>>(),
@@ -433,6 +482,8 @@ mod tests {
                 "present\tt0 space0\tInput",
                 "present\tu0 space0\tOutput",
                 "present\tu1 space0\tScratch",
+                "ROOT CONSTANTS\t32-BIT VALUES",
+                "b0 space0\t19",
             ],
         );
         print!("{report}");
@@ -464,7 +515,12 @@ mod tests {
         root.extend(words([0, 1, 1, 1, 0, 1, 1, 0, 0, 0, 3, 4, 0]));
         let (passed, report) = report(&compute(), &root);
         assert!(passed);
-        assert!(report.ends_with("extra\ts3 space4\t<root only>\n"));
+        assert!(
+            report
+                .lines()
+                .any(|line| line == "extra\ts3 space4\t<root only>"),
+            "{report}"
+        );
     }
 
     #[test]
@@ -543,7 +599,7 @@ mod tests {
         shader[4..20].copy_from_slice(&digest);
 
         let dir = env::temp_dir().join(format!("audit-rootbind-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        fs::create_dir_all(&dir).unwrap();
         let shader_path = dir.join("compute-without-psv0.dxbc");
         let root_path = dir.join("matching.rts0");
         fs::write(&shader_path, shader).unwrap();
