@@ -5,6 +5,7 @@ pub mod compare;
 pub mod indirect;
 pub mod indirect_exec;
 pub mod present_stats;
+pub mod presentx;
 pub mod pso;
 
 #[cfg(any(windows, test))]
