@@ -22,11 +22,11 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree,
-    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER,
-    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, PAGE_NOACCESS,
-    PAGE_READWRITE, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
-    VirtualQuery, VirtualQueryEx,
+    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_MAPPED,
+    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2,
+    VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -357,16 +357,22 @@ fn trace_pool() -> bool {
     std::env::var_os("RIPTIDE_POOL_TRACE").is_some_and(|value| value == "1")
 }
 
-/// The host state at `address`, for the 0x283 pool sub-block probe.
-fn pool_state(address: usize) -> String {
+/// The host state at `address`, or `None` when `VirtualQuery` cannot describe
+/// it (the address is outside the host's user space).
+fn host_state(address: usize) -> Option<MEMORY_BASIC_INFORMATION> {
     // SAFETY: plain query of our own process address space.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(address as *const _, &mut info, size) };
-    if n == 0 {
+    (n != 0).then_some(info)
+}
+
+/// The host state at `address`, for the 0x283 pool sub-block probe.
+fn pool_state(address: usize) -> String {
+    let Some(info) = host_state(address) else {
         return "unmapped".to_string();
-    }
+    };
     format!(
         "state={:#x} protect={:#x} type={:#x}",
         info.State, info.Protect, info.Type
@@ -742,9 +748,17 @@ fn unmap_frames(address: u64, count: u32) -> Result<(), String> {
     if unmapped == 0 {
         // An absent view is not a failure: the model's unmap above is the
         // real state and the console's kind 2 may cover pages never viewed.
-        let state = pool_state(address as usize);
-        if state.contains("mapped") {
-            return Err(format!("UnmapViewOfFile2 at {address:#x} failed ({state})"));
+        // A live mapped view is a failure; `pool_state`'s text cannot decide
+        // it ("unmapped" contains "mapped", and a live view reports
+        // `type=0x40000`), so ask the host state directly.
+        let Some(info) = host_state(address as usize) else {
+            return Ok(());
+        };
+        if info.State == MEM_COMMIT && info.Type == MEM_MAPPED {
+            return Err(format!(
+                "UnmapViewOfFile2 at {address:#x} failed (state={:#x} protect={:#x} type={:#x})",
+                info.State, info.Protect, info.Type
+            ));
         }
     }
     Ok(())
@@ -1460,6 +1474,57 @@ mod tests {
         );
         // SAFETY: the placeholder above, released once.
         unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_live_view_at_a_wrong_address_is_an_error() {
+        let mut count = 2usize;
+        let mut frames = [0usize; 2];
+        assert_eq!(
+            xmem_allocate_physical_pages(0, &mut count, frames.as_mut_ptr()),
+            1
+        );
+        let at = xmem_virtual_alloc(
+            std::ptr::null_mut(),
+            PAGE * 2,
+            PAGES_64K | MEM_RESERVE,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!at.is_null(), "a two-page placeholder");
+        assert_eq!(xmem_map_physical_pages(at, 2, frames.as_ptr()), at);
+        // `at + PAGE` is inside the live two-page view, not its base. The
+        // host refuses to unmap it, and the view is still there: that is a
+        // failure, not an absent view.
+        let error = unmap_frames(at as u64 + PAGE as u64, 1).unwrap_err();
+        assert!(error.contains("UnmapViewOfFile2"), "{error}");
+        assert_eq!(unmap_frames(at as u64, 2), Ok(()));
+        // SAFETY: the placeholder above, released once.
+        unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn unmapping_a_released_range_twice_is_not_a_failure() {
+        // The last modeled page is above the host's highest queryable address,
+        // so `VirtualQuery` there fails and the range reads as absent.
+        let at = (MAX_ADDRESS - PAGE as u64) as usize;
+        let mut count = 1usize;
+        let mut frame = 0usize;
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, &mut frame), 1);
+        let page = PageNumber::from_frame(frame as u64).unwrap();
+        assert!(model_map(at, &[page]));
+        assert!(matches!(
+            space().query(at as u64),
+            riptide_mem::PageState::Mapped { .. }
+        ));
+        // The first unmap releases the model range; the host has no view.
+        assert_eq!(unmap_frames(at as u64, 1), Ok(()));
+        assert!(!matches!(
+            space().query(at as u64),
+            riptide_mem::PageState::Mapped { .. }
+        ));
+        // The second unmap finds the range fully released and must stay quiet.
+        assert_eq!(unmap_frames(at as u64, 1), Ok(()));
     }
 
     #[test]
