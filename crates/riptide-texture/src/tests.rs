@@ -187,6 +187,18 @@ fn block_compression_is_two_dimensional_with_8_or_16_byte_blocks() {
 }
 
 #[test]
+fn unsupported_block_factors_are_invalid() {
+    for block in [0, 2, 3, 5] {
+        let d = Desc {
+            block,
+            element_bytes: 8,
+            ..desc(64, 64, 1, 8, Swizzle::SW_4KB_S)
+        };
+        assert_eq!(Layout::new(&d), Err(Error::Invalid), "{d:?}");
+    }
+}
+
+#[test]
 fn blocks_hold_their_size_in_elements() {
     for log2 in [8u32, 12, 16] {
         let swizzle = match log2 {
