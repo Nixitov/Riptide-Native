@@ -19,14 +19,31 @@ fn number(text: &str) -> Option<u32> {
     }
 }
 
+fn parse_key_args(args: &[String]) -> Result<(u32, u32), &'static str> {
+    if args.len() > 2 {
+        return Err("too many key arguments");
+    }
+    let parse = |index: usize| match args.get(index) {
+        None => Ok(0),
+        Some(value) => number(value).ok_or("invalid key argument"),
+    };
+    Ok((parse(0)?, parse(1)?))
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let (Some(input), Some(output)) = (args.next(), args.next()) else {
         eprintln!("usage: native_pack <container> <out.hsh> [node_mask] [flags]");
         std::process::exit(2);
     };
-    let node_mask = args.next().as_deref().and_then(number).unwrap_or(0);
-    let pso_flags = args.next().as_deref().and_then(number).unwrap_or(0);
+    let key_args: Vec<_> = args.collect();
+    let (node_mask, pso_flags) = match parse_key_args(&key_args) {
+        Ok(values) => values,
+        Err(error) => {
+            eprintln!("NATIVE-PACK {error}");
+            std::process::exit(2);
+        }
+    };
     let input = PathBuf::from(input);
     let output = PathBuf::from(output);
     let container = match std::fs::read(&input) {
@@ -82,4 +99,35 @@ fn main() {
         bytes.len(),
         output.display()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_key_args;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn key_arguments_default_to_zero() {
+        assert_eq!(parse_key_args(&[]), Ok((0, 0)));
+        assert_eq!(parse_key_args(&args(&["7"])), Ok((7, 0)));
+    }
+
+    #[test]
+    fn decimal_and_hex_key_arguments_are_equal() {
+        assert_eq!(parse_key_args(&args(&["19", "0x13"])), Ok((19, 19)));
+    }
+
+    #[test]
+    fn malformed_key_argument_is_rejected() {
+        assert!(parse_key_args(&args(&["nope"])).is_err());
+        assert!(parse_key_args(&args(&["4294967296"])).is_err());
+    }
+
+    #[test]
+    fn extra_key_arguments_are_rejected() {
+        assert!(parse_key_args(&args(&["1", "2", "3"])).is_err());
+    }
 }
