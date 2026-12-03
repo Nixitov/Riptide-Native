@@ -595,3 +595,43 @@ fn checked_range(address: u64, pages: usize) -> Result<Range<u64>, MemError> {
         .ok_or(MemError::OutOfAddressSpace(address))?;
     Ok(address..end)
 }
+
+#[cfg(test)]
+mod physical_limit_tests {
+    use super::*;
+
+    #[test]
+    fn physical_allocation_starts_at_the_documented_frame() {
+        let mut space = AddressSpace::new();
+        let [page] = space.allocate_physical(1).unwrap().try_into().unwrap();
+        assert_eq!(page.frame(), 0x10_0000);
+    }
+
+    #[test]
+    fn physical_allocation_checks_capacity_and_reuses_freed_frames() {
+        let mut space = AddressSpace::new();
+        space.next_frame = (MAX_PAGE_INDEX - 1) * FRAMES_PER_PAGE;
+
+        assert_eq!(
+            space.allocate_physical(2),
+            Err(MemError::PhysicalPageLimit {
+                requested: 2,
+                available: 1
+            })
+        );
+        assert_eq!(space.usage().physical_pages.in_use, 0);
+
+        let [last] = space.allocate_physical(1).unwrap().try_into().unwrap();
+        assert_eq!(last.frame(), (MAX_PAGE_INDEX - 1) * FRAMES_PER_PAGE);
+        assert_eq!(
+            space.allocate_physical(1),
+            Err(MemError::PhysicalPageLimit {
+                requested: 1,
+                available: 0
+            })
+        );
+        space.free_physical(&[last]).unwrap();
+        let [reused] = space.allocate_physical(1).unwrap().try_into().unwrap();
+        assert_eq!(reused, last);
+    }
+}
