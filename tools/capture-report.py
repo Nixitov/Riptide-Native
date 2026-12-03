@@ -109,6 +109,10 @@ def validate_report(payload, path):
         errors.append(f"{path}: exact=true requires differing_pixels=0")
     if exact is True and passed is False:
         errors.append(f"{path}: exact=true requires pass=true")
+    if exact is False and threshold is None and passed is True:
+        errors.append(
+            f"{path}: non-exact report with threshold_db=null requires pass=false"
+        )
     if (
         exact is False
         and isinstance(psnr, (int, float))

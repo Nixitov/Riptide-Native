@@ -132,6 +132,19 @@ class ErrorTest(unittest.TestCase):
         self.assertEqual(summary["compared"], 0)
         self.assertEqual(missing, ["a"])
 
+    def test_non_exact_pass_without_threshold_is_rejected(self):
+        with _tmpdir() as root:
+            payload = _payload("a", passed=True)
+            payload.update(psnr_db=20.0, threshold_db=None)
+            _write(root, "a.compare.json", payload)
+            summary, missing, errors = _mod.build_report([_entry("a")], root)
+        self.assertTrue(any(
+            "non-exact report with threshold_db=null requires pass=false" in e
+            for e in errors
+        ))
+        self.assertEqual(summary["compared"], 0)
+        self.assertEqual(missing, ["a"])
+
     def test_consistent_non_exact_pass_flags_are_accepted(self):
         with _tmpdir() as root:
             passed = _payload("a", passed=True)
