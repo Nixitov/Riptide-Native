@@ -71,6 +71,9 @@ jobs:
       - name: Self-test XMem replay parity
         run: python3 tools/xmem-replay-parity.test.py
 
+      - name: Self-test run-wall harness
+        run: python3 tools/run-wall.test.py
+
       - name: Self-test visual-regression checker
         run: python3 tools/visual-regressions.test.py
 
