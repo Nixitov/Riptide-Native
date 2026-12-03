@@ -101,7 +101,11 @@ def main() -> int:
 
     scatter = [c for c in calls if c["fn"] == "XMemMapPhysicalPagesScatter"]
     nonzero = sum(1 for c in scatter for p in (c.get("pages") or []) if p)
-    zero = sum(1 for c in scatter for p in (c.get("pages") or []) if not p)
+    zero = sum(
+        len(c.get("addresses") or []) if "pages" in c and c["pages"] is None
+        else sum(1 for p in (c.get("pages") or []) if not p)
+        for c in scatter
+    )
     print("\n== scatter maps ==")
     print("count:", len(scatter), "frame0:", sum(1 for c in scatter if c["frame"] == 0),
           "nonzero entries:", nonzero, "zero/unmap entries:", zero)
