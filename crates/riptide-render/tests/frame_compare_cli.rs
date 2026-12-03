@@ -153,6 +153,7 @@ fn output_path_collisions_are_rejected_without_changing_inputs_or_outputs() {
     let input_b = [0, 0, 0, 0, 200, 200, 200, 200];
     fs::write(&a, input_a).unwrap();
     fs::write(&b, input_b).unwrap();
+    fs::create_dir_all(dir.join("out")).unwrap();
 
     let run = |json_path: Option<&str>, diff_path: Option<&str>| {
         let mut args: Vec<OsString> = vec![a.as_os_str().into(), b.as_os_str().into()];
@@ -196,6 +197,8 @@ fn output_path_collisions_are_rejected_without_changing_inputs_or_outputs() {
         assert_eq!(fs::read(&b).unwrap(), input_b);
         assert!(!json.exists());
         assert!(!diff.exists());
+        assert!(!Path::new(&alias_json).exists());
+        assert!(!Path::new(&alias_json_again).exists());
     }
     let (code, _, stderr) = run(Some(json.to_str().unwrap()), Some(diff.to_str().unwrap()));
     assert_eq!(code, 1, "{}", String::from_utf8_lossy(&stderr));
