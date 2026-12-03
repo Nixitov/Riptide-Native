@@ -109,6 +109,24 @@ def validate_report(payload, path):
         errors.append(f"{path}: exact=true requires differing_pixels=0")
     if exact is True and passed is False:
         errors.append(f"{path}: exact=true requires pass=true")
+    if (
+        exact is False
+        and isinstance(psnr, (int, float))
+        and not isinstance(psnr, bool)
+        and isinstance(threshold, (int, float))
+        and not isinstance(threshold, bool)
+        and isinstance(passed, bool)
+    ):
+        # frame_compare writes PSNR rounded to six decimal places. Allow either
+        # decision when the rounding interval touches the threshold.
+        rounding_margin = 0.0000005
+        consistent = (
+            psnr + rounding_margin >= threshold
+            if passed
+            else psnr - rounding_margin < threshold
+        )
+        if not consistent:
+            errors.append(f"{path}: pass must match psnr_db vs threshold_db")
     return errors
 
 

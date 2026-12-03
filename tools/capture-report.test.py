@@ -33,7 +33,7 @@ def _payload(ident="a", exact=False, passed=True, differing=0):
         "width": 1,
         "height": 1,
         "exact": exact,
-        "psnr_db": None if exact else 40.0,
+        "psnr_db": None if exact else (40.0 if passed else 20.0),
         "differing_pixels": differing,
         "bbox": None if exact else [0, 0, 1, 1],
         "threshold_db": None if exact else 30.0,
@@ -121,6 +121,41 @@ class ErrorTest(unittest.TestCase):
         self.assertTrue(any("exact=true requires pass=true" in error for error in errors))
         self.assertEqual(summary["compared"], 0)
         self.assertEqual(missing, ["a"])
+
+    def test_non_exact_pass_flag_must_match_psnr_threshold(self):
+        with _tmpdir() as root:
+            below = _payload("a", passed=True)
+            below.update(psnr_db=20.0, threshold_db=35.0)
+            _write(root, "a.compare.json", below)
+            summary, missing, errors = _mod.build_report([_entry("a")], root)
+        self.assertTrue(any("pass must match psnr_db vs threshold_db" in e for e in errors))
+        self.assertEqual(summary["compared"], 0)
+        self.assertEqual(missing, ["a"])
+
+    def test_consistent_non_exact_pass_flags_are_accepted(self):
+        with _tmpdir() as root:
+            passed = _payload("a", passed=True)
+            passed.update(psnr_db=35.0, threshold_db=35.0)
+            failed = _payload("b", passed=False)
+            failed.update(psnr_db=20.0, threshold_db=35.0)
+            _write(root, "a.compare.json", passed)
+            _write(root, "b.compare.json", failed)
+            summary, missing, errors = _mod.build_report(
+                [_entry("a"), _entry("b")], root
+            )
+        self.assertEqual(errors, [])
+        self.assertEqual((summary["within"], summary["over"]), (1, 1))
+        self.assertEqual(missing, [])
+
+    def test_rounding_at_threshold_boundary_is_accepted(self):
+        with _tmpdir() as root:
+            payload = _payload("a", passed=False)
+            payload.update(psnr_db=35.0, threshold_db=35.0)
+            _write(root, "a.compare.json", payload)
+            summary, missing, errors = _mod.build_report([_entry("a")], root)
+        self.assertEqual(errors, [])
+        self.assertEqual(summary["over"], 1)
+        self.assertEqual(missing, [])
 
     def test_non_object_report_is_named(self):
         with _tmpdir() as root:
