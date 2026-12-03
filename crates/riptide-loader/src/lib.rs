@@ -27,6 +27,7 @@ pub mod resolve;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+pub mod trace;
 #[cfg(windows)]
 pub mod win;
 
