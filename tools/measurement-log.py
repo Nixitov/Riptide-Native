@@ -226,8 +226,7 @@ def _check_lines(lines, source, *, plan_example=False):
 
 
 def _fps_view(lines):
-    rates = []
-    unavailable = 0
+    runs = []
     measurements = 0
     synthetic = 0
     for _, line in lines:
@@ -247,38 +246,47 @@ def _fps_view(lines):
         if row.get("record_type") != "measurement":
             continue
         measurements += 1
+        rates = []
+        missing = 0
+        zero = 0
         samples = row.get("interval_samples_ns")
         if isinstance(samples, list):
             for interval in samples:
                 if type(interval) is int and interval > 0:
                     rates.append(1_000_000_000 / interval)
+                elif interval == 0:
+                    zero += 1
                 else:
-                    unavailable += 1
+                    missing += 1
         else:
             count = row.get("sample_count")
             if type(count) is int and count > 0:
-                unavailable += count
-    rates.sort()
+                missing = count
+        rates.sort()
+        runs.append((row.get("run_id", "unknown"), rates, missing, zero))
     lines_out = [
         "fps view: derived, not canonical",
         f"measurement rows: {measurements}; synthetic rows: {synthetic} (not evidence)",
-        f"samples: {len(rates)} valid; unavailable: {unavailable}",
     ]
-    if not rates:
-        lines_out.extend([
-            "p10_rate_fps: unavailable",
-            "p50_rate_fps: unavailable",
-            "max_rate_fps: unavailable",
-        ])
-        return "\n".join(lines_out)
     def percentile(p):
         rank = (p * len(rates) + 99) // 100
         return rates[rank - 1]
-    lines_out.extend([
-        f"p10_rate_fps: {percentile(10):.3f} (slow side; equals interval p90)",
-        f"p50_rate_fps: {percentile(50):.3f}",
-        f"max_rate_fps: {rates[-1]:.3f}",
-    ])
+    for run_id, rates, missing, zero in runs:
+        lines_out.append(
+            f"run {run_id}: samples: {len(rates)} valid; missing: {missing}; zero: {zero}"
+        )
+        if rates:
+            lines_out.extend([
+                f"  p10_rate_fps: {percentile(10):.3f} (slow side)",
+                f"  p50_rate_fps: {percentile(50):.3f}",
+                f"  max_rate_fps: {rates[-1]:.3f}",
+            ])
+        else:
+            lines_out.extend([
+                "  p10_rate_fps: unavailable",
+                "  p50_rate_fps: unavailable",
+                "  max_rate_fps: unavailable",
+            ])
     return "\n".join(lines_out)
 
 

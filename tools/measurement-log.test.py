@@ -110,7 +110,7 @@ class MeasurementLogTest(unittest.TestCase):
         samples = [1_000_000_000 // rate for rate in range(10, 101, 10)]
         result = self._run_fps(self._with_samples(samples))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("p10_rate_fps: 10.000 (slow side; equals interval p90)", result.stdout)
+        self.assertIn("p10_rate_fps: 10.000", result.stdout)
         self.assertIn("p50_rate_fps: 50.000", result.stdout)
         self.assertIn("max_rate_fps: 100.000", result.stdout)
         self.assertNotIn("p10_rate_fps: 100.000", result.stdout)
@@ -124,8 +124,55 @@ class MeasurementLogTest(unittest.TestCase):
 
         unavailable = self._run_fps(self._with_samples([0, 20_000_000]))
         self.assertEqual(unavailable.returncode, 0, unavailable.stderr)
-        self.assertIn("unavailable: 1", unavailable.stdout)
+        self.assertIn("missing: 0; zero: 1", unavailable.stdout)
         self.assertIn("p10_rate_fps: 50.000", unavailable.stdout)
+
+    def test_fps_reports_each_measured_run_and_excludes_synthetic_rows(self):
+        first = self._with_samples([1_000_000_000, 500_000_000, 250_000_000])
+        first["run_id"] = "run-a"
+        second = self._with_samples([100_000_000, 50_000_000, 25_000_000])
+        second["run_id"] = "run-b"
+        summary_only = _measurement()
+        summary_only["run_id"] = "run-summary"
+        del summary_only["interval_samples_ns"]
+        synthetic = {
+            **self._with_samples([1]),
+            "record_type": SYNTHETIC,
+            "run_id": "synthetic",
+        }
+
+        result = self._run_fps(first, summary_only, synthetic, second)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("measurement rows: 3; synthetic rows: 1 (not evidence)", result.stdout)
+        self.assertIn(
+            "run run-a: samples: 3 valid; missing: 0; zero: 0\n"
+            "  p10_rate_fps: 1.000 (slow side)\n  p50_rate_fps: 2.000\n  max_rate_fps: 4.000",
+            result.stdout,
+        )
+        self.assertIn(
+            "run run-summary: samples: 0 valid; missing: 3; zero: 0\n"
+            "  p10_rate_fps: unavailable\n  p50_rate_fps: unavailable\n"
+            "  max_rate_fps: unavailable",
+            result.stdout,
+        )
+        self.assertIn(
+            "run run-b: samples: 3 valid; missing: 0; zero: 0\n"
+            "  p10_rate_fps: 10.000 (slow side)\n  p50_rate_fps: 20.000\n  max_rate_fps: 40.000",
+            result.stdout,
+        )
+        self.assertNotIn("run synthetic:", result.stdout)
+        self.assertNotIn("equals interval", result.stdout)
+
+    def test_fps_counts_missing_and_zero_samples_separately_per_run(self):
+        row = self._with_samples([0, 20_000_000])
+        row["run_id"] = "zero-run"
+        result = self._run_fps(row)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "run zero-run: samples: 1 valid; missing: 0; zero: 1\n"
+            "  p10_rate_fps: 50.000",
+            result.stdout,
+        )
 
     def test_plan_example_is_not_evidence(self):
         result = subprocess.run(
