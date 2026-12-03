@@ -3442,3 +3442,16 @@ No draw was recorded, so no dependent draw was skipped. PHASE-GUARD 0, slot 25 0
 #88 stays open; identity, pack/profile, slot pin, allocator fix, flag-1
 deviation, #52, colour twin, placed contents, #344, #447 and the debug-layer gap
 unchanged.
+
+## 2026-12-03 - #88: the 0x40 null is a title .data global in a CRT memset
+
+The run-225 dump gives thread 0x57a0, 0xC0000005 at VCRUNTIME140+0x1e250,
+write to 0x40, RCX=RDX=0x40. The top return is title RVA 0x5ebea38, after the
+memset thunk 0x145f40580 at 0x5ebea33; the destination is loaded from title RVA
+0x77e4260 (a .data BSS global holding 0x40). The caller frames include the
+CRT/exit path 0x5b82e26/0x5b82eb0. It is not the skipped depth UAV: its handles
+were 0x31e24f00/0x23906994f00, and no draw used the UAV (draws=0). The next
+instrument is a watch on RVA 0x77e4260 for the writer of 0x40. PHASE-GUARD 0,
+slot 25 0. #88 stays open; identity, pack/profile, slot pin, allocator fix,
+flag-1 deviation, #52, colour twin, placed contents, #344, #447 and the
+debug-layer gap unchanged.

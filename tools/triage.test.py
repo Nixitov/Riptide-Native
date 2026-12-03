@@ -42,6 +42,20 @@ BREAKPOINT rip=0x7ffe00001234 game.exe+0x1234
 
 MINIMAL = "a line that is not a loader event\n"
 
+# Run 214: the real wall harness log shapes. The removal transition is the first
+# removal; the later CreatePlacedResourceX miss is a consequence.
+RUN_214 = """\
+D3D12-DEVICE mode=real feature=12_0
+D3D12-PSO graphics object=0x100 root=0x200 vs=3532 ps=3829 rtv=87 targets=1 topology=Triangle
+D3D12-PSO compute object=0x300 root=0x400 cs=0x500 bytes=38248 node_mask=0 flags=0x0
+SHADER-TRANSLATED original=1264 dxil=2680 stage=Cs user_data_dwords=8 root=0x1fafba8e9a0 node_mask=1 flags=0x0 blake3=40f2f9ed6d702c11
+SHADER-PREPARE native console shader: native container aaaa is not in the translation pack: pipeline aaaa
+DEVICE-REMOVED-TRANSITION first=true seq=1 label=Device.CreateShaderResourceView tid=21056 before=0x00000000 after=0x887a0001 (DXGI_ERROR_INVALID_CALL)
+BREAKPOINT rip=0x7ff8ca862834 game_scarlett_master.exe+0xcc2834
+MISSING-CALL D3D12!CreatePlacedResourceX from game_scarlett_master.exe+0x2474606 -> E_NOTIMPL
+BEHAVIOR call #15 CreatePlacedResourceX hr=0xffffffff80004001 backing host CreateCommittedResource failed va=0xdb07f0000
+"""
+
 WATCH_LOG = """\
 D3D12-RESOURCE request va=0x10000000 dimension=1 width=182452224 height=1
 RESOURCE-WATCH deferred va=0x10000000 guarded=0 requested=182452224 (retry on the next mapping)
@@ -154,6 +168,26 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(report["exception"]["module"], "game.exe")
         self.assertEqual(report["exception"]["offset"], "0x1234")
         self.assertEqual(report["last_calls"][-1]["call"], 7)
+
+    def test_removal_transition_outranks_a_later_create_placed_miss(self):
+        report = _mod.analyse(RUN_214.splitlines())
+        self.assertEqual(report["verdict"], "assert-after-removal")
+        self.assertEqual(report["first_removal"]["label"], "Device.CreateShaderResourceView")
+        self.assertEqual(report["first_removal"]["kind"], "transition")
+        self.assertIsNotNone(report["downstream"])
+        self.assertIn("CreatePlacedResourceX", report["downstream"]["call"])
+        text = _mod.render_text(report)
+        self.assertIn("downstream", text)
+        self.assertNotIn("verdict: E_NOTIMPL wall", text)
+
+    def test_removal_transition_is_still_first_without_a_breakpoint(self):
+        log = "\n".join(
+            line for line in RUN_214.splitlines() if not line.startswith("BREAKPOINT")
+        )
+        report = _mod.analyse(log.splitlines())
+        self.assertEqual(report["verdict"], "device-removed")
+        self.assertIn("CreatePlacedResourceX", report["downstream"]["call"])
+        self.assertIn("verdict: device-removed", _mod.render_text(report))
 
     def test_absent_sections_are_not_invented(self):
         report = _mod.analyse(MINIMAL.splitlines())

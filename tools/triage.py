@@ -14,9 +14,8 @@ STREAM_RE = re.compile(
     r"^D3D12-STREAM after close: lists=(\d+).*?calls=(\d+) draws=(\d+) "
     r"dispatches=(\d+) copies=(\d+)"
 )
-REMOVAL_RE = re.compile(
-    r"^DEVICE-REMOVED first=(true|false)\s+label=(\S+)\s+reason=(\S+)"
-)
+REMOVAL_RE = re.compile(r"^DEVICE-REMOVED(?:-TRANSITION)?\s+first=(true|false)\b")
+REMOVAL_FIELD_RE = re.compile(r"(\w+)=(\S+)")
 BREAKPOINT_RE = re.compile(
     r"^BREAKPOINT rip=(0x[0-9a-fA-F]+)(?:\s+(\S+))?"
 )
@@ -243,12 +242,22 @@ def analyse(lines):
             continue
         match = REMOVAL_RE.match(line)
         if match:
+            fields = dict(REMOVAL_FIELD_RE.findall(line[match.end():]))
+            label = fields.get("label")
+            reason_text = fields.get("reason") or fields.get("after")
+            if label is None or reason_text is None:
+                continue
             removals.append(
                 {
                     "line": line_no,
                     "first": match.group(1) == "true",
-                    "label": match.group(2),
-                    "reason": parse_hr(match.group(3)),
+                    "kind": (
+                        "transition"
+                        if line.startswith("DEVICE-REMOVED-TRANSITION")
+                        else "observation"
+                    ),
+                    "label": label,
+                    "reason": parse_hr(reason_text),
                 }
             )
             continue
@@ -333,15 +342,53 @@ def analyse(lines):
             return False
 
     exception = breakpoints[0] if breakpoints else None
-    if first is not None and exception is not None and exception["line"] > first["line"]:
-        verdict = "assert-after-removal"
+    downstream = None
+    if first is not None:
+        later = [
+            {
+                "line": item["line"],
+                "kind": "MISSING-CALL",
+                "call": item["call"],
+                "result": item["result"],
+            }
+            for item in missing_calls
+            if item["line"] > first["line"]
+        ]
+        later += [
+            {
+                "line": item["line"],
+                "kind": "MISSING-D3D12",
+                "call": item["call"],
+                "result": item["result"],
+            }
+            for item in missing
+            if item["line"] > first["line"]
+        ]
+        later += [
+            {
+                "line": call["line"],
+                "kind": "BEHAVIOR",
+                "call": call["method"],
+                "result": call["hr"],
+            }
+            for call in nonzero
+            if call["line"] > first["line"]
+        ]
+        if later:
+            downstream = min(later, key=lambda item: item["line"])
+
+    if first is not None:
+        if exception is not None and exception["line"] > first["line"]:
+            verdict = "assert-after-removal"
+        else:
+            verdict = "device-removed"
     elif missing_calls:
         verdict = "E_NOTIMPL wall" if any(is_notimpl(item["result"]) for item in missing_calls) else "MISSING-CALL wall"
     elif any(item["result"] == "E_NOTIMPL" for item in missing) or any(
         call["hr"] == "0x80004001" for call in behaviors
     ):
         verdict = "E_NOTIMPL wall"
-    elif first is None and exception is None and pso_objects:
+    elif exception is None and pso_objects:
         verdict = "clean-stop"
     else:
         verdict = "unknown"
@@ -374,6 +421,7 @@ def analyse(lines):
         ],
         "exception": exception,
         "missing_calls": missing_calls,
+        "downstream": downstream,
         "verdict": verdict,
     }
 
@@ -445,7 +493,19 @@ def render_text(report):
     else:
         lines.append(f"exception: rip={exception['rip']} {exception['module']}")
 
-    lines.append(f"verdict: {report['verdict']}")
+    downstream = report.get("downstream")
+    if downstream is not None and report.get("first_removal") is not None:
+        lines.append(
+            f"downstream: {downstream['kind']} {downstream['call']} -> "
+            f"{downstream['result']} at line {downstream['line']} "
+            "(after the removal, so it is a consequence)"
+        )
+        lines.append(
+            f"verdict: {report['verdict']} (the later {downstream['call']} "
+            "miss is downstream)"
+        )
+    else:
+        lines.append(f"verdict: {report['verdict']}")
     return "\n".join(lines)
 
 
