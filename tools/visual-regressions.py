@@ -11,7 +11,7 @@ Checks performed:
     - status is one of: open, fixed, wontfix.
     - No two regressions share the same id.
     - expected and actual are not absolute paths and do not contain "..".
-    - With --captures: every expected and actual file exists under ROOT.
+    - With --captures: every expected and actual path names a regular file under ROOT.
 
 On success: print a count-by-status and count-by-owner summary, exit 0.
 On error:   print all named errors to stderr, exit 1.
@@ -119,6 +119,10 @@ def validate(regressions, captures_root=None):
                     if not os.path.exists(full):
                         errors.append(
                             f"[{label}] {field}: file not found under captures root: {path!r}"
+                        )
+                    elif not os.path.isfile(full):
+                        errors.append(
+                            f"[{label}] {field}: not a regular file under captures root: {path!r}"
                         )
 
     return errors

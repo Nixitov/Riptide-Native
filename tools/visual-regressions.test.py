@@ -256,6 +256,16 @@ class EmptyFieldTest(unittest.TestCase):
 
 
 class CapturesRootTest(unittest.TestCase):
+    def test_directory_at_image_path_rejected_with_field_name(self):
+        with _tmpdir() as root:
+            entry = _good()
+            os.makedirs(os.path.join(root, entry["expected"]))
+            os.makedirs(os.path.join(root, entry["actual"]))
+            errors = validate([entry], captures_root=root)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(any("expected" in error and "regular file" in error for error in errors))
+        self.assertTrue(any("actual" in error and "regular file" in error for error in errors))
+
     def test_missing_file_named(self):
         with _tmpdir() as root:
             # Create actual so only expected is missing.
