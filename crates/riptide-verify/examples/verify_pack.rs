@@ -1,4 +1,4 @@
-//! Check the blob hashes and declared shader stages in a completed pack.
+//! Check blob hashes, shader stages, and wrapped compute bindings in a completed pack.
 
 use std::{
     env, fs,
@@ -10,7 +10,7 @@ use std::{
 use riptide_pack::{PackLookupError, PackReader};
 use riptide_shader::HwStage;
 use riptide_shader::emit::decode_host_shader;
-use riptide_verify::verify;
+use riptide_verify::{Diagnostic, Report, verify, verify_with_psv0};
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -80,7 +80,7 @@ fn audit(mut pack: PackReader, mut out: impl Write) -> io::Result<bool> {
 
 fn entry_stage(blob: &[u8]) -> Result<String, String> {
     if !blob.starts_with(b"RTHS") {
-        return module_stage(blob);
+        return module_stage(verify(blob));
     }
     let version = blob
         .get(4..8)
@@ -101,7 +101,7 @@ fn entry_stage(blob: &[u8]) -> Result<String, String> {
         HwStage::Ls => "LS",
         HwStage::Ms => "MS",
     };
-    let actual = module_stage(&host.dxil)?;
+    let actual = module_stage(verify_with_psv0(&host.dxil))?;
     if wrapped != actual {
         return Err(format!(
             "RTHS stage {wrapped} does not match inner stage {actual}"
@@ -110,8 +110,8 @@ fn entry_stage(blob: &[u8]) -> Result<String, String> {
     Ok(actual)
 }
 
-fn module_stage(blob: &[u8]) -> Result<String, String> {
-    let report = verify(blob).map_err(|diagnostics| {
+fn module_stage(report: Result<Report, Vec<Diagnostic>>) -> Result<String, String> {
+    let report = report.map_err(|diagnostics| {
         diagnostics
             .iter()
             .map(ToString::to_string)
@@ -128,23 +128,25 @@ fn module_stage(blob: &[u8]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use riptide_dxbc::{Container, psv0::RuntimeVersion};
     use riptide_pack::{PackBuilder, PipelineKey, Stage};
     use riptide_shader::emit::{HostShader, encode_host_shader};
 
     const VS: &[u8] = include_bytes!("../../riptide-dxbc/tests/fixtures/vs_6_0.dxbc");
+    const CS: &[u8] = include_bytes!("../../riptide-dxbc/tests/fixtures/cs_resources/cs_6_0.dxbc");
 
     fn pack(stage: Stage, blob: &[u8]) -> (Vec<u8>, PipelineKey) {
         let mut builder = PackBuilder::default();
         let key = builder
-            .add(stage, b"vertex source", b"", blob.to_vec())
+            .add(stage, b"shader source", b"", blob.to_vec())
             .expect("add the shader");
         (builder.build().expect("build the pack").0, key)
     }
 
-    fn wrapped_vs(stage: HwStage) -> Vec<u8> {
+    fn wrapped(stage: HwStage, dxil: &[u8]) -> Vec<u8> {
         encode_host_shader(&HostShader {
             stage,
-            dxil: VS.to_vec(),
+            dxil: dxil.to_vec(),
             user_data: Vec::new(),
             samplers: Vec::new(),
             static_samplers: Vec::new(),
@@ -183,16 +185,53 @@ mod tests {
 
     #[test]
     fn reports_the_same_result_for_raw_and_wrapped_shaders() {
-        let (raw, _) = pack(Stage::Vs, VS);
-        let (wrapped, _) = pack(Stage::Vs, &wrapped_vs(HwStage::Vs));
-        let raw = report(raw);
-        assert!(raw.0);
-        assert_eq!(report(wrapped), raw);
+        for (stage, hw_stage, dxil) in [(Stage::Vs, HwStage::Vs, VS), (Stage::Cs, HwStage::Cs, CS)]
+        {
+            let (raw, _) = pack(stage, dxil);
+            let (wrapped, _) = pack(stage, &wrapped(hw_stage, dxil));
+            let raw = report(raw);
+            assert!(raw.0, "{}", raw.1);
+            assert_eq!(report(wrapped), raw);
+        }
+    }
+
+    #[test]
+    fn names_the_key_when_wrapped_compute_bindings_disagree() {
+        let container = Container::parse(CS).expect("parse the compute fixture");
+        let psv0 = container
+            .parts
+            .iter()
+            .find(|part| part.fourcc == *b"PSV0")
+            .expect("find PSV0");
+        let mut payload = CS[psv0.data_range.clone()].to_vec();
+        // Skip the size word, runtime info, count, stride, and first resource type.
+        let space = 4 + RuntimeVersion::V4.size() as usize + 12;
+        payload[space..space + 4].copy_from_slice(&4u32.to_le_bytes());
+        let dxil = container
+            .replace_part(*b"PSV0", &payload)
+            .expect("replace PSV0 and update the checksum");
+
+        let (raw, _) = pack(Stage::Cs, &dxil);
+        let (passed, output) = report(raw);
+        assert!(passed, "{output}");
+
+        let (bytes, key) = pack(Stage::Cs, &wrapped(HwStage::Cs, &dxil));
+        let (passed, output) = report(bytes);
+        assert!(!passed, "{output}");
+        let row = output.lines().nth(1).expect("shader row");
+        assert_eq!(
+            row.split_whitespace().take(4).collect::<Vec<_>>(),
+            [&hex(key), "CS", "-", "ok"]
+        );
+        assert!(
+            row.contains("decode failed: PsvResourceMismatch: PSV0 resource record 0"),
+            "{row}"
+        );
     }
 
     #[test]
     fn names_the_key_when_the_wrapper_disagrees_with_the_inner_stage() {
-        let (bytes, key) = pack(Stage::Vs, &wrapped_vs(HwStage::Cs));
+        let (bytes, key) = pack(Stage::Vs, &wrapped(HwStage::Cs, VS));
         let (passed, output) = report(bytes);
         assert!(!passed);
         let row = output.lines().nth(1).expect("shader row");
@@ -202,9 +241,9 @@ mod tests {
 
     #[test]
     fn names_the_key_for_an_invalid_wrapper() {
-        let mut wrong_version = wrapped_vs(HwStage::Vs);
+        let mut wrong_version = wrapped(HwStage::Vs, VS);
         wrong_version[4..8].copy_from_slice(&2u32.to_le_bytes());
-        let mut truncated = wrapped_vs(HwStage::Vs);
+        let mut truncated = wrapped(HwStage::Vs, VS);
         truncated.pop();
         for (blob, diagnostic) in [
             (wrong_version, "unsupported RTHS version 2"),
