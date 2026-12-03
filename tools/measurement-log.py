@@ -119,6 +119,17 @@ def _check_summary(fields, samples, error):
         error("present_summary_mismatch", "inconsistent summary statistics")
     if sum(histogram) != count:
         error("present_summary_mismatch", "histogram counts do not sum to intervals")
+    bucket_ranges = tuple(zip((0, *HISTOGRAM_EDGES_NS), (*HISTOGRAM_EDGES_NS, None)))
+    for index, (bucket_count, (lower, upper)) in enumerate(zip(histogram, bucket_ranges)):
+        if bucket_count == 0:
+            continue
+        first = max(minimum, lower)
+        last = maximum if upper is None else min(maximum, upper - 1)
+        if first > last:
+            error(
+                "present_summary_mismatch",
+                f"occupied histogram bucket {index} has no integer ns value in min_ns..max_ns",
+            )
     if samples:
         expected_histogram = [0] * 6
         for interval in samples:

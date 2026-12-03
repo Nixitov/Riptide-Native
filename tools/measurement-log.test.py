@@ -273,6 +273,33 @@ class MeasurementLogTest(unittest.TestCase):
         row["present_stats_line"] = row["present_stats_line"].replace("[2,1,0,0,0,0]", "[3,0,0,0,0,0]")
         self._fails(self._run(row), "present_summary_mismatch")
 
+    def test_summary_only_rejects_occupied_bucket_outside_interval_range(self):
+        row = _measurement()
+        del row["interval_samples_ns"]
+        row["present_stats_line"] = row["present_stats_line"].replace(
+            "histogram=[2,1,0,0,0,0]", "histogram=[0,0,3,0,0,0]"
+        )
+        self._fails(self._run(row), "present_summary_mismatch")
+
+    def test_summary_only_accepts_interval_at_histogram_boundary(self):
+        row = _measurement()
+        del row["interval_samples_ns"]
+        row.update({
+            "sample_count": 1,
+            "p10_interval_ns": 8_000_000,
+            "p50_interval_ns": 8_000_000,
+            "p90_interval_ns": 8_000_000,
+            "max_interval_ns": 8_000_000,
+            "accepted_present_count": 2,
+            "present_stats_line": (
+                "present_stats intervals=1 min_ns=8000000 p10_ns=8000000 "
+                "p50_ns=8000000 p90_ns=8000000 max_ns=8000000 "
+                "mean_ns=8000000 histogram=[0,1,0,0,0,0]"
+            ),
+        })
+        result = self._run(row)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_independent_errors_on_the_same_row(self):
         result = self._run({**_measurement(), "internal_resolution": "720p", "build_profile": "debug"})
         self._fails(result, "resolution_not_1440p")
