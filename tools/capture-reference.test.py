@@ -177,6 +177,72 @@ class ManifestTest(unittest.TestCase):
 
 
 class ListTest(unittest.TestCase):
+    def test_cli_refuses_output_over_any_input_without_changing_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            _images(root)
+            _compare(root)
+            list_path = os.path.join(root, "captures.toml")
+            with open(list_path, "w", encoding="utf-8") as handle:
+                handle.write('[[capture]]\nroute = "menu"\nframe = "idle"\nresolution = "1440p"\nreference = "ref/menu-idle-1440p.png"\nactual = "run/menu-idle-1440p.png"\ncompare = "run/menu-idle-1440p.compare.json"\ncapture = "x"\n')
+            input_paths = [
+                list_path,
+                os.path.join(root, "ref/menu-idle-1440p.png"),
+                os.path.join(root, "run/menu-idle-1440p.png"),
+                os.path.join(root, "run/menu-idle-1440p.compare.json"),
+            ]
+            def contents(paths):
+                payloads = []
+                for path in paths:
+                    with open(path, "rb") as handle:
+                        payloads.append(handle.read())
+                return payloads
+
+            originals = contents(input_paths)
+            aliases = [os.path.join(root, "list-alias.toml"), *(
+                os.path.join(root, f"alias-{index}") for index in range(3)
+            )]
+            for source, alias in zip(input_paths, aliases):
+                os.link(source, alias)
+            path_aliases = [os.path.join(root, ".", "captures.toml")]
+            symlinks = [os.path.join(root, f"symlink-{index}") for index in range(4)]
+            for source, alias in zip(input_paths, symlinks):
+                try:
+                    os.symlink(source, alias)
+                except (NotImplementedError, OSError):
+                    symlinks = []
+                    break
+            names = [list_path, "ref/menu-idle-1440p.png", "run/menu-idle-1440p.png",
+                     "run/menu-idle-1440p.compare.json"]
+            for output, named_input in zip([*input_paths, *path_aliases, *aliases, *symlinks],
+                                           [*names, names[0], *names, *names]):
+                result = subprocess.run(
+                    [sys.executable, _MODULE_PATH, "--captures", root, "--list", list_path, "--out", output],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(named_input, result.stderr)
+                self.assertEqual(contents(input_paths), originals)
+
+    def test_cli_allows_distinct_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            _images(root)
+            _compare(root)
+            list_path = os.path.join(root, "captures.toml")
+            with open(list_path, "w", encoding="utf-8") as handle:
+                handle.write('[[capture]]\nroute = "menu"\nframe = "idle"\nresolution = "1440p"\nreference = "ref/menu-idle-1440p.png"\nactual = "run/menu-idle-1440p.png"\ncompare = "run/menu-idle-1440p.compare.json"\ncapture = "x"\n')
+            out = os.path.join(root, "manifest.json")
+            result = subprocess.run(
+                [sys.executable, _MODULE_PATH, "--captures", root, "--list", list_path, "--out", out],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(out, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["summary"]["passed"], 1)
+
     def test_cli_writes_nothing_for_non_finite_threshold(self):
         with tempfile.TemporaryDirectory() as root:
             _images(root)

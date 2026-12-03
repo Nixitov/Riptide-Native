@@ -128,6 +128,32 @@ def _compare(path: Path, expected_id: str | None = None) -> dict:
     }
 
 
+def _same_path(left: Path, right: Path) -> bool:
+    if os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right)):
+        return True
+    if left.resolve() == right.resolve():
+        return True
+    try:
+        return left.samefile(right)
+    except OSError:
+        return False
+
+
+def _output_collision(output: Path, list_path: Path, root: Path, entries: list[dict]) -> str | None:
+    inputs = [(list_path, str(list_path))]
+    for entry in entries:
+        for field in ("reference", "actual", "compare"):
+            try:
+                path = _relative(root, entry[field])
+            except ValueError:
+                continue
+            inputs.append((path, entry[field]))
+    for path, name in inputs:
+        if _same_path(output, path):
+            return name
+    return None
+
+
 def build_manifest(root: Path | str, entries: list[dict]) -> tuple[dict, list[str]]:
     root = Path(root)
     records = []
@@ -199,6 +225,10 @@ def main() -> int:
         entries = load_list(Path(args.list))
     except ValueError as exc:
         print(exc, file=sys.stderr)
+        return 2
+    collision = _output_collision(Path(args.out), Path(args.list), root, entries)
+    if collision is not None:
+        print(f"output path names input: {collision}", file=sys.stderr)
         return 2
     manifest, errors = build_manifest(root, entries)
     for error in errors:
