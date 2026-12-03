@@ -1,0 +1,41 @@
+name: Claim label
+
+# The work-board rule is a `[claim]` title plus the `claim` label. Contributors get
+# the title right but forget the label, and the maintainer's watcher only reports the
+# newest issue, so a batch of claims can arrive unlabelled. This makes the label
+# automatic from the title, which is the half a machine can check.
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+
+permissions:
+  issues: write
+
+concurrency:
+  group: claim-label-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  label:
+    if: startsWith(github.event.issue.title, '[claim]')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add the claim label when the title says so
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const labels = (context.payload.issue.labels || []).map((l) =>
+              typeof l === 'string' ? l : l.name
+            );
+            if (labels.includes('claim')) {
+              core.info('already labelled');
+              return;
+            }
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              labels: ['claim'],
+            });
+            core.info('added claim');
