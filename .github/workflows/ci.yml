@@ -65,6 +65,12 @@ jobs:
       - name: Self-test xmem trace converter
         run: python3 tools/xmem_trace_to_events.test.py
 
+      - name: Self-test capture reference
+        run: python3 tools/capture-reference.test.py
+
+      - name: Self-test XMem replay parity
+        run: python3 tools/xmem-replay-parity.test.py
+
       - name: Self-test visual-regression checker
         run: python3 tools/visual-regressions.test.py
 
