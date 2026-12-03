@@ -11,6 +11,7 @@
 //! they stay zero until `ExecuteCommandLists` exists and GPU work consumes the
 //! data.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
@@ -28,7 +29,19 @@ use windows_sys::Win32::System::Memory::{
 const PAGE: u64 = 4096;
 const MAX_WATCHES: usize = 8;
 const STATUS_GUARD_PAGE_VIOLATION: i32 = 0x8000_0001_u32 as i32;
+const STATUS_SINGLE_STEP: i32 = 0x8000_0004_u32 as i32;
 const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005_u32 as i32;
+const TRAP_FLAG: u32 = 0x100;
+
+thread_local! {
+    /// The page a kind-3 slot watch made writable for one instruction. It is
+    /// re-armed read-only after the single-step. Single-step is per-thread, so
+    /// this must be too.
+    static SLOT_STEP: Cell<u64> = const { Cell::new(0) };
+    /// The kind-3 target whose store just executed, so the single-step can read
+    /// the value the writer produced.
+    static SLOT_HIT: Cell<u64> = const { Cell::new(0) };
+}
 
 struct Watch {
     base: AtomicU64,
@@ -36,6 +49,11 @@ struct Watch {
     original: AtomicU32,
     kind: AtomicU8,
     stride: AtomicU64,
+    /// For kind 3, the 8-byte slot whose writers are logged.
+    target: AtomicU64,
+    /// Candidate stores logged around the kind-3 slot. The watch keeps arming
+    /// until this cap; it does not stop on the first store.
+    target_writes: AtomicU64,
     max_write: AtomicU64,
     first_write: AtomicU64,
     first_rip: AtomicU64,
@@ -53,6 +71,8 @@ impl Watch {
             original: AtomicU32::new(0),
             kind: AtomicU8::new(0),
             stride: AtomicU64::new(0),
+            target: AtomicU64::new(0),
+            target_writes: AtomicU64::new(0),
             max_write: AtomicU64::new(0),
             first_write: AtomicU64::new(u64::MAX),
             first_rip: AtomicU64::new(0),
@@ -77,6 +97,7 @@ static DESC_LOGICAL_BASE: AtomicU64 = AtomicU64::new(0);
 static DESC_LOGICAL_END: AtomicU64 = AtomicU64::new(0);
 static DESC_AV_LOGGED: AtomicBool = AtomicBool::new(false);
 static GUARD_UNWATCHED: AtomicU64 = AtomicU64::new(0);
+static SLOT_AV_SEEN: AtomicU64 = AtomicU64::new(0);
 
 static UPLOADS: AtomicU64 = AtomicU64::new(0);
 static UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -131,6 +152,15 @@ pub fn watch_tail(address: u64, len: u64) -> bool {
     watch_kind(address, len, 1, 0)
 }
 
+/// Watch one 8-byte slot and log every store around it. The page is made
+/// read-only, so only writes fault; each unrelated write is let through for one
+/// instruction and the page is re-armed. Each candidate store logs the faulting
+/// RIP, the old value and the registers, and the single-step logs the value the
+/// store produced. The watch stops after 512 candidate stores.
+pub fn watch_slot(address: u64) -> bool {
+    watch_kind(address, 8, 3, 0)
+}
+
 fn watch_kind(address: u64, len: u64, kind: u8, stride: u64) -> bool {
     if address == 0 || len == 0 {
         return false;
@@ -166,6 +196,9 @@ fn watch_kind(address: u64, len: u64, kind: u8, stride: u64) -> bool {
     slot.original.store(original, Ordering::Release);
     slot.kind.store(kind, Ordering::Release);
     slot.stride.store(stride, Ordering::Release);
+    slot.target
+        .store(if kind == 3 { address } else { 0 }, Ordering::Release);
+    slot.target_writes.store(0, Ordering::Relaxed);
     slot.max_write.store(0, Ordering::Relaxed);
     slot.first_write.store(u64::MAX, Ordering::Relaxed);
     slot.first_rip.store(0, Ordering::Relaxed);
@@ -175,7 +208,11 @@ fn watch_kind(address: u64, len: u64, kind: u8, stride: u64) -> bool {
     // Publish before guarding: a concurrent first touch is then handled,
     // not a crash, even if it lands while the range is being protected.
     slot.active.store(true, Ordering::Release);
-    let guarded = guard_range(base, end);
+    let guarded = if kind == 3 {
+        read_only_range(base, end)
+    } else {
+        guard_range(base, end)
+    };
     if guarded != end - base {
         eprintln!(
             "RESOURCE-WATCH deferred va={base:#x} guarded={guarded} requested={} (retry on the next mapping)",
@@ -187,10 +224,12 @@ fn watch_kind(address: u64, len: u64, kind: u8, stride: u64) -> bool {
         slot.len.store(0, Ordering::Release);
         return false;
     }
+    let target = slot.target.load(Ordering::Acquire);
     eprintln!(
-        "RESOURCE-WATCH armed va={base:#x} requested={} guarded={guarded} bytes={} protect={original:#x} (first touch per page; no re-arm yet)",
+        "RESOURCE-WATCH armed va={base:#x} requested={} guarded={guarded} bytes={} protect={original:#x} kind={kind} target={target:#x} rearm={}",
         end - base,
-        end - base
+        end - base,
+        kind == 3
     );
     ensure_reporter();
     true
@@ -240,6 +279,33 @@ pub fn on_mapped(address: u64, len: u64) {
                 .push((address, len));
         }
     }
+}
+
+/// Make the whole range read-only so only writes fault. Used by the kind-3
+/// slot watch, which needs the exact store, not the first read of the page.
+fn read_only_range(base: u64, end: u64) -> u64 {
+    let mut at = base;
+    let mut total = 0u64;
+    while at < end {
+        let Some(info) = query(at) else {
+            return 0;
+        };
+        let region_base = info.BaseAddress as u64;
+        let region_end = region_base.saturating_add(info.RegionSize as u64);
+        let from = at.max(region_base);
+        let to = end.min(region_end);
+        if to > from {
+            if info.State != MEM_COMMIT || !protect(from, to - from, PAGE_READONLY) {
+                return 0;
+            }
+            total += to - from;
+        }
+        if region_end <= at {
+            break;
+        }
+        at = region_end;
+    }
+    total
 }
 
 fn guard_range(base: u64, end: u64) -> u64 {
@@ -410,6 +476,53 @@ unsafe extern "system" fn guard_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             (*record).ExceptionAddress as u64,
         )
     };
+    // SAFETY: the context record is valid for the duration of the handler.
+    let context = unsafe { (*info).ContextRecord };
+    if code == STATUS_ACCESS_VIOLATION && write {
+        // When any write AV is raised, show what a watched slot holds. A low
+        // fault address is where a null destination shows up, so it is always
+        // reported; the rest are capped.
+        for slot in &WATCHES {
+            if !slot.active.load(Ordering::Acquire) || slot.kind.load(Ordering::Acquire) != 3 {
+                continue;
+            }
+            let target = slot.target.load(Ordering::Acquire);
+            if target == 0 {
+                continue;
+            }
+            // SAFETY: the slot is on the committed title page.
+            let value = unsafe { std::ptr::read_volatile(target as *const u64) };
+            let seen = SLOT_AV_SEEN.fetch_add(1, Ordering::Relaxed);
+            if seen < 8 || at < 0x10000 {
+                eprintln!("SLOT-AV at={at:#x} rip={rip:#x} target={target:#x} value={value:#x}");
+            }
+        }
+    }
+    if code == STATUS_SINGLE_STEP {
+        // A kind-3 watch made its page writable for one store and set the trap
+        // flag. Re-arm read-only now, and read the value a target store left.
+        let page = SLOT_STEP.with(|step| step.replace(0));
+        let hit = SLOT_HIT.with(|value| value.replace(0));
+        if page != 0 {
+            if WATCHES.iter().any(|slot| {
+                slot.active.load(Ordering::Acquire)
+                    && slot.kind.load(Ordering::Acquire) == 3
+                    && slot.base.load(Ordering::Acquire) == page
+            }) {
+                if hit != 0 {
+                    // SAFETY: the watch armed this committed page.
+                    let value = unsafe { std::ptr::read_volatile(hit as *const u64) };
+                    eprintln!("SLOT-NOW target={hit:#x} value={value:#x}");
+                }
+                let _ = protect(page, PAGE, PAGE_READONLY);
+            }
+            if !context.is_null() {
+                // SAFETY: the context the system passes.
+                unsafe { (*context).EFlags &= !TRAP_FLAG };
+            }
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
     if code == STATUS_GUARD_PAGE_VIOLATION {
         for slot in &WATCHES {
             if !slot.active.load(Ordering::Acquire) {
@@ -455,6 +568,102 @@ unsafe extern "system" fn guard_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             }
         }
     } else if code == STATUS_ACCESS_VIOLATION && write {
+        // A kind-3 watch made its page read-only, so only writes fault. A write
+        // to the watched slot is the event; any other write on the page is let
+        // through for one instruction and the page is made read-only again.
+        for slot in &WATCHES {
+            if !slot.active.load(Ordering::Acquire) || slot.kind.load(Ordering::Acquire) != 3 {
+                continue;
+            }
+            let base = slot.base.load(Ordering::Acquire);
+            let len = slot.len.load(Ordering::Acquire);
+            if at.wrapping_sub(base) >= len {
+                continue;
+            }
+            let page = at & !(PAGE - 1);
+            // Only a page this watch made read-only is ours.
+            let ours = query(page).is_some_and(|info| {
+                info.State == MEM_COMMIT && (info.Protect & !PAGE_GUARD) & 0xFF == PAGE_READONLY
+            });
+            if !ours {
+                continue;
+            }
+            let target = slot.target.load(Ordering::Acquire);
+            let original = slot.original.load(Ordering::Acquire);
+            if at >= target.saturating_sub(32) && at < target.saturating_add(8) {
+                // The fault is before the store, so this is the old value.
+                // SAFETY: the watch armed this committed page.
+                let old = unsafe { std::ptr::read_volatile(target as *const u64) };
+                let count = slot.target_writes.fetch_add(1, Ordering::Relaxed) + 1;
+                let mut code = [0u8; 16];
+                // SAFETY: rip is inside the mapped title image.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(rip as *const u8, code.as_mut_ptr(), code.len());
+                }
+                let bytes: String = code.iter().map(|byte| format!("{byte:02x}")).collect();
+                eprintln!(
+                    "SLOT-WRITE #{count} target={target:#x} at={at:#x} rip={rip:#x} {} code={bytes} old={old:#x} tid={}",
+                    crate::boot::describe(rip as usize),
+                    // SAFETY: reads the current thread id.
+                    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+                );
+                if !context.is_null() {
+                    // SAFETY: the context the system passes.
+                    unsafe {
+                        let c = &*context;
+                        eprintln!(
+                            "SLOT-WRITE regs rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} rsp={:#x} rbp={:#x}",
+                            c.Rax,
+                            c.Rbx,
+                            c.Rcx,
+                            c.Rdx,
+                            c.Rsi,
+                            c.Rdi,
+                            c.R8,
+                            c.R9,
+                            c.R10,
+                            c.R11,
+                            c.Rsp,
+                            c.Rbp,
+                        );
+                    }
+                }
+                if count >= 512 {
+                    slot.active.store(false, Ordering::Release);
+                    let _ = protect(page, PAGE, original);
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                // Let the store run, trap, and log the value it produced. The
+                // watch stays armed for the next writer.
+                if protect(page, PAGE, original) {
+                    SLOT_STEP.with(|step| step.set(page));
+                    SLOT_HIT.with(|hit| hit.set(target));
+                    if !context.is_null() {
+                        // SAFETY: the context the system passes.
+                        unsafe {
+                            (*context).EFlags |= TRAP_FLAG;
+                        }
+                    }
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                slot.failures.fetch_add(1, Ordering::Relaxed);
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            // Unrelated write: allow it, single-step, and re-arm read-only.
+            if protect(page, PAGE, original) {
+                SLOT_STEP.with(|step| step.set(page));
+                slot.write_pages.fetch_add(1, Ordering::Relaxed);
+                if !context.is_null() {
+                    // SAFETY: the context the system passes.
+                    unsafe {
+                        (*context).EFlags |= TRAP_FLAG;
+                    }
+                }
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            slot.failures.fetch_add(1, Ordering::Relaxed);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         for slot in &WATCHES {
             if !slot.active.load(Ordering::Acquire) {
                 continue;

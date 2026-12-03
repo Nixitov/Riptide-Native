@@ -394,13 +394,15 @@ TEXTURE2DARRAY 10). The device-gated named-field test passes and the buffer SRV 
 Run 224: the UAV union is at word 2 (no `Shader4ComponentMapping`); the named-field device test passes
 (236 tests). The depth-53 UAV (console format 53 hosted as D32_FLOAT, view format 0x38, dimension 5, array
 size 6) is now skipped as a named deviation: a null descriptor is written and `VIEWS_SKIPPED` counts it.
-Run 225: 312 depth-UAV skips, `skipped_views=4282`, **no device removal**, 57 presents. The new wall is an access violation in `VCRUNTIME140.dll+0x1e250` during a CRT memset. The dump names the
-null object: the destination is the title `.data` BSS global at RVA `0x77e4260`, which holds `0x40`; the call
-is the memset at title RVA `0x5ebea33` through the thunk `0x5f40580`, reached from the CRT/exit routine at
-`0x5ebea10`. It is not the skipped depth UAV (its handles were `0x31e24f00`/`0x23906994f00`) and no draw used
-the UAV (`draws=0`). The next instrument is a watch on RVA `0x77e4260` for the writer of `0x40`. PHASE-GUARD 0,
-slot 25 0. #88 stays open. Evidence:
-`docs/evidence/2026-12-03/2026-12-03-native-av-0x40-object.md`. `#344 pitch_texels` is queued;
+Run 225: 312 depth-UAV skips, `skipped_views=4282`, **no device removal**, 57 presents. The crash is the title's
+shutdown `memset` through a null pointer. Run 25 named the object: the slot is at RVA **`0x76b4260`** (the
+`0x77e4260` was off by `0x130000`), it holds **0**, and no title code stores `0x40`. The initialiser at
+`0x5eb6aec` stores 0; the consumer at `0x5ebea22` reads 0 and calls `memset(0, 0, 0x40000)` at `0x5ebea33`.
+VCRUNTIME's memset aligns the null destination up by `0x40` (`R9=-0x40`, `R8=0x40000-0x40=0x3ffc0`), so the
+fault address `0x40` is an artifact, not a stored pointer. The two 256x256 pointer slots (`0x76b4260`,
+`0x76b4300`) are both null; a failed allocation is not proven, the populate site is not a direct reference.
+PHASE-GUARD 0, slot 25 0. #88 stays open. Evidence:
+`docs/evidence/2026-12-03/2026-12-03-native-0x40-is-memset-alignment.md`. `#344 pitch_texels` is queued;
 **do not change `xg.rs`** until the title's call site for the value is checked.
 `RIPTIDE_CBV_UNTRANSLATED` is a crawl aid (null descriptor, loud), not a fix. Rebuild is
 content-scoped (3/2); the debug probe is hash-scoped. Writer port #91 proceeds in parallel; the

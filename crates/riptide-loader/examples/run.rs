@@ -922,6 +922,44 @@ mod windows_impl {
             AddVectoredExceptionHandler(1, Some(breakpoint_context));
             SetUnhandledExceptionFilter(Some(entry_fault));
         }
+        // Debug-only: watch one 8-byte title slot and log the first instruction
+        // that writes it. `RIPTIDE_WATCH_SLOT` is a title RVA (hex). The guard
+        // handler is registered after the breakpoint handler, so it runs first.
+        if let Some(value) = std::env::var_os("RIPTIDE_WATCH_SLOT") {
+            let text = value.to_string_lossy();
+            match usize::from_str_radix(text.trim_start_matches("0x"), 16) {
+                Ok(rva) => {
+                    let address = main.base() + rva;
+                    // SAFETY: the title image is mapped; read the slot once.
+                    let current = unsafe { std::ptr::read_volatile(address as *const u64) };
+                    let armed = riptide_loader::hle::resource_watch::watch_slot(address as u64);
+                    eprintln!(
+                        "SLOT-WATCH rva={rva:#x} va={address:#x} value={current:#x} armed={armed}"
+                    );
+                    // Independent of the page watch: poll the slot so a write
+                    // that bypasses the page protection (another alias or a
+                    // kernel write) is still timestamped.
+                    std::thread::spawn(move || {
+                        let start = std::time::Instant::now();
+                        // SAFETY: the title image stays mapped.
+                        let mut last = unsafe { std::ptr::read_volatile(address as *const u64) };
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            // SAFETY: the title image stays mapped.
+                            let now = unsafe { std::ptr::read_volatile(address as *const u64) };
+                            if now != last {
+                                eprintln!(
+                                    "SLOT-POLL t={:?} value={now:#x} (was {last:#x})",
+                                    start.elapsed()
+                                );
+                                last = now;
+                            }
+                        }
+                    });
+                }
+                Err(_) => eprintln!("SLOT-WATCH invalid RIPTIDE_WATCH_SLOT={text}"),
+            }
+        }
         let resolver = BootResolver::new(dlls.clone());
 
         let main_report = main.bind_imports(&resolver, UnimplementedPolicy::Report)?;
