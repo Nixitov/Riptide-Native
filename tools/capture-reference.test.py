@@ -43,7 +43,7 @@ def _entry(**overrides):
     return entry
 
 
-def _compare(root, exact=True, psnr=None, width=1, height=1):
+def _compare(root, exact=True, psnr=None, width=1, height=1, report_id=None):
     payload = {
         "width": width,
         "height": height,
@@ -54,6 +54,8 @@ def _compare(root, exact=True, psnr=None, width=1, height=1):
         "threshold_db": None if exact else 35.0,
         "pass": exact or psnr is not None and psnr >= 35.0,
     }
+    if report_id is not None:
+        payload["id"] = report_id
     path = os.path.join(root, "run/menu-idle-1440p.compare.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
@@ -104,6 +106,30 @@ class ManifestTest(unittest.TestCase):
         self.assertTrue(passed["captures"][0]["pass"])
         self.assertFalse(failed["captures"][0]["pass"])
         self.assertIn("40.00 dB < 45.00 dB", failed["captures"][0]["reason"])
+
+    def test_psnr_matching_id_passes(self):
+        with tempfile.TemporaryDirectory() as root:
+            _images(root, actual=_png((255, 0, 0)))
+            _compare(root, exact=False, psnr=40.0, report_id="menu-idle-1440p")
+            manifest, errors = _mod.build_manifest(root, [_entry(mode="psnr", threshold_db=35.0)])
+        self.assertEqual(errors, [])
+        self.assertTrue(manifest["captures"][0]["pass"])
+
+    def test_psnr_mismatched_id_fails_with_both_ids(self):
+        with tempfile.TemporaryDirectory() as root:
+            _images(root, actual=_png((255, 0, 0)))
+            _compare(root, exact=False, psnr=40.0, report_id="other-id")
+            manifest, errors = _mod.build_manifest(root, [_entry(mode="psnr", threshold_db=35.0)])
+        self.assertEqual(manifest["captures"], [])
+        self.assertIn("expected 'menu-idle-1440p', actual 'other-id'", errors[0])
+
+    def test_psnr_untagged_id_keeps_existing_behavior(self):
+        with tempfile.TemporaryDirectory() as root:
+            _images(root, actual=_png((255, 0, 0)))
+            _compare(root, exact=False, psnr=40.0)
+            manifest, errors = _mod.build_manifest(root, [_entry(mode="psnr", threshold_db=35.0)])
+        self.assertEqual(errors, [])
+        self.assertTrue(manifest["captures"][0]["pass"])
 
     def test_missing_pair_is_named(self):
         with tempfile.TemporaryDirectory() as root:

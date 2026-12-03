@@ -90,7 +90,7 @@ def _digest(path: Path) -> dict:
     return {"sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload)}
 
 
-def _compare(path: Path) -> dict:
+def _compare(path: Path, expected_id: str | None = None) -> dict:
     try:
         with path.open("r", encoding="utf-8") as handle:
             payload = json.load(handle)
@@ -100,6 +100,9 @@ def _compare(path: Path) -> dict:
         raise ValueError(f"malformed JSON in {path}: {exc.msg}") from exc
     if not isinstance(payload, dict):
         raise ValueError(f"{path}: compare report must be an object")
+    actual_id = payload.get("id")
+    if expected_id is not None and actual_id is not None and actual_id != expected_id:
+        raise ValueError(f"{path}: PSNR report id mismatch: expected {expected_id!r}, actual {actual_id!r}")
     for field in ("width", "height"):
         value = payload.get(field)
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
@@ -142,8 +145,9 @@ def build_manifest(root: Path | str, entries: list[dict]) -> tuple[dict, list[st
                 raise ValueError(f"compare is missing: {entry['compare']}")
             reference = _digest(reference_path)
             actual = _digest(actual_path)
-            compare = _compare(compare_path)
             mode = entry.get("mode", "exact")
+            expected_id = f"{entry['route']}-{entry['frame']}-{entry['resolution']}" if mode == "psnr" else None
+            compare = _compare(compare_path, expected_id)
             threshold = float(entry["threshold_db"]) if mode == "psnr" else None
             if mode == "exact":
                 passed = reference["sha256"] == actual["sha256"]
