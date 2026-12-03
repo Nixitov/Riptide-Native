@@ -104,7 +104,7 @@ fn raw_frames_report_one_line_and_use_the_requested_exit_codes() {
     assert_eq!(
         fs::read_to_string(&json).unwrap(),
         "{\"id\":\"shadow\",\"width\":1,\"height\":2,\"exact\":false,\
-         \"psnr_db\":0.000000,\"differing_pixels\":2,\"bbox\":[0,0,1,2],\
+         \"psnr_db\":0.0,\"differing_pixels\":2,\"bbox\":[0,0,1,2],\
          \"threshold_db\":null,\"pass\":false}\n"
     );
 
@@ -124,8 +124,8 @@ fn raw_frames_report_one_line_and_use_the_requested_exit_codes() {
     assert_eq!(
         fs::read_to_string(&json).unwrap(),
         "{\"id\":\"shadow\\\"x\",\"width\":1,\"height\":2,\"exact\":false,\
-         \"psnr_db\":0.000000,\"differing_pixels\":2,\"bbox\":[0,0,1,2],\
-         \"threshold_db\":0.010000,\"pass\":false}\n"
+         \"psnr_db\":0.0,\"differing_pixels\":2,\"bbox\":[0,0,1,2],\
+         \"threshold_db\":0.01,\"pass\":false}\n"
     );
 
     assert_error(run(&[]), "usage: frame_compare");
@@ -266,28 +266,39 @@ fn png_inputs_compare_rgba_pixels_and_reject_bad_files_with_names() {
     );
 
     write_test_png(&b, &[4, 5, 6, 254]);
-    let (code, stdout, stderr) = run(&[
-        "--png",
-        "--threshold-db",
-        "60",
-        "--json",
-        json.to_str().unwrap(),
-        "--id",
-        "sample",
-    ]);
-    assert_eq!(code, 1);
-    assert!(stderr.is_empty());
-    assert!(
-        String::from_utf8(stdout)
-            .unwrap()
-            .starts_with("exact=false ")
+    let hash_b = blake3::hash(&[4, 5, 6, 254]);
+    let summary = format!(
+        "exact=false hash_a={hash} hash_b={hash_b} psnr_db=54.151404 differing_pixels=1 diff_bbox=0,0,1,1\n"
     );
-    assert_eq!(
-        fs::read_to_string(&json).unwrap(),
-        "{\"id\":\"sample\",\"width\":1,\"height\":1,\"exact\":false,\
-         \"psnr_db\":54.151404,\"differing_pixels\":1,\"bbox\":[0,0,1,1],\
-         \"threshold_db\":60.000000,\"pass\":false}\n"
-    );
+    for threshold in ["54.151404", "54.1514039"] {
+        assert_summary(
+            run(&[
+                "--png",
+                "--threshold-db",
+                threshold,
+                "--json",
+                json.to_str().unwrap(),
+                "--id",
+                "sample",
+            ]),
+            1,
+            &summary,
+        );
+        let report = fs::read_to_string(&json).unwrap();
+        let number = |field| -> f64 {
+            let (_, value) = report.split_once(field).unwrap();
+            value.split(',').next().unwrap().parse().unwrap()
+        };
+        let psnr = number("\"psnr_db\":");
+        let reported_threshold = number("\"threshold_db\":");
+        assert!(
+            psnr < reported_threshold,
+            "reported PSNR {psnr} is not below the reported threshold {reported_threshold}"
+        );
+        assert!((psnr - 54.151403522).abs() < 1e-9);
+        assert_eq!(reported_threshold, threshold.parse::<f64>().unwrap());
+        assert!(report.ends_with("\"pass\":false}\n"));
+    }
     assert_eq!(
         run(&[
             "--png",

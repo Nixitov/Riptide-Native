@@ -41,16 +41,18 @@ pairs: 0
 ## Compare report
 
 `frame_compare` keeps its one-line text output and exit codes. With
-`--json OUT` it also writes exactly the same numbers:
+`--json OUT` it also writes this report:
 
 ```text
 {id?: string, width, height, exact, psnr_db, differing_pixels,
  bbox: [x0,y0,x1,y1] | null, threshold_db, pass}
 ```
 
-`psnr_db` is `null` for an exact match (the text form prints `inf`); `pass`
-matches the process exit code. `--id` is optional; when omitted, the report
-consumer uses the `<id>` filename stem.
+The JSON report preserves the full precision of the finite `psnr_db` and
+`threshold_db` values used to decide `pass`. The text form still rounds finite
+PSNR to six decimal places. `psnr_db` is `null` for an exact match (the text form
+prints `inf`). `pass` matches the process exit code. If you omit `--id`, the
+report consumer uses the `<id>` filename stem.
 
 `tools/capture-report.py --dir DIR` reads every `*.compare.json`, validates its
 shape and id against the list, and prints:

@@ -252,13 +252,14 @@ fn write_json(
         Some((x0, y0, x1, y1)) => format!("[{x0},{y0},{x1},{y1}]"),
         None => "null".to_owned(),
     };
+    // Use round-trip float notation, including for whole values and signed zero.
     let psnr = if result.psnr_db.is_finite() {
-        format!("{:.6}", result.psnr_db)
+        format!("{:?}", result.psnr_db)
     } else {
         "null".to_owned()
     };
     let threshold = threshold_db
-        .map(|value| format!("{value:.6}"))
+        .map(|value| format!("{value:?}"))
         .unwrap_or_else(|| "null".to_owned());
     let id_field = id
         .map(|value| format!("\"id\":{},", json_string(value)))
