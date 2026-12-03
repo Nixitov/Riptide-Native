@@ -328,6 +328,7 @@ dependencies = [
  "riptide-dxbc",
  "riptide-dxil-writer",
  "riptide-pack",
+ "riptide-texture",
  "thiserror",
  "windows-sys",
 ]

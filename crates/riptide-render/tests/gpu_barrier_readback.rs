@@ -70,6 +70,7 @@ fn strict_copy_check_names_the_missing_texture_a_transition() {
 mod gpu {
     use super::*;
     use riptide_render::compare::{Image, compare};
+    use riptide_texture::{Desc, Dimension, Layout, Swizzle};
     use std::ffi::c_void;
     use std::mem::transmute_copy;
     use std::ptr::{null, null_mut};
@@ -317,6 +318,68 @@ mod gpu {
             }
         };
 
+        let mut source = Vec::with_capacity(ROW_BYTES * HEIGHT);
+        let mut upload = vec![0; BUFFER_BYTES];
+        for (y, row) in upload.as_chunks_mut::<ROW_PITCH>().0.iter_mut().enumerate() {
+            let (texels, _) = row[..ROW_BYTES].as_chunks_mut::<4>();
+            for (x, texel) in texels.iter_mut().enumerate() {
+                let pixel = rgba8_pixel(x, y);
+                source.extend_from_slice(&pixel);
+                *texel = pixel;
+            }
+        }
+        compare_readback(&source, &copy_and_readback(&device, &upload));
+    }
+
+    #[test]
+    #[ignore = "requires a real D3D12 GPU"]
+    fn gpu_detiled_texture_upload_and_readback() {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: WIDTH as u32,
+            height: HEIGHT as u32,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_256B_S,
+        })
+        .unwrap();
+        let tiles_per_row = WIDTH.div_ceil(8);
+        let mut tiled = vec![0; tiles_per_row * HEIGHT.div_ceil(8) * 256];
+        let mut expected = Vec::with_capacity(ROW_BYTES * HEIGHT);
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let pixel = rgba8_pixel(x, y);
+                expected.extend_from_slice(&pixel);
+                // 256 B S uses 8x8 RGBA8 tiles: two four-column strips in row order.
+                let tile = (y / 8) * tiles_per_row + x / 8;
+                let offset = tile * 256 + (x % 8 / 4) * 128 + (y % 8) * 16 + (x % 4) * 4;
+                tiled[offset..offset + 4].copy_from_slice(&pixel);
+            }
+        }
+        let mut upload = vec![0; BUFFER_BYTES];
+        layout
+            .detile(&tiled, 0, 0, &mut upload, ROW_PITCH, BUFFER_BYTES)
+            .unwrap();
+
+        // SAFETY: null selects the default adapter; the IID and output match ID3D12Device.
+        let device = create(
+            |out| unsafe {
+                D3D12CreateDevice(null_mut(), D3D_FEATURE_LEVEL_12_0, &IID_DEVICE, out)
+            },
+            "D3D12CreateDevice",
+        );
+        compare_readback(&expected, &copy_and_readback(&device, &upload));
+    }
+
+    fn rgba8_pixel(x: usize, y: usize) -> [u8; 4] {
+        [x as u8, y as u8, (x ^ y) as u8, 255]
+    }
+
+    fn copy_and_readback(device: &Com, upload: &[u8]) -> Vec<u8> {
+        assert_eq!(upload.len(), BUFFER_BYTES);
         #[repr(C)]
         struct QueueDesc {
             kind: u32,
@@ -389,40 +452,19 @@ mod gpu {
             ..texture_desc
         };
         let resources = [
-            resource(&device, 2, &buffer_desc, INITIAL_STATES[UPLOAD as usize]), // UPLOAD
-            resource(
-                &device,
-                1,
-                &texture_desc,
-                INITIAL_STATES[TEXTURE_A as usize],
-            ), // DEFAULT
-            resource(
-                &device,
-                1,
-                &texture_desc,
-                INITIAL_STATES[TEXTURE_B as usize],
-            ), // DEFAULT
-            resource(&device, 3, &buffer_desc, INITIAL_STATES[READBACK as usize]), // READBACK
+            resource(device, 2, &buffer_desc, INITIAL_STATES[UPLOAD as usize]), // UPLOAD
+            resource(device, 1, &texture_desc, INITIAL_STATES[TEXTURE_A as usize]), // DEFAULT
+            resource(device, 1, &texture_desc, INITIAL_STATES[TEXTURE_B as usize]), // DEFAULT
+            resource(device, 3, &buffer_desc, INITIAL_STATES[READBACK as usize]), // READBACK
         ];
 
-        let mut source = Vec::with_capacity(ROW_BYTES * HEIGHT);
-        for y in 0..HEIGHT as u8 {
-            for x in 0..WIDTH as u8 {
-                source.extend_from_slice(&[x, y, x ^ y, 255]);
-            }
-        }
         with_mapping(
             &resources[UPLOAD as usize],
             EMPTY_RANGE,
             BUFFER_RANGE,
             |ptr| {
-                for (y, row) in source.as_chunks::<ROW_BYTES>().0.iter().enumerate() {
-                    // SAFETY: the upload allocation contains all padded rows.
-                    unsafe {
-                        row.as_ptr()
-                            .copy_to_nonoverlapping(ptr.add(y * ROW_PITCH), ROW_BYTES)
-                    };
-                }
+                // SAFETY: both allocations contain BUFFER_BYTES and do not overlap.
+                unsafe { upload.as_ptr().copy_to_nonoverlapping(ptr, BUFFER_BYTES) };
             },
         );
 
@@ -529,17 +571,21 @@ mod gpu {
                 }
             },
         );
+        readback
+    }
+
+    fn compare_readback(expected: &[u8], readback: &[u8]) {
         let image = |data, pitch| Image {
             width: WIDTH,
             height: HEIGHT,
             pitch,
             data,
         };
-        let result = compare(image(&source, ROW_BYTES), image(&readback, ROW_PITCH)).unwrap();
+        let result = compare(image(expected, ROW_BYTES), image(readback, ROW_PITCH)).unwrap();
         println!(
-            "{WIDTH}x{HEIGHT} RGBA8; source pitch {ROW_BYTES}, GPU pitch {ROW_PITCH}, fence 1 passed"
+            "{WIDTH}x{HEIGHT} RGBA8; expected pitch {ROW_BYTES}, GPU pitch {ROW_PITCH}, fence 1 passed"
         );
-        println!("source BLAKE3: {}", result.hash_a);
+        println!("expected BLAKE3: {}", result.hash_a);
         println!("readback BLAKE3: {}", result.hash_b);
         println!("exact: {}", result.exact);
         assert!(result.exact, "{result:?}");
