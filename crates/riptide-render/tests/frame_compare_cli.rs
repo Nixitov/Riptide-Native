@@ -253,8 +253,13 @@ fn png_inputs_compare_rgba_pixels_and_reject_bad_files_with_names() {
         "capture-report failed: {}",
         String::from_utf8_lossy(&consumer.stderr)
     );
+    // Python's text-mode stdout uses CRLF on Windows; compare the report's lines, not
+    // the platform's newline convention.
+    let report = String::from_utf8(consumer.stdout)
+        .unwrap()
+        .replace("\r\n", "\n");
     assert_eq!(
-        String::from_utf8(consumer.stdout).unwrap(),
+        report,
         "compared: 1\nexact: 0\nwithin threshold: 1\nover threshold: 0\nmissing: 0\n"
     );
 
