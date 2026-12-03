@@ -500,6 +500,60 @@ fn strict_rejects_a_cpu_count_without_a_count_buffer() {
 }
 
 #[test]
+fn strict_rejects_a_host_argument_span_shorter_than_validated_contents() {
+    let contents = vec![0x66; 32];
+    let host_arguments = vec![0x77; 16];
+    let call = IndirectCall {
+        signature: signature(ArgumentKind::Draw, 16),
+        max_count: 2,
+        arguments: Buffer {
+            bytes: &host_arguments,
+            offset: 0,
+        },
+        count: None,
+        count_buffer: None,
+    };
+    let mut host = FakeList::default();
+
+    let err = execute_indirect_with_contents(&mut host, call, &contents, None).unwrap_err();
+
+    assert!(matches!(
+        err,
+        ExecuteError::Indirect(IndirectError::Truncated {
+            needed: 32,
+            have: 16
+        })
+    ));
+    assert!(host.calls.is_empty());
+}
+
+#[test]
+fn strict_zero_count_does_not_require_host_argument_bytes() {
+    let empty: [u8; 0] = [];
+    let count_bytes = 0u32.to_le_bytes();
+    let call = IndirectCall {
+        signature: signature(ArgumentKind::Draw, 16),
+        max_count: 2,
+        arguments: Buffer {
+            bytes: &empty,
+            offset: 0,
+        },
+        count: None,
+        count_buffer: Some(Buffer {
+            bytes: &count_bytes,
+            offset: 0,
+        }),
+    };
+    let mut host = FakeList::default();
+
+    let records = execute_indirect_with_contents(&mut host, call, &empty, Some(0)).unwrap();
+
+    assert!(records.is_empty());
+    assert_eq!(host.calls.len(), 1);
+    assert_eq!(host.calls[0].count, Some(0));
+}
+
+#[test]
 fn random_small_inputs_do_not_panic() {
     let mut state = 0x1234_5678_9abc_def0u64;
     let mut random = || {

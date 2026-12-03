@@ -4,7 +4,7 @@
 //! host list reads the count/arguments from the buffers. A fake list captures the exact
 //! call for tests. Nothing here submits, records or touches a device.
 
-use crate::indirect::{IndirectError, IndirectRecord, Signature, decode};
+use crate::indirect::{IndirectError, IndirectRecord, Signature, checked_span, decode};
 
 /// A byte range inside a host buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +159,16 @@ pub fn execute_indirect_with_contents<H: HostList>(
     let records = decode(
         call.signature,
         args_bytes,
+        call.arguments.offset,
+        call.max_count,
+        Some(count),
+        call.count_buffer.map(|buffer| buffer.offset),
+    )?;
+    // The host reads the argument buffer, not the CPU snapshot. Validate the
+    // same selected range against that buffer before forwarding the call.
+    let _ = checked_span(
+        call.signature,
+        call.arguments.bytes.len(),
         call.arguments.offset,
         call.max_count,
         Some(count),

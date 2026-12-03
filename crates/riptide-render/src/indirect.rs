@@ -97,6 +97,46 @@ pub enum IndirectError {
     Overflow,
 }
 
+/// Validate the byte span selected by an indirect request without decoding records.
+///
+/// `None` means the effective record count is zero and no argument bytes are needed.
+pub fn checked_span(
+    sig: Signature,
+    args_len: usize,
+    offset: u64,
+    max_count: u32,
+    count: Option<u32>,
+    count_offset: Option<u64>,
+) -> Result<Option<std::ops::Range<usize>>, IndirectError> {
+    sig.validate()?;
+    check_alignment(offset, "argument offset")?;
+    if let Some(count_offset) = count_offset {
+        check_alignment(count_offset, "count offset")?;
+    }
+
+    let records = count.unwrap_or(max_count).min(max_count);
+    if records == 0 {
+        return Ok(None);
+    }
+    // The reference translator, indirect.rs:433-449, bounds the byte span
+    // to 32 bits. The buffer offset itself is a 64-bit D3D12 argument.
+    let span = sig
+        .stride
+        .checked_mul(records)
+        .ok_or(IndirectError::Overflow)?;
+    let end = offset
+        .checked_add(u64::from(span))
+        .ok_or(IndirectError::Overflow)?;
+    if end > args_len as u64 {
+        return Err(IndirectError::Truncated {
+            needed: end,
+            have: args_len as u64,
+        });
+    }
+
+    Ok(Some(offset as usize..end as usize))
+}
+
 /// Decode `min(count.unwrap_or(max_count), max_count)` records in buffer order.
 ///
 /// `offset` is relative to `args`. The full stride, including any padding, must
@@ -111,33 +151,10 @@ pub fn decode(
     count: Option<u32>,
     count_offset: Option<u64>,
 ) -> Result<Vec<IndirectRecord>, IndirectError> {
-    sig.validate()?;
-    check_alignment(offset, "argument offset")?;
-    if let Some(count_offset) = count_offset {
-        check_alignment(count_offset, "count offset")?;
-    }
-
-    let records = count.unwrap_or(max_count).min(max_count);
-    if records == 0 {
+    let Some(range) = checked_span(sig, args.len(), offset, max_count, count, count_offset)? else {
         return Ok(Vec::new());
-    }
-    // The reference translator, indirect.rs:433-449, bounds the byte span
-    // to 32 bits. The buffer offset itself is a 64-bit D3D12 argument.
-    let span = sig
-        .stride
-        .checked_mul(records)
-        .ok_or(IndirectError::Overflow)?;
-    let end = offset
-        .checked_add(u64::from(span))
-        .ok_or(IndirectError::Overflow)?;
-    if end > args.len() as u64 {
-        return Err(IndirectError::Truncated {
-            needed: end,
-            have: args.len() as u64,
-        });
-    }
-
-    Ok(args[offset as usize..end as usize]
+    };
+    Ok(args[range]
         .chunks_exact(sig.stride as usize)
         .map(|record| decode_record(sig.kind, record))
         .collect())
