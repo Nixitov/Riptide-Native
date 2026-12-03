@@ -3466,9 +3466,13 @@ memset aligns the null destination up to a 64-byte boundary: r9 = (0 & 0x3f) -
 0x40 = -0x40, rcx becomes 0x40, r8 becomes 0x3ffc0, and `vmovdqa64 [rcx], zmm0`
 faults writing 0x40. The crash context's RCX=RDX=0x40 and R9=-0x40 are those
 post-prologue alignment values, not the caller's arguments. The two 256x256
-pointer slots (0x76b4260, 0x76b4300) are both null; the populate site is not a
-direct reference, so a failed allocation is not proven. Run 25: 44 presents,
-removed absent, draws=0. PHASE-GUARD 0, slot 25 0. #88 stays open; depth UAV
-guard, zero-clear deviation, identity, pack/profile, slot pin, allocator fix,
-flag-1 deviation, #52, colour twin, placed contents, #344, #447 and the
-debug-layer gap unchanged.
+pointer slots (0x76b4260, 0x76b4300) are both null. The populate site is
+0x2913480 `mov [rsi+0x10], rax`: for the records at 0x76b4250 and 0x76b42f0 it
+stored the getter 0x4fd2940's result, which was 0. The title's own crash log
+records `Game State: Game Init`, `Frame: 0`; the entry thread (tid 9984) is on
+the CRT exit path while the render thread (16436) still presents. The trigger
+for main returning and the getter's null result are follow-on. Run 25: 44
+presents, removed absent, draws=0. PHASE-GUARD 0, slot 25 0. #88 stays open;
+depth UAV guard, zero-clear deviation, identity, pack/profile, slot pin,
+allocator fix, flag-1 deviation, #52, colour twin, placed contents, #344, #447
+and the debug-layer gap unchanged.

@@ -399,9 +399,12 @@ shutdown `memset` through a null pointer. Run 25 named the object: the slot is a
 `0x77e4260` was off by `0x130000`), it holds **0**, and no title code stores `0x40`. The initialiser at
 `0x5eb6aec` stores 0; the consumer at `0x5ebea22` reads 0 and calls `memset(0, 0, 0x40000)` at `0x5ebea33`.
 VCRUNTIME's memset aligns the null destination up by `0x40` (`R9=-0x40`, `R8=0x40000-0x40=0x3ffc0`), so the
-fault address `0x40` is an artifact, not a stored pointer. The two 256x256 pointer slots (`0x76b4260`,
-`0x76b4300`) are both null; a failed allocation is not proven, the populate site is not a direct reference.
-PHASE-GUARD 0, slot 25 0. #88 stays open. Evidence:
+fault address `0x40` is an artifact, not a stored pointer. The populate site is named: `0x2913480`
+(`mov [rsi+0x10], rax`) stored the getter result `0x0` for the record at `0x76b4250` (and `0x76b42f0` for
+`0x76b4300`); the getter `0x4fd2940` returned 0. The title's own crash log records `Game State: Game Init`,
+`Frame: 0`; the entry thread (tid 9984) is on the CRT exit path while the render thread (16436) still presents.
+PHASE-GUARD 0, slot 25 0. #88 stays open. Follow-on: why `0x4fd2940` returns 0 and why `main` returned at Game
+Init. Evidence:
 `docs/evidence/2026-12-03/2026-12-03-native-0x40-is-memset-alignment.md`. `#344 pitch_texels` is queued;
 **do not change `xg.rs`** until the title's call site for the value is checked.
 `RIPTIDE_CBV_UNTRANSLATED` is a crawl aid (null descriptor, loud), not a fix. Rebuild is
