@@ -14,6 +14,7 @@ riptide-dxil = { path = "../riptide-dxil" }
 [dev-dependencies]
 riptide-dxil-writer = { path = "../riptide-dxil-writer" }
 riptide-pack = { path = "../riptide-pack" }
+riptide-shader = { path = "../riptide-shader" }
 
 [[example]]
 name = "verify_pack"

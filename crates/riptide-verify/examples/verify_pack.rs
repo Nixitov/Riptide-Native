@@ -8,6 +8,8 @@ use std::{
 };
 
 use riptide_pack::{PackLookupError, PackReader};
+use riptide_shader::HwStage;
+use riptide_shader::emit::decode_host_shader;
 use riptide_verify::verify;
 
 fn main() -> ExitCode {
@@ -51,7 +53,7 @@ fn audit(mut pack: PackReader, mut out: impl Write) -> io::Result<bool> {
         }
         let expected = key.stage.name();
         let (actual, hash, failure) = match pack.lookup(&key) {
-            Ok(blob) => match module_stage(blob) {
+            Ok(blob) => match entry_stage(blob) {
                 Ok(actual) if actual == expected => (actual, "ok", None),
                 Ok(actual) => (actual, "ok", Some("stage mismatch".to_owned())),
                 Err(error) => (
@@ -76,6 +78,38 @@ fn audit(mut pack: PackReader, mut out: impl Write) -> io::Result<bool> {
     Ok(passed)
 }
 
+fn entry_stage(blob: &[u8]) -> Result<String, String> {
+    if !blob.starts_with(b"RTHS") {
+        return module_stage(blob);
+    }
+    let version = blob
+        .get(4..8)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or("truncated RTHS header")?;
+    if version != 1 {
+        return Err(format!("unsupported RTHS version {version}"));
+    }
+    let host = decode_host_shader(blob).map_err(|error| format!("RTHS: {error}"))?;
+    let wrapped = match host.stage {
+        HwStage::Vs => "VS",
+        HwStage::Ps => "PS",
+        HwStage::Cs => "CS",
+        HwStage::Gs => "GS",
+        HwStage::Hs => "HS",
+        HwStage::Es => "ES",
+        HwStage::Ls => "LS",
+        HwStage::Ms => "MS",
+    };
+    let actual = module_stage(&host.dxil)?;
+    if wrapped != actual {
+        return Err(format!(
+            "RTHS stage {wrapped} does not match inner stage {actual}"
+        ));
+    }
+    Ok(actual)
+}
+
 fn module_stage(blob: &[u8]) -> Result<String, String> {
     let report = verify(blob).map_err(|diagnostics| {
         diagnostics
@@ -95,6 +129,7 @@ fn module_stage(blob: &[u8]) -> Result<String, String> {
 mod tests {
     use super::*;
     use riptide_pack::{PackBuilder, PipelineKey, Stage};
+    use riptide_shader::emit::{HostShader, encode_host_shader};
 
     const VS: &[u8] = include_bytes!("../../riptide-dxbc/tests/fixtures/vs_6_0.dxbc");
 
@@ -104,6 +139,20 @@ mod tests {
             .add(stage, b"vertex source", b"", blob.to_vec())
             .expect("add the shader");
         (builder.build().expect("build the pack").0, key)
+    }
+
+    fn wrapped_vs(stage: HwStage) -> Vec<u8> {
+        encode_host_shader(&HostShader {
+            stage,
+            dxil: VS.to_vec(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+        })
     }
 
     fn report(bytes: Vec<u8>) -> (bool, String) {
@@ -130,6 +179,44 @@ mod tests {
         let columns: Vec<_> = row.split_whitespace().collect();
         assert_eq!(columns[0], hex(key));
         assert_eq!(&columns[1..], ["VS", "VS", "ok", "ok"]);
+    }
+
+    #[test]
+    fn reports_the_same_result_for_raw_and_wrapped_shaders() {
+        let (raw, _) = pack(Stage::Vs, VS);
+        let (wrapped, _) = pack(Stage::Vs, &wrapped_vs(HwStage::Vs));
+        let raw = report(raw);
+        assert!(raw.0);
+        assert_eq!(report(wrapped), raw);
+    }
+
+    #[test]
+    fn names_the_key_when_the_wrapper_disagrees_with_the_inner_stage() {
+        let (bytes, key) = pack(Stage::Vs, &wrapped_vs(HwStage::Cs));
+        let (passed, output) = report(bytes);
+        assert!(!passed);
+        let row = output.lines().nth(1).expect("shader row");
+        assert_eq!(row.split_whitespace().next(), Some(hex(key).as_str()));
+        assert!(row.ends_with("RTHS stage CS does not match inner stage VS"));
+    }
+
+    #[test]
+    fn names_the_key_for_an_invalid_wrapper() {
+        let mut wrong_version = wrapped_vs(HwStage::Vs);
+        wrong_version[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let mut truncated = wrapped_vs(HwStage::Vs);
+        truncated.pop();
+        for (blob, diagnostic) in [
+            (wrong_version, "unsupported RTHS version 2"),
+            (truncated, "RTHS: truncated translated-shader entry"),
+        ] {
+            let (bytes, key) = pack(Stage::Vs, &blob);
+            let (passed, output) = report(bytes);
+            assert!(!passed);
+            let row = output.lines().nth(1).expect("shader row");
+            assert_eq!(row.split_whitespace().next(), Some(hex(key).as_str()));
+            assert!(row.ends_with(diagnostic), "{row}");
+        }
     }
 
     #[test]

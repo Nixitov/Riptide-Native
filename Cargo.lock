@@ -369,6 +369,7 @@ dependencies = [
  "riptide-dxil",
  "riptide-dxil-writer",
  "riptide-pack",
+ "riptide-shader",
 ]
 
 [[package]]
