@@ -2,7 +2,11 @@
 
 import importlib.util
 import io
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 SPEC = importlib.util.spec_from_file_location(
     "xmem_replay_parity", "tools/xmem-replay-parity.py"
@@ -48,6 +52,90 @@ class ReplayParityTest(unittest.TestCase):
         self.assertFalse(parity.check(rows, actual, output))
         self.assertIn("missing (1): seq=2 frame=0 VA=0x20000 trace-page=30", output.getvalue())
         self.assertIn("extra (1): seq=1 frame=0 VA=0x10000 trace-page=20", output.getvalue())
+
+
+def run_scatter(raw, rows):
+    with tempfile.TemporaryDirectory() as directory:
+        trace_path = Path(directory) / "trace.jsonl"
+        transcript_path = Path(directory) / "transcript.txt"
+        trace_path.write_text(raw, encoding="utf-8")
+        transcript_path.write_text(
+            "XMem replay (synthetic)\n"
+            "applied scatter map transcript (seq frame [VA trace-page]...):\n" + rows,
+            encoding="utf-8",
+        )
+        return subprocess.run(
+            [sys.executable, SPEC.origin, "--scatter", trace_path, transcript_path],
+            capture_output=True, text=True, check=False,
+        )
+
+
+class ScatterParityTest(unittest.TestCase):
+    raw = (
+        '{"fn":"XMemScatterEmbeddedGPUMemory","seq":9,"frame":0,'
+        '"n":3,"addresses":["0x30000","0x10000","0x30000"],"pages":[32,null,"0x30"]}\n'
+        '{"fn":"XMemMapPhysicalPages","seq":10,"frame":0,"address":"0x10000","n":1,"pages":[32]}\n'
+        '{"fn":"XMemSetDescriptorUpdateScatterInfo","seq":3,"frame":89,'
+        '"n":2,"address":["0x20000","0x10000"],"pages":null}\n'
+    )
+    rows = "9 0 0x30000 32 0x10000 0 0x30000 48\n3 89 0x20000 0 0x10000 0\n"
+
+    def test_empty_scatter(self):
+        raw = ('{"fn":"XMemMapPhysicalPagesScatter","seq":6,"frame":0,'
+               '"n":0,"addresses":[],"pages":[]}\n')
+        for trace, rows, count in (("", "", 0), (raw, "6 0\n", 1)):
+            with self.subTest(calls=count):
+                result = run_scatter(trace, rows)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"trace: {count} scatter calls ({count} boot, 0 world); "
+                              "0 non-zero entries, 0 zero/unmap entries", result.stdout)
+                self.assertIn(f"parity: {count} applied scatter calls", result.stdout)
+
+    def test_exact_match_in_trace_order(self):
+        result = run_scatter(self.raw, self.rows)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        counts = "2 scatter calls (1 boot, 1 world); 2 non-zero entries, 3 zero/unmap entries"
+        self.assertIn(f"trace: {counts}\nreplay: {counts}", result.stdout)
+        self.assertIn("parity: 2 applied scatter calls", result.stdout)
+
+    def test_first_mismatch_per_call_with_identical_counts(self):
+        result = run_scatter(
+            self.raw, "9 0 0x30000 32 0x30000 48 0x10000 0\n3 89 0x10000 0 0x20000 0\n",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("scatter call 1 (seq=9 frame=0), entry 2: "
+                      "expected VA=0x10000 trace-page=0; actual VA=0x30000 trace-page=48",
+                      result.stdout)
+        self.assertIn("scatter call 2 (seq=3 frame=89), entry 1: "
+                      "expected VA=0x20000 trace-page=0; actual VA=0x10000 trace-page=0",
+                      result.stdout)
+        self.assertNotIn("entry 3:", result.stdout)
+
+    def test_reordered_calls_fail(self):
+        first, second = self.rows.splitlines()
+        result = run_scatter(self.raw, f"{second}\n{first}\n")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("scatter call 1: expected seq=9 frame=0; actual seq=3 frame=89",
+                      result.stdout)
+
+    def test_truncated_call_reports_first_missing_entry(self):
+        result = run_scatter(self.raw, self.rows.rsplit(" 0x10000 0", 1)[0] + "\n")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("scatter call 2 (seq=3 frame=89), entry 2: "
+                      "expected VA=0x10000 trace-page=0; actual <missing>", result.stdout)
+
+    def test_missing_call_reports_first_missing_entry(self):
+        result = run_scatter(self.raw, self.rows.splitlines()[0] + "\n")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("scatter call 2: expected seq=3 frame=89; actual <missing>", result.stdout)
+        self.assertIn("scatter call 2 (seq=3 frame=89), entry 1: "
+                      "expected VA=0x20000 trace-page=0; actual <missing>", result.stdout)
+
+    def test_truncated_source_array_is_rejected(self):
+        result = run_scatter(self.raw.replace('"pages":null', '"pages":[0]'), self.rows)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("trace line 3: scatter seq=3: n must match the page array length",
+                      result.stderr)
 
 
 if __name__ == "__main__":

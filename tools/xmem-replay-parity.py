@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Check applied one-page replay maps against a raw XMem JSONL trace."""
+"""Check applied one-page or scatter replay maps against a raw XMem JSONL trace."""
 
 import argparse
 import json
 import sys
 from collections import Counter
+from itertools import zip_longest
+
+
+SCATTER_FUNCTIONS = (
+    "XMemMapPhysicalPagesScatter",
+    "XMemScatterEmbeddedGPUMemory",
+    "XMemSetDescriptorUpdateScatterInfo",
+)
+SCATTER_HEADER = "applied scatter map transcript (seq frame [VA trace-page]...):"
 
 
 def number(value):
@@ -93,12 +102,116 @@ def check(expected, actual, output):
     return False
 
 
+def scatter_trace_calls(source):
+    calls = []
+    for line_number, line in enumerate(source, 1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+            if not isinstance(record, dict) or record.get("fn") not in SCATTER_FUNCTIONS:
+                continue
+            seq, frame, count = (number(record[key]) for key in ("seq", "frame", "n"))
+            addresses = record.get("addresses", record.get("address"))
+            pages = record["pages"]
+            if not isinstance(addresses, list) or len(addresses) != count:
+                raise ValueError(f"scatter seq={seq}: n must match the address array length")
+            if pages is None:
+                pages = [0] * count
+            if not isinstance(pages, list) or len(pages) != count:
+                raise ValueError(f"scatter seq={seq}: n must match the page array length")
+            entries = [(number(address), 0 if page is None else number(page))
+                       for address, page in zip(addresses, pages)]
+            calls.append((seq, frame, entries))
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"trace line {line_number}: {error}") from error
+    return calls
+
+
+def scatter_transcript_calls(source):
+    calls = []
+    in_transcript = False
+    for line_number, line in enumerate(source, 1):
+        text = line.strip()
+        if text == SCATTER_HEADER:
+            in_transcript = True
+            continue
+        if not in_transcript or not text:
+            continue
+        fields = text.split()
+        if len(fields) < 2 or len(fields) % 2:
+            raise ValueError(f"transcript line {line_number}: expected seq frame [VA trace-page]...")
+        try:
+            seq, frame, *pairs = map(number, fields)
+            calls.append((seq, frame, list(zip(pairs[::2], pairs[1::2]))))
+        except ValueError as error:
+            raise ValueError(f"transcript line {line_number}: {error}") from error
+    if not in_transcript:
+        raise ValueError("transcript is missing the applied scatter map section")
+    return calls
+
+
+def describe_scatter_counts(calls):
+    boot = sum(frame == 0 for _, frame, _ in calls)
+    nonzero = sum(page != 0 for _, _, entries in calls for _, page in entries)
+    zero = sum(len(entries) for _, _, entries in calls) - nonzero
+    return (f"{len(calls)} scatter calls ({boot} boot, {len(calls) - boot} world); "
+            f"{nonzero} non-zero entries, {zero} zero/unmap entries")
+
+
+def describe_scatter_call(call):
+    seq, frame, _ = call
+    return f"seq={seq} frame={frame}"
+
+
+def describe_scatter_entry(entry, absent):
+    if entry is None:
+        return absent
+    address, page = entry
+    return f"VA=0x{address:x} trace-page={page}"
+
+
+def check_scatter(expected, actual, output):
+    print(f"trace: {describe_scatter_counts(expected)}", file=output)
+    print(f"replay: {describe_scatter_counts(actual)}", file=output)
+    if expected == actual:
+        print(f"parity: {len(expected)} applied scatter calls", file=output)
+        return True
+    for call_index, (left, right) in enumerate(zip_longest(expected, actual), 1):
+        if left == right:
+            continue
+        call = f"scatter call {call_index}"
+        left_id = describe_scatter_call(left) if left is not None else "<end>"
+        right_id = describe_scatter_call(right) if right is not None else "<missing>"
+        if left_id != right_id:
+            print(f"{call}: expected {left_id}; actual {right_id}", file=output)
+        left_entries = left[2] if left is not None else ()
+        right_entries = right[2] if right is not None else ()
+        entries = zip_longest(left_entries, right_entries)
+        for entry_index, (left_entry, right_entry) in enumerate(entries, 1):
+            if left_entry != right_entry:
+                where = left_id if left is not None else right_id
+                print(f"{call} ({where}), entry {entry_index}: "
+                      f"expected {describe_scatter_entry(left_entry, '<end>')}; "
+                      f"actual {describe_scatter_entry(right_entry, '<missing>')}", file=output)
+                break
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", help="raw XMem JSONL trace")
-    parser.add_argument("transcript", help="replay --transcript output")
+    parser.add_argument("transcript", help="one-page replay --transcript output, or a scatter transcript")
+    parser.add_argument("--scatter", action="store_true",
+                        help="check the applied scatter map transcript instead")
     args = parser.parse_args()
     try:
+        if args.scatter:
+            with open(args.trace, encoding="utf-8") as source:
+                expected = scatter_trace_calls(source)
+            with open(args.transcript, encoding="utf-8") as source:
+                actual = scatter_transcript_calls(source)
+            return 0 if check_scatter(expected, actual, sys.stdout) else 1
         with open(args.trace, encoding="utf-8") as source:
             expected = trace_rows(source)
         with open(args.transcript, encoding="utf-8") as source:
