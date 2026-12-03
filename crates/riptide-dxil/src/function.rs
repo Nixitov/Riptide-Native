@@ -39,6 +39,17 @@ const FUNC_VSELECT: u64 = 29;
 const FUNC_CALL: u64 = 34;
 const FUNC_GEP: u64 = 43;
 const FUNC_STORE: u64 = 44;
+// New-style cast instructions: the record code is the cast opcode and the
+// operands are [value, to_type]. Code 34 collides with the existing FUNC_CALL
+// and is intentionally not handled here.
+const FUNC_TRUNC: u64 = 30;
+const FUNC_ZEXT: u64 = 31;
+const FUNC_SEXT: u64 = 32;
+const FUNC_FPTRUNC: u64 = 33;
+const FUNC_FPTOUI: u64 = 35;
+const FUNC_FPTOSI: u64 = 36;
+const FUNC_UITOFP: u64 = 37;
+const FUNC_SITOFP: u64 = 38;
 
 /// One operand: an absolute value ID plus the type the record declared for it
 /// when it was a forward reference.
@@ -349,6 +360,23 @@ fn decode(
             let value = cursor.value()?;
             let to = TyId(cursor.next()? as u32);
             let op = cursor.next()? as u8;
+            Op::Cast { op, value, to }
+        }
+        FUNC_TRUNC | FUNC_ZEXT | FUNC_SEXT | FUNC_FPTRUNC | FUNC_FPTOUI | FUNC_FPTOSI
+        | FUNC_UITOFP | FUNC_SITOFP => {
+            let value = cursor.value()?;
+            let to = TyId(cursor.next()? as u32);
+            let op = match code {
+                FUNC_TRUNC => 0,
+                FUNC_ZEXT => 1,
+                FUNC_SEXT => 2,
+                FUNC_FPTOUI => 3,
+                FUNC_FPTOSI => 4,
+                FUNC_UITOFP => 5,
+                FUNC_SITOFP => 6,
+                FUNC_FPTRUNC => 7,
+                _ => unreachable!("cast code checked above"),
+            };
             Op::Cast { op, value, to }
         }
         FUNC_CMP2 | FUNC_CMP_OLD => {
@@ -774,6 +802,34 @@ mod tests {
         }
         assert_eq!(body.blocks[0].body, vec![0]);
         assert_eq!(body.blocks[0].term, Some(Term::Ret(None)));
+    }
+
+    #[test]
+    fn decodes_a_new_style_sitofp_cast() {
+        // Code 38 (SIToFP) carries [value, to_type]; the cast opcode is the
+        // record code, not a trailing operand. The instruction is at value ID
+        // 1 so the operand is a backward reference (no declared type).
+        let module_values = vec![TyId(1)];
+        let block = Block {
+            id: FUNCTION_BLOCK,
+            records: vec![
+                record(FUNC_DECLAREBLOCKS, vec![value(1)]),
+                record(FUNC_SITOFP, vec![value(1), value(2)]),
+                record(FUNC_RET, vec![]),
+            ],
+            children: Vec::new(),
+        };
+        let mut table = types();
+        let body = FunctionBody::parse(&block, &module_values, 1, &mut table).expect("body");
+        match &body.insts[0].op {
+            Op::Cast { op, value, to } => {
+                assert_eq!(*op, 6, "SIToFP maps to cast opcode 6");
+                assert_eq!(value.id, 0);
+                assert_eq!(*to, TyId(2));
+            }
+            other => panic!("expected sitofp, got {other:?}"),
+        }
+        assert_eq!(body.insts[0].value, Some(1));
     }
 
     #[test]
