@@ -3,6 +3,11 @@ name: CI
 on:
   push:
     branches: [master]
+    # The Dashboard job commits only these generated files; running the full suite on
+    # that bot commit doubles CI for every push and tests nothing new.
+    paths-ignore:
+      - README.md
+      - docs/status.svg
   pull_request:
 
 permissions:
