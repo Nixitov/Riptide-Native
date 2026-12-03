@@ -264,6 +264,15 @@ pub struct Report {
     pub windows: BTreeMap<String, WindowReport>,
 }
 
+/// One successfully applied contiguous one-page map, in replay order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppliedMap {
+    pub seq: u64,
+    pub frame: u64,
+    pub address: u64,
+    pub trace_page: u64,
+}
+
 #[derive(Default)]
 struct EventCounts {
     single_page_maps: usize,
@@ -283,6 +292,8 @@ pub struct Replay {
     // VirtualFree with size zero needs reservation boundaries, not page states.
     regions: BTreeMap<u64, u64>,
     report: Report,
+    transcript_enabled: bool,
+    transcript: Vec<AppliedMap>,
 }
 
 impl Replay {
@@ -293,7 +304,20 @@ impl Replay {
             single_pages: HashSet::new(),
             regions: BTreeMap::new(),
             report: Report::default(),
+            transcript_enabled: false,
+            transcript: Vec::new(),
         }
+    }
+
+    /// Enable recording of successful contiguous one-page maps.
+    pub fn with_transcript(mut self) -> Self {
+        self.transcript_enabled = true;
+        self
+    }
+
+    /// Successful one-page maps in trace order; empty unless enabled.
+    pub fn transcript(&self) -> &[AppliedMap] {
+        &self.transcript
     }
 
     /// Add named views of the same replay. Windows affect reporting only, not
@@ -360,7 +384,7 @@ impl Replay {
         })?;
         count_call(&mut self.report.calls, function);
         let mut event = EventCounts::default();
-        let result = self.apply(call, &mut event);
+        let result = self.apply(call, &mut event, seq, frame);
         let usage = self.space.usage();
         self.report.live_physical_pages = usage.physical_pages.in_use;
         self.report.aliases = usage.alias_pages.in_use;
@@ -398,7 +422,13 @@ impl Replay {
             .map(|window| &mut window.counts)
     }
 
-    fn apply(&mut self, call: Call, event: &mut EventCounts) -> Result<(), OperationError> {
+    fn apply(
+        &mut self,
+        call: Call,
+        event: &mut EventCounts,
+        seq: u64,
+        frame: u64,
+    ) -> Result<(), OperationError> {
         match call {
             Call::VirtualAlloc { at, size, kind } => self.virtual_alloc(at, size, kind)?,
             Call::VirtualFree {
@@ -431,6 +461,14 @@ impl Replay {
                     event.single_page_maps = 1;
                     event.aliases_created = self.map_one(address, *page)?;
                     event.first_mapped_pages = u64::from(self.single_pages.insert(*page));
+                    if self.transcript_enabled {
+                        self.transcript.push(AppliedMap {
+                            seq,
+                            frame,
+                            address,
+                            trace_page: *page,
+                        });
+                    }
                 } else {
                     self.space.map(address, &self.translate(&pages)?)?;
                 }

@@ -10,7 +10,7 @@ use riptide_mem::MemoryBudget;
 use riptide_mem::replay::{Mode, Replay, Window};
 
 const USAGE: &str = "usage: replay_xmem [--continue-on-error] [--budget low-memory] \
-                     [--window name=a..=b]... <events-file>";
+                     [--window name=a..=b]... [--transcript] <events-file>";
 const WINDOW_FORMAT: &str = "--window requires name=a..=b with unsigned decimal frame numbers";
 
 fn parse_window(value: &str) -> Result<Window, &'static str> {
@@ -32,6 +32,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut mode = Mode::Strict;
     let mut budget = MemoryBudget::default_profile();
     let mut windows = Vec::new();
+    let mut transcript = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
@@ -39,6 +40,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Ok(());
             }
             Some("--continue-on-error") => mode = Mode::Continue,
+            Some("--transcript") => transcript = true,
             Some("--budget") => match args.next().as_deref().and_then(|value| value.to_str()) {
                 Some("low-memory") => budget = MemoryBudget::low_memory(),
                 _ => return Err(USAGE.into()),
@@ -55,6 +57,9 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let path = path.ok_or(USAGE)?;
     let mut replay = Replay::with_windows(budget, windows)?;
+    if transcript {
+        replay = replay.with_transcript();
+    }
     replay.run(BufReader::new(File::open(path)?), mode)?;
     let report = replay.report();
     println!(
@@ -103,6 +108,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         for (function, count) in &counts.calls {
             println!("{:<39} {count:>5}", format!("calls.{function}"));
+        }
+    }
+    if transcript {
+        println!("applied one-page map transcript (seq frame VA trace-page):");
+        for map in replay.transcript() {
+            println!(
+                "{} {} {:#x} {}",
+                map.seq, map.frame, map.address, map.trace_page
+            );
         }
     }
     Ok(())
