@@ -190,3 +190,59 @@ fn volume_sw_4kb_s_offsets_match_mesa_addrlib() {
     }
     assert!(golden.next().is_none());
 }
+
+#[test]
+fn volume_detile_matches_mesa_offsets_with_padded_pitches() {
+    let desc = Desc {
+        dimension: Dimension::Tex3d,
+        width: 11,
+        height: 9,
+        depth: 13,
+        mips: 4,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::SW_4KB_S,
+    };
+    let layout = Layout::new(&desc).unwrap();
+    let mut tiled = vec![0x5a; layout.size() as usize];
+    let mut golden = MESA_OFFSETS.iter().copied();
+    let mut expected_mips = Vec::new();
+
+    for mip in 0..desc.mips {
+        let width = (desc.width >> mip).max(1) as usize;
+        let height = (desc.height >> mip).max(1) as usize;
+        let depth = (desc.depth >> mip).max(1) as usize;
+        let row_pitch = width * 4 + 3;
+        let depth_pitch = row_pitch * height + 5;
+        let expected = {
+            let mut expected = vec![0xcc; depth_pitch * depth + 7];
+
+            for z in 0..depth {
+                for y in 0..height {
+                    for x in 0..width {
+                        let offset = golden.next().unwrap() as usize;
+                        let value = ((mip as usize * 97 + z * 19 + y * 7 + x) & 0xff) as u8;
+                        for byte in 0..4 {
+                            let tag = value.wrapping_add(byte as u8);
+                            tiled[offset + byte] = tag;
+                            let linear_offset = z * depth_pitch + y * row_pitch + x * 4 + byte;
+                            expected[linear_offset] = tag;
+                        }
+                    }
+                }
+            }
+            expected
+        };
+        expected_mips.push((mip, row_pitch, depth_pitch, expected));
+    }
+    assert!(golden.next().is_none());
+
+    for (mip, row_pitch, depth_pitch, expected) in expected_mips {
+        let mut linear = vec![0xcc; expected.len()];
+        layout
+            .detile(&tiled, mip, 0, &mut linear, row_pitch, depth_pitch)
+            .unwrap();
+        assert_eq!(linear, expected, "mip {mip}");
+    }
+}
