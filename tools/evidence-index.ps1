@@ -11,10 +11,10 @@ A `title:` field in the leading metadata block (key: value lines before the
 first ATX heading and outside any fence) is preferred over the first ATX heading,
 which is preferred over the file name.
 
-Command fences use three or more backticks, up to three leading spaces, and
-either no label or one of sh, powershell, and text (case-insensitive).
-Use the first physical line of the first matching fence, with whitespace
-trimmed. A blank or absent line is shown as "no command" and is not an error.
+An explicit `command:` metadata line always wins. Otherwise use the first
+physical line of the first shell fence (sh, bash, pwsh, powershell, console, or
+unlabeled), with whitespace trimmed. A `text` fence is never a command. A blank
+or absent command is shown as "no command" and is not an error.
 An undated file goes in the Missing dates summary and causes exit 1 in either
 mode. Only the generated index is written, as UTF-8 without BOM with LF endings.
 
@@ -70,6 +70,7 @@ foreach ($relative in $paths) {
     $metaTitle = ''
     $heading = ''
     $command = $null
+    $commandHeader = ''
     $closingFence = ''
     $seenHeading = $false
     foreach ($line in [System.IO.File]::ReadLines($file)) {
@@ -87,8 +88,11 @@ foreach ($relative in $paths) {
             # A backtick fence cannot have backticks in its info string.
             if ($fence[0] -eq [char]0x60 -and $label.Contains('`')) { continue }
             $closingFence = '^ {0,3}' + $fence[0] + '{' + $fence.Length + ',}[ \t]*$'
-            $takeCommand = ($null -eq $command -and $fence[0] -eq [char]0x60 -and
-                $label -in @('', 'sh', 'powershell', 'text'))
+            $takeCommand = (-not $commandHeader -and $null -eq $command -and
+                $fence[0] -eq [char]0x60 -and
+                $label -in @('', 'sh', 'bash', 'pwsh', 'powershell', 'console'))
+        } elseif (-not $seenHeading -and $line -cmatch '^command:[ \t]+(.+)$') {
+            if (-not $commandHeader) { $commandHeader = $Matches[1].Trim() }
         } elseif (-not $seenHeading -and $line -cmatch '^title:[ \t]+(.+)$') {
             if (-not $metaTitle) { $metaTitle = $Matches[1].Trim() }
         } elseif (-not $heading -and $line -cmatch '^ {0,3}#{1,6}[ \t]+(.+)$') {
@@ -97,6 +101,7 @@ foreach ($relative in $paths) {
         }
         if ($heading -and $null -ne $command) { break }
     }
+    if ($commandHeader) { $command = $commandHeader }
 
     $date = [regex]::Match($relative, $datePattern).Value
     if (-not $date) { $date = [regex]::Match($heading, $datePattern).Value }

@@ -116,7 +116,7 @@ run-redact
     $expected = @'
 ## 2026-12-03
 
-- [Heading date 2026-12-03 (\<reference-translator\>)](heading.md): `echo <reference-translator>`
+- [Heading date 2026-12-03 (\<reference-translator\>)](heading.md): no command
 
 ## 2026-12-02
 
@@ -160,6 +160,47 @@ run-redact
     if ([System.IO.File]::ReadAllText($titleRedactFixture) -cne $titleRedactText) {
         throw 'title-redact evidence file changed.'
     }
+
+    # Explicit command wins over a leading text tree and a later shell fence.
+    $commandTreeFixture = Join-Path $root 'command-tree-2026-12-04.md'
+    $commandTreeText = @'
+command: cargo test -p riptide-pack
+
+# Command tree 2026-12-04
+
+~~~text
+/reference-root/tree-only/
+~~~
+
+```sh
+echo fallback
+```
+'@
+    [System.IO.File]::WriteAllText($commandTreeFixture, $commandTreeText)
+
+    # A text-only file has no command.
+    $textOnlyFixture = Join-Path $root 'text-only-2026-12-04.md'
+    $textOnlyText = @'
+# Text only 2026-12-04
+
+~~~text
+/reference-root/tree-only/
+~~~
+'@
+    [System.IO.File]::WriteAllText($textOnlyFixture, $textOnlyText)
+
+    Assert-Run 0 'INDEX.md'
+    $first = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($index))
+    if (-not $first.Contains('[Command tree 2026-12-04](command-tree-2026-12-04.md): `cargo test -p riptide-pack`')) {
+        throw "command-tree fixture: explicit command must win. Index: $first"
+    }
+    if (-not $first.Contains('[Text only 2026-12-04](text-only-2026-12-04.md): no command')) {
+        throw "text-only fixture: text must not become a command. Index: $first"
+    }
+    if (-not $first.Contains('[Explicit title](title-present.md): `some-tool`')) {
+        throw "title-present fixture: explicit command must win. Index: $first"
+    }
+    $firstBytes = [System.IO.File]::ReadAllBytes($index)
 
     Assert-Run 0 'INDEX.md'
     if ([Convert]::ToBase64String($firstBytes) -cne [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($index))) {
