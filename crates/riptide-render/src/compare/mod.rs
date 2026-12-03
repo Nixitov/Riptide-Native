@@ -48,9 +48,9 @@ pub struct RgbaImage {
     pub data: Vec<u8>,
 }
 
-/// Build a visual difference. Changed pixels use the absolute RGB difference
-/// amplified by four (saturating), with alpha forced to 255; unchanged pixels
-/// retain their original RGBA value. Thus highlights are exactly differing pixels.
+/// Build a visual difference mask. Changed pixels use the absolute RGB difference
+/// amplified by four (saturating); unchanged pixels retain their source RGB.
+/// Every output pixel has alpha 255. Thus highlights are exactly differing pixels.
 pub fn diff_image(a: Image<'_>, b: Image<'_>) -> Result<RgbaImage, CompareError> {
     compare(a, b)?;
     let row = a

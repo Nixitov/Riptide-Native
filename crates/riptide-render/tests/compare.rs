@@ -161,7 +161,7 @@ fn diff_image_highlights_changed_pixels_and_writes_png() {
 }
 
 #[test]
-fn identical_diff_keeps_source_pixels() {
+fn identical_diff_keeps_source_rgb_with_opaque_alpha() {
     let a = [4, 5, 6, 7];
     let diff = diff_image(
         Image {
