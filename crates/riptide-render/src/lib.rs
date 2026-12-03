@@ -4,6 +4,7 @@ pub mod barrier;
 pub mod compare;
 pub mod indirect;
 pub mod indirect_exec;
+pub mod pipeline_source;
 pub mod present_stats;
 pub mod presentx;
 pub mod pso;

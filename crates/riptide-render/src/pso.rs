@@ -126,9 +126,26 @@ pub fn build_and_create<D: PipelineDevice>(
     root_desc: &RootSignatureDesc<'_>,
     kind: PipelineKind<'_>,
 ) -> CreatePipelineResult<D> {
+    build_and_create_with(device, keys, root_desc, kind, |key| {
+        pack.resolve(*key).map_err(PsoError::PackMiss)
+    })
+}
+
+pub(crate) fn build_and_create_with<D, B, E>(
+    device: &mut D,
+    keys: &[PipelineKey],
+    root_desc: &RootSignatureDesc<'_>,
+    kind: PipelineKind<'_>,
+    mut resolve: impl FnMut(&PipelineKey) -> Result<B, E>,
+) -> Result<CreatedPipeline<D::RootSignature, D::Pipeline>, E>
+where
+    D: PipelineDevice,
+    B: AsRef<[u8]>,
+    E: From<PsoError<D::Error>>,
+{
     let (mut vs, mut ps, mut ms, mut cs) = (None, None, None, None);
-    for &key in keys {
-        let blob = pack.resolve(key)?;
+    for key in keys {
+        let blob = resolve(key)?;
         let slot = match key.stage {
             Stage::Vs => &mut vs,
             Stage::Ps => &mut ps,
@@ -138,37 +155,40 @@ pub fn build_and_create<D: PipelineDevice>(
                 return Err(PsoError::UnsupportedStage {
                     stage: key.stage,
                     key: key.hash,
-                });
+                }
+                .into());
             }
         };
-        if blob.is_empty() {
+        if blob.as_ref().is_empty() {
             return Err(PsoError::EmptyBytecode {
                 stage: key.stage,
                 key: key.hash,
-            });
+            }
+            .into());
         }
         if slot.replace(blob).is_some() {
             return Err(PsoError::DuplicateStage {
                 stage: key.stage,
                 key: key.hash,
-            });
+            }
+            .into());
         }
     }
 
     if cs.is_some() && (vs.is_some() || ps.is_some() || ms.is_some()) {
-        return Err(PsoError::MixedStages);
+        return Err(PsoError::MixedStages.into());
     }
     let (root_signature, pipeline) = match kind {
         PipelineKind::Graphics(state) => {
             if vs.is_none() && ms.is_none() {
-                return Err(PsoError::MissingVertexOrMesh);
+                return Err(PsoError::MissingVertexOrMesh.into());
             }
             if ms.is_some() {
                 if vs.is_some() {
-                    return Err(PsoError::VertexAndMesh);
+                    return Err(PsoError::VertexAndMesh.into());
                 }
                 if !state.input_layout.is_empty() {
-                    return Err(PsoError::MeshInputLayout);
+                    return Err(PsoError::MeshInputLayout.into());
                 }
             }
             let mut rtv_formats = [Format::UNKNOWN; MAX_RENDER_TARGETS];
@@ -183,9 +203,9 @@ pub fn build_and_create<D: PipelineDevice>(
             let pipeline = device
                 .create_graphics_pipeline(&GraphicsPipelineDesc {
                     root_signature: &root_signature,
-                    vs,
-                    ps,
-                    ms,
+                    vs: vs.as_ref().map(AsRef::as_ref),
+                    ps: ps.as_ref().map(AsRef::as_ref),
+                    ms: ms.as_ref().map(AsRef::as_ref),
                     input_layout: state.input_layout,
                     blend_state: state.blend_state,
                     sample_mask: state.sample_mask,
@@ -210,7 +230,7 @@ pub fn build_and_create<D: PipelineDevice>(
             let pipeline = device
                 .create_compute_pipeline(&ComputePipelineDesc {
                     root_signature: &root_signature,
-                    cs,
+                    cs: cs.as_ref(),
                     node_mask: state.node_mask,
                     flags: state.flags,
                 })

@@ -1,6 +1,9 @@
 use std::convert::Infallible;
 
-use riptide_pack::{Pack, PackBuilder, PackMiss, PipelineKey, Stage};
+use riptide_pack::{Pack, PackBuilder, PackMiss, PackReader, PipelineKey, Stage};
+use riptide_render::pipeline_source::{
+    PackSource, PipelineSource, SourceError, SourcePsoError, build_and_create_from_source,
+};
 use riptide_render::pso::*;
 
 #[derive(Debug, PartialEq)]
@@ -286,6 +289,177 @@ fn creates_compute_with_the_pack_blob_and_compute_state() {
                 cs: b"DXIL\x03".to_vec(),
             },
         ]
+    );
+}
+
+#[test]
+fn source_builds_hash_each_entry_once() {
+    let (bytes, [cs, vs]) = pack_bytes([(Stage::Cs, b"compute"), (Stage::Vs, b"vertex")]);
+    let mut reader = PackReader::open(bytes).unwrap();
+    assert_eq!(reader.blob_hashes(), 0);
+    let root = RootSignatureDesc::default();
+    let graphics = GraphicsState::default();
+    let mut device = FakeDevice {
+        expected_root_signature: Some(&root),
+        expected_graphics: Some(GraphicsPipelineDesc {
+            vs: Some(b"vertex"),
+            ..default_graphics_desc()
+        }),
+        expected_compute: Some(ComputePipelineDesc {
+            root_signature: &77,
+            cs: b"compute",
+            node_mask: 0,
+            flags: 0,
+        }),
+        ..FakeDevice::default()
+    };
+
+    let mut source = PackSource::new(&mut reader);
+    for _ in 0..10 {
+        for (key, kind, pipeline) in [
+            (cs, PipelineKind::Compute(ComputeState::default()), 121),
+            (vs, PipelineKind::Graphics(&graphics), 120),
+        ] {
+            assert_eq!(
+                build_and_create_from_source(&mut device, &mut source, &[key], &root, kind),
+                Ok(CreatedPipeline {
+                    pipeline,
+                    root_signature: 77,
+                })
+            );
+        }
+    }
+
+    assert_eq!(reader.blob_hashes(), 2);
+    assert_eq!(reader.coverage().get(Stage::Cs).hits, 10);
+    assert_eq!(reader.coverage().get(Stage::Vs).hits, 10);
+    println!(
+        "builds=20 blob_hashes={} entries={}",
+        reader.blob_hashes(),
+        reader.entries().count()
+    );
+}
+
+#[test]
+fn source_passes_both_graphics_stages_to_the_device() {
+    let (bytes, keys) = pack_bytes([(Stage::Ps, b"pixel"), (Stage::Vs, b"vertex")]);
+    let mut reader = PackReader::open(bytes).unwrap();
+    let mut device = FakeDevice {
+        expected_graphics: Some(GraphicsPipelineDesc {
+            vs: Some(b"vertex"),
+            ps: Some(b"pixel"),
+            ..default_graphics_desc()
+        }),
+        ..FakeDevice::default()
+    };
+
+    let created = build_and_create_from_source(
+        &mut device,
+        &mut PackSource::new(&mut reader),
+        &keys,
+        &RootSignatureDesc::default(),
+        PipelineKind::Graphics(&GraphicsState::default()),
+    )
+    .unwrap();
+    assert_eq!(created.pipeline, 120);
+}
+
+#[test]
+fn source_names_misses_and_stage_mismatches_before_creation() {
+    let (bytes, [cs, vs]) = pack_bytes([(Stage::Cs, b"compute"), (Stage::Vs, b"vertex")]);
+    let mut reader = PackReader::open(bytes).unwrap();
+    let mut source = PackSource::new(&mut reader);
+    let mut device = FakeDevice::default();
+    let root = RootSignatureDesc::default();
+    let graphics = GraphicsState::default();
+
+    assert_eq!(
+        source.resolve(&cs, Stage::Ps),
+        Err(SourceError::StageMismatch {
+            key: cs.hash,
+            requested: Stage::Ps,
+            actual: Stage::Cs,
+        })
+    );
+    let wrong_stage = PipelineKey {
+        stage: Stage::Ps,
+        hash: cs.hash,
+    };
+    let missing = PipelineKey::derive(Stage::Ps, b"absent", b"");
+    for (key, error) in [
+        (
+            wrong_stage,
+            SourceError::StageMismatch {
+                key: cs.hash,
+                requested: Stage::Ps,
+                actual: Stage::Cs,
+            },
+        ),
+        (
+            missing,
+            SourceError::Miss(PackMiss {
+                key: missing.hash,
+                stage: missing.stage,
+            }),
+        ),
+    ] {
+        assert_eq!(
+            build_and_create_from_source(
+                &mut device,
+                &mut source,
+                &[vs, key],
+                &root,
+                PipelineKind::Graphics(&graphics),
+            ),
+            Err(SourcePsoError::Source(error))
+        );
+    }
+    assert!(device.creates.is_empty());
+    assert_eq!(reader.blob_hashes(), 1); // Only the valid VS was hashed.
+}
+
+#[test]
+fn source_names_a_corrupt_blob_without_rejecting_the_other_entry() {
+    let (mut bytes, [cs, vs]) = pack_bytes([(Stage::Cs, b"compute"), (Stage::Vs, b"vertex")]);
+    let (entry, blob) = Pack::parse(&bytes)
+        .unwrap()
+        .entries()
+        .enumerate()
+        .find(|(_, blob)| blob.key == cs)
+        .unwrap();
+    bytes[blob.blob_range.start] ^= 1;
+    let mut reader = PackReader::open(bytes).unwrap();
+    assert_eq!(reader.blob_hashes(), 0);
+    let mut source = PackSource::new(&mut reader);
+    let mut device = FakeDevice::default();
+    let root = RootSignatureDesc::default();
+    let graphics = GraphicsState::default();
+
+    assert_eq!(
+        build_and_create_from_source(
+            &mut device,
+            &mut source,
+            &[cs],
+            &root,
+            PipelineKind::Compute(ComputeState::default()),
+        ),
+        Err(SourcePsoError::Source(SourceError::BlobHashMismatch {
+            key: cs,
+            entry,
+        }))
+    );
+    assert!(device.creates.is_empty());
+    assert_eq!(
+        build_and_create_from_source(
+            &mut device,
+            &mut source,
+            &[vs],
+            &root,
+            PipelineKind::Graphics(&graphics),
+        )
+        .unwrap()
+        .pipeline,
+        120
     );
 }
 
