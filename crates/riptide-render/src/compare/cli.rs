@@ -111,6 +111,7 @@ where
             _ => return Err(USAGE.into()),
         }
     }
+    validate_output_paths(&a, &b, json_path.as_deref(), diff_path.as_deref())?;
     let (width, height, data_a, data_b, pitch_a, pitch_b) = if png_input {
         if width.is_some() || height.is_some() || pitch.is_some() || pitch_b.is_some() {
             return Err(USAGE.into());
@@ -183,6 +184,59 @@ where
         write_png(&image, file).map_err(|e| e.to_string())?;
     }
     Ok(code)
+}
+
+fn validate_output_paths(
+    input_a: &Path,
+    input_b: &Path,
+    json_path: Option<&Path>,
+    diff_path: Option<&Path>,
+) -> Result<(), CliError> {
+    let inputs = [
+        canonical_output_path(input_a)?,
+        canonical_output_path(input_b)?,
+    ];
+    for output in [json_path, diff_path].into_iter().flatten() {
+        let canonical_output = canonical_output_path(output)?;
+        if inputs.contains(&canonical_output) {
+            return Err(format!(
+                "output path {} collides with an input path",
+                output.display()
+            )
+            .into());
+        }
+    }
+    if let (Some(json), Some(diff)) = (json_path, diff_path)
+        && canonical_output_path(json)? == canonical_output_path(diff)?
+    {
+        return Err(format!(
+            "output paths {} and {} collide",
+            json.display(),
+            diff.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn canonical_output_path(path: &Path) -> Result<PathBuf, CliError> {
+    let path: PathBuf = path.components().collect();
+    match fs::canonicalize(&path) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| format!("{}: output path has no file name", path.display()))?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let parent =
+                fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            Ok(parent.join(file_name))
+        }
+        Err(error) => Err(format!("{}: {error}", path.display()).into()),
+    }
 }
 
 fn write_json(

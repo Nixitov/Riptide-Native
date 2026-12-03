@@ -140,6 +140,72 @@ fn raw_frames_report_one_line_and_use_the_requested_exit_codes() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn output_path_collisions_are_rejected_without_changing_inputs_or_outputs() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("frame-compare-collisions-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.raw");
+    let b = dir.join("b.raw");
+    let json = dir.join("out.json");
+    let diff = dir.join("out.png");
+    let input_a = [0, 0, 0, 0, 10, 10, 10, 10];
+    let input_b = [0, 0, 0, 0, 200, 200, 200, 200];
+    fs::write(&a, input_a).unwrap();
+    fs::write(&b, input_b).unwrap();
+
+    let run = |json_path: Option<&str>, diff_path: Option<&str>| {
+        let mut args: Vec<OsString> = vec![a.as_os_str().into(), b.as_os_str().into()];
+        args.extend(["--width", "1", "--height", "2", "--pitch", "4"].map(OsString::from));
+        if let Some(path) = json_path {
+            args.extend([OsString::from("--json"), OsString::from(path)]);
+        }
+        if let Some(path) = diff_path {
+            args.extend([OsString::from("--diff"), OsString::from(path)]);
+        }
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_cli(args, &mut stdout, &mut stderr);
+        (code, stdout, stderr)
+    };
+    let alias_a = format!("{}/./a.raw", dir.display());
+    let alias_b = format!("{}/b.raw/", dir.display());
+    let alias_json = format!("{}/out//./result.json", dir.display());
+    let alias_json_again = format!("{}/out/result.json", dir.display());
+    let json_with_trailing_slash = format!("{}/a.raw/", dir.display());
+    for (json_path, diff_path, expected) in [
+        (Some(alias_a.as_str()), None, "collides with an input"),
+        (None, Some(alias_b.as_str()), "collides with an input"),
+        (
+            Some(alias_json.as_str()),
+            Some(alias_json_again.as_str()),
+            "collide",
+        ),
+        (
+            Some(json_with_trailing_slash.as_str()),
+            None,
+            "collides with an input",
+        ),
+    ] {
+        let (code, stdout, stderr) = run(json_path, diff_path);
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stdout.is_empty());
+        assert!(stderr.contains(expected), "{stderr}");
+        assert_eq!(fs::read(&a).unwrap(), input_a);
+        assert_eq!(fs::read(&b).unwrap(), input_b);
+        assert!(!json.exists());
+        assert!(!diff.exists());
+    }
+    let (code, _, stderr) = run(Some(json.to_str().unwrap()), Some(diff.to_str().unwrap()));
+    assert_eq!(code, 1, "{}", String::from_utf8_lossy(&stderr));
+    assert!(json.exists());
+    assert!(diff.exists());
+    assert_eq!(fs::read(&a).unwrap(), input_a);
+    assert_eq!(fs::read(&b).unwrap(), input_b);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn assert_summary(result: (i32, Vec<u8>, Vec<u8>), code: i32, summary: &str) {
     let (got_code, stdout, stderr) = result;
     assert_eq!(
