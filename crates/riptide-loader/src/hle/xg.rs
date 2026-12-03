@@ -248,7 +248,8 @@ fn mip_out(desc: &ResourceDesc, layout: &Layout, i: usize) -> MipOut {
     let three_d = desc.dimension == TEXTURE_3D;
     let array = u32::from(desc.depth_or_array).max(1);
     let mut out = MipOut {
-        pitch_texels: m.pitch * block[0],
+        // `m.pitch` is in elements; `Desc::block` is texels per element side.
+        pitch_texels: m.pitch * l_desc.block,
         pitch_bytes: m.pitch * l_desc.element_bytes,
         padded: [m.pitch, m.rows, if three_d { m.depth_pitch } else { array }],
         elements: [m.width, m.height],
@@ -704,6 +705,30 @@ mod tests {
     }
 
     #[test]
+    fn a_linear_pitch_is_reported_in_texels_and_bytes() {
+        // 128x4, 8-byte linear format: 128 texels, 1 KiB rows.
+        let d = desc(128, 4, 1, 11, 0x100);
+        let mut computer: This = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&d, &mut computer), S_OK);
+
+        // SAFETY: plain output data, filled by the call.
+        let mut out: LayoutOut = unsafe { std::mem::zeroed() };
+        let layout: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(computer, 2);
+        assert_eq!(layout(computer, &mut out), S_OK);
+        assert_eq!(
+            (
+                out.plane[0].mips[0].pitch_texels,
+                out.plane[0].mips[0].pitch_bytes
+            ),
+            (128, 1_024),
+            "a linear mip's pitch is its texel count, not the row alignment"
+        );
+
+        let release: extern "system" fn(This) -> u32 = slot(computer, 1);
+        assert_eq!(release(computer), 0);
+    }
+
+    #[test]
     fn layout_copies_and_tiling_are_real() {
         // 256x256 BC7, full chain, 64 KiB display mode.
         let d = desc(256, 256, 0, 98, 0x10a);
@@ -716,7 +741,15 @@ mod tests {
         assert_eq!(get(computer, &mut *l), S_OK);
         let p = &l.plane[0];
         assert_eq!((p.standard_mips, p.tail_mips, p.element_bytes), (1, 8, 16));
-        assert_eq!((p.mips[0].offset, p.mips[0].pitch_bytes), (65_536, 1_024));
+        assert_eq!(
+            (
+                p.mips[0].offset,
+                p.mips[0].pitch_texels,
+                p.mips[0].pitch_bytes
+            ),
+            (65_536, 256, 1_024),
+            "a BC7 mip is 256 texels wide, 1024 bytes"
+        );
         assert_eq!((p.mips[1].offset, p.mips[1].in_tail), (32_768, 1));
 
         type Into = extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
