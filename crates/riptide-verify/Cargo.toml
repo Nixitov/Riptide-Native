@@ -19,5 +19,9 @@ riptide-pack = { path = "../riptide-pack" }
 name = "verify_pack"
 test = true
 
+[[example]]
+name = "audit_rootbind"
+test = true
+
 [lints]
 workspace = true
