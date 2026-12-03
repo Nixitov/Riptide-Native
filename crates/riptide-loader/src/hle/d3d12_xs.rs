@@ -3090,7 +3090,12 @@ fn host_view_resource(label: &'static str, resource: *mut ResourceObject) -> Opt
     if resource.is_null() {
         return Some(std::ptr::null_mut());
     }
-    // SAFETY: the title owns the wrapper for the call.
+    if let Err(reason) = title_pointer(resource as usize, std::mem::size_of::<ResourceObject>()) {
+        eprintln!("D3D12-VIEW {label} refuse resource={resource:p}: {reason}");
+        return None;
+    }
+    // SAFETY: `title_pointer` checked the whole wrapper is a readable committed
+    // range and the vtable check below proves it is ours.
     let object = unsafe { &*resource };
     let expected = resource_vtable().0.as_ptr();
     if object.vtable != expected || object.host.is_null() {
@@ -8120,13 +8125,12 @@ extern "system" fn list_pipeline(
     {
         (pso, pipeline)
     } else {
-        const USER_LIMIT: usize = 0x0000_8000_0000_0000;
         let mut hits: Vec<(
             usize,
             usize,
             std::sync::Arc<crate::hle::native_bind::TranslatedPipeline>,
         )> = Vec::new();
-        if (0x1_0000..USER_LIMIT).contains(&pso) && desc_readable(pso, 128) {
+        if title_pointer(pso, 128).is_ok() {
             for index in 0..16 {
                 // SAFETY: `desc_readable` checked the 16 words read here.
                 let word = unsafe { std::ptr::read_unaligned((pso as *const usize).add(index)) };
@@ -8184,8 +8188,15 @@ fn descriptor_heap_parts(pointer: *mut c_void) -> Option<(*mut c_void, u64)> {
     if pointer.is_null() {
         return None;
     }
-    // SAFETY: the title passes a descriptor heap pointer; its first qword is
-    // readable, and the vtable check below proves it is ours before the rest.
+    if let Err(reason) = title_pointer(
+        pointer as usize,
+        std::mem::size_of::<DescriptorHeapObject>(),
+    ) {
+        eprintln!("NATIVE-BIND descriptor heap wrapper={pointer:p} refused: {reason}");
+        return None;
+    }
+    // SAFETY: `title_pointer` checked the whole wrapper is a readable committed
+    // range, and the vtable check below proves it is ours before the rest.
     let object = pointer as *mut DescriptorHeapObject;
     let expected = heap_vtable().0.as_ptr();
     unsafe {
@@ -8221,7 +8232,15 @@ extern "system" fn list_heaps(
         return E_NOTIMPL as u32 as u64;
     }
     if count > 0 && heaps != 0 {
+        let bytes = count.saturating_mul(std::mem::size_of::<*mut c_void>());
+        if let Err(reason) = title_pointer(heaps, bytes) {
+            eprintln!(
+                "D3D12-LIST SetDescriptorHeaps heaps={heaps:#x} count={count} refused: {reason} -> E_NOTIMPL"
+            );
+            return E_NOTIMPL as u32 as u64;
+        }
         // The host takes its own descriptor heaps, never our console wrappers.
+        // SAFETY: `title_pointer` checked `count` pointers are readable.
         let wrappers = unsafe { std::slice::from_raw_parts(heaps as *const *mut c_void, count) };
         let mut host_heaps: Vec<*mut c_void> = Vec::with_capacity(count);
         let mut gpu_start = None;
@@ -9278,9 +9297,9 @@ fn list_probe_slot(
     // the loader returned. Only a commit-checked, readable pointer is read; the
     // first eight words are matched against the loader's live PSO table (the
     // one `register_pso` fills). A flag or foreign pointer never reaches a read.
-    const USER_LIMIT: usize = 0x0000_8000_0000_0000;
+    const PROBE_BYTES: usize = 64;
     for (name, value) in [("a", a), ("b", b)] {
-        if !(0x1_0000..USER_LIMIT).contains(&value) || !desc_readable(value, 64) {
+        if title_pointer(value, PROBE_BYTES).is_err() {
             continue;
         }
         let mut first = [0usize; 8];
@@ -12397,6 +12416,30 @@ fn desc_readable(address: usize, len: usize) -> bool {
         && end <= region_end
 }
 
+/// The user address limit: a title-supplied pointer above it cannot be one of
+/// our objects or a committed title page.
+const USER_LIMIT: usize = 0x0000_8000_0000_0000;
+
+const TITLE_POINTER_NULL: &str = "title pointer is null";
+const TITLE_POINTER_OUTSIDE_USER_RANGE: &str = "title pointer is outside the user range";
+const TITLE_POINTER_UNREADABLE: &str = "title pointer is not a readable committed range";
+
+/// Check a title-supplied pointer before a probe reads it (run 196: a probe can
+/// be hostile or stale). `Ok` carries the address; `Err` names why the pointer
+/// was refused, so the caller returns without a dereference.
+fn title_pointer(address: usize, len: usize) -> Result<usize, &'static str> {
+    if address == 0 {
+        return Err(TITLE_POINTER_NULL);
+    }
+    if !(0x1_0000..USER_LIMIT).contains(&address) {
+        return Err(TITLE_POINTER_OUTSIDE_USER_RANGE);
+    }
+    if !desc_readable(address, len) {
+        return Err(TITLE_POINTER_UNREADABLE);
+    }
+    Ok(address)
+}
+
 /// `d3d12_xs!D3D12SerializeVersionedRootSignature`: the description is the
 /// host's layout, but the console flags in bits 24 and up must be dropped
 /// before the host serializer sees them.
@@ -15304,6 +15347,80 @@ mod allocator_callback_tests {
         assert!(
             reason.is_ok(),
             "device removed after the named-field buffer UAV: {reason:?}"
+        );
+    }
+
+    /// Run 196: a title-supplied pointer can be a flag or a stale value. Every
+    /// title-pointer probe must refuse it by name instead of dereferencing it.
+    #[test]
+    fn a_hostile_title_pointer_is_refused_without_a_dereference() {
+        for pointer in [1usize, 0xdead_beef, usize::MAX] {
+            assert_eq!(
+                descriptor_heap_parts(pointer as *mut c_void),
+                None,
+                "descriptor heap probe read {pointer:#x}"
+            );
+            assert_eq!(
+                host_view_resource("HostilePointerTest", pointer as *mut ResourceObject),
+                None,
+                "resource probe read {pointer:#x}"
+            );
+        }
+    }
+
+    /// The shared guard names each refusal, so a probe logs a reason rather
+    /// than reaching an unreadable address.
+    #[test]
+    fn title_pointer_refusals_are_named() {
+        assert_eq!(title_pointer(0, 8), Err(TITLE_POINTER_NULL));
+        assert_eq!(title_pointer(1, 8), Err(TITLE_POINTER_OUTSIDE_USER_RANGE));
+        assert_eq!(
+            title_pointer(0x0000_7000_0000_0000, 8),
+            Err(TITLE_POINTER_UNREADABLE)
+        );
+        let words = [0usize; 8];
+        assert_eq!(
+            title_pointer(words.as_ptr() as usize, 64),
+            Ok(words.as_ptr() as usize)
+        );
+    }
+
+    /// The guard adds no behavior for a valid wrapper: a heaps wrapper and a
+    /// resource wrapper are still recognized and still hand back their host
+    /// object.
+    #[test]
+    fn readable_wrappers_are_still_recognized() {
+        let host = 0x1234usize as *mut c_void;
+        let mut heap = DescriptorHeapObject {
+            vtable: heap_vtable().0.as_ptr(),
+            bits: 0,
+            refs: AtomicU32::new(1),
+            desc: DescriptorHeapDesc::default(),
+            start: 0,
+            host,
+            device: std::ptr::null_mut(),
+            host_count: 1,
+            host_start: 0x1122,
+            stride: 32,
+        };
+        assert_eq!(
+            descriptor_heap_parts(std::ptr::from_mut(&mut heap).cast()),
+            Some((host, 0x1122))
+        );
+
+        let mut resource = ResourceObject {
+            vtable: resource_vtable().0.as_ptr(),
+            bits: 0,
+            refs: AtomicU32::new(1),
+            desc: ResourceDesc::default(),
+            host,
+            device: std::ptr::null_mut(),
+            title_address: 0,
+            gpu_address: 0,
+        };
+        assert_eq!(
+            host_view_resource("ReadableWrapperTest", std::ptr::from_mut(&mut resource)),
+            Some(host)
         );
     }
 
