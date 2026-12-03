@@ -31,6 +31,41 @@ def transcript(*rows):
 
 
 class ReplayParityTest(unittest.TestCase):
+    def test_incomplete_one_page_trace_record_is_a_cli_input_error(self):
+        malformed = (
+            ('{"fn":"XMemMapPhysicalPages","seq":7,"frame":0,'
+             '"address":"0x10000","n":1}', "missing pages array"),
+            ('{"fn":"XMemMapPhysicalPages","seq":7,"frame":0,'
+             '"address":"0x10000","n":1,"pages":"bad"}', "pages must be an array or null"),
+            ('{"fn":"XMemMapPhysicalPages","seq":7,"frame":0,'
+             '"address":"0x10000","n":1,"pages":[]}', "n=1 requires exactly one page"),
+            ('{"fn":"XMemMapPhysicalPages","seq":7,"frame":0,'
+             '"address":"0x10000","n":1,"pages":[20,30]}', "n=1 requires exactly one page"),
+        )
+        for record, message in malformed:
+            with self.subTest(message=message, record=record):
+                with tempfile.TemporaryDirectory() as directory:
+                    trace_path = Path(directory) / "trace.jsonl"
+                    transcript_path = Path(directory) / "transcript.txt"
+                    trace_path.write_text(record + "\n", encoding="utf-8")
+                    transcript_path.write_text(transcript().getvalue(), encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, SPEC.origin, trace_path, transcript_path],
+                        capture_output=True, text=True, check=False,
+                    )
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr, f"trace line 1: seq=7: {message}\n")
+                self.assertEqual(result.stdout, "")
+
+    def test_explicit_null_and_valid_multi_page_trace_rows_stay_excluded(self):
+        source = io.StringIO(
+            '{"fn":"XMemMapPhysicalPages","seq":7,"frame":0,"address":"0x10000",'
+            '"n":1,"pages":null}\n'
+            '{"fn":"XMemMapPhysicalPages","seq":8,"frame":0,"address":"0x20000",'
+            '"n":2,"pages":[20,30]}\n'
+        )
+        self.assertEqual(parity.trace_rows(source), [])
+
     def test_correct_order_passes(self):
         rows = [(1, 0, 0x10000, 20), (2, 0, 0x20000, 30)]
         self.assertTrue(parity.check(parity.trace_rows(trace(*rows)),

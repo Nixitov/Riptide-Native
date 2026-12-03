@@ -29,17 +29,32 @@ def trace_rows(source):
     for line_number, line in enumerate(source, 1):
         if not line.strip():
             continue
+        seq_context = None
         try:
             record = json.loads(line)
             if not isinstance(record, dict) or record.get("fn") != "XMemMapPhysicalPages":
                 continue
-            pages = record.get("pages")
-            if number(record["n"]) != 1 or not isinstance(pages, list) or len(pages) != 1:
+            if "seq" in record:
+                seq_context = record["seq"]
+            count = number(record["n"])
+            if count != 1:
                 continue
+            if "pages" not in record:
+                raise ValueError("missing pages array")
+            pages = record["pages"]
+            if pages is None:
+                continue
+            if not isinstance(pages, list):
+                raise ValueError("pages must be an array or null")
+            if len(pages) != 1:
+                raise ValueError("n=1 requires exactly one page")
             rows.append((number(record["seq"]), number(record["frame"]),
                          number(record["address"]), number(pages[0])))
         except (KeyError, TypeError, ValueError) as error:
-            raise ValueError(f"trace line {line_number}: {error}") from error
+            location = f"trace line {line_number}"
+            if seq_context is not None:
+                location += f": seq={seq_context}"
+            raise ValueError(f"{location}: {error}") from error
     return rows
 
 
