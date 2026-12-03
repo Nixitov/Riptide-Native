@@ -58,6 +58,8 @@ pub enum ReplayError {
     Truncated { expected: usize, actual: usize },
     #[error("extra command entries: expected {expected}, got {actual}")]
     ExtraEntries { expected: usize, actual: usize },
+    #[error("empty required {stage:?} shader (key {key:?})")]
+    EmptyShader { key: [u8; 32], stage: Stage },
     #[error(transparent)]
     Pack(#[from] SourceError),
     #[error(transparent)]
@@ -91,18 +93,19 @@ pub fn replay(
         (header.vertex_shader, Stage::Vs),
         (header.pixel_shader, Stage::Ps),
     ] {
-        let actual = if key.stage != requested {
-            key.stage
+        let entry = if key.stage != requested {
+            None
         } else {
-            pack.entries()
-                .find(|entry| entry.key.hash == key.hash)
-                .ok_or(SourceError::Miss(PackMiss {
-                    key: key.hash,
-                    stage: requested,
-                }))?
-                .key
-                .stage
+            Some(
+                pack.entries()
+                    .find(|entry| entry.key.hash == key.hash)
+                    .ok_or(SourceError::Miss(PackMiss {
+                        key: key.hash,
+                        stage: requested,
+                    }))?,
+            )
         };
+        let actual = entry.as_ref().map_or(key.stage, |entry| entry.key.stage);
         if actual != requested {
             return Err(SourceError::StageMismatch {
                 key: key.hash,
@@ -110,6 +113,15 @@ pub fn replay(
                 actual,
             }
             .into());
+        }
+        if entry
+            .as_ref()
+            .is_some_and(|entry| entry.blob_range.is_empty())
+        {
+            return Err(ReplayError::EmptyShader {
+                key: key.hash,
+                stage: requested,
+            });
         }
     }
     let mut source = PackSource::new(pack);

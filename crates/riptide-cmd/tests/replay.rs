@@ -40,6 +40,40 @@ fn fixture() -> Result<(Header, PackReader), PackError> {
     Ok((header, PackReader::open(bytes)?))
 }
 
+fn empty_shader_fixture(empty_stage: Stage) -> Result<(Header, PackReader), PackError> {
+    let mut builder = PackBuilder::default();
+    let vertex_shader = builder.add(
+        Stage::Vs,
+        b"vertex fixture",
+        b"",
+        if empty_stage == Stage::Vs {
+            vec![]
+        } else {
+            vec![1, 2]
+        },
+    )?;
+    let pixel_shader = builder.add(
+        Stage::Ps,
+        b"pixel fixture",
+        b"",
+        if empty_stage == Stage::Ps {
+            vec![]
+        } else {
+            vec![3, 4]
+        },
+    )?;
+    let (bytes, _) = builder.build()?;
+    let header = Header {
+        list_id: 17,
+        entry_count: 2,
+        vertex_shader,
+        pixel_shader,
+        index_buffer: 91,
+        initial_index_state: ResourceStates::COPY_DEST,
+    };
+    Ok((header, PackReader::open(bytes)?))
+}
+
 #[test]
 fn emits_barrier_draws_and_list_events_in_order() -> Result<(), Box<dyn std::error::Error>> {
     let (header, mut pack) = fixture()?;
@@ -166,6 +200,45 @@ fn pack_miss_emits_nothing_and_preserves_coverage() -> Result<(), PackError> {
             key: header.pixel_shader.hash,
             stage: Stage::Ps,
         })))
+    );
+    assert!(calls.is_empty());
+    assert_eq!(Stage::ALL.map(|stage| *pack.coverage().get(stage)), before);
+    Ok(())
+}
+
+#[test]
+fn rejects_empty_vertex_shader_without_events_or_coverage() -> Result<(), PackError> {
+    rejects_empty_shader(Stage::Vs)
+}
+
+#[test]
+fn rejects_empty_pixel_shader_without_events_or_coverage() -> Result<(), PackError> {
+    rejects_empty_shader(Stage::Ps)
+}
+
+fn rejects_empty_shader(stage: Stage) -> Result<(), PackError> {
+    let (header, mut pack) = empty_shader_fixture(stage)?;
+    let key = if stage == Stage::Vs {
+        header.vertex_shader
+    } else {
+        header.pixel_shader
+    };
+    let before = Stage::ALL.map(|stage| *pack.coverage().get(stage));
+    let mut calls = Vec::new();
+    let result = replay(
+        CommandList {
+            header,
+            entries: &DRAWS,
+        },
+        &mut pack,
+        |call| calls.push(call),
+    );
+    assert_eq!(
+        result,
+        Err(ReplayError::EmptyShader {
+            key: key.hash,
+            stage,
+        })
     );
     assert!(calls.is_empty());
     assert_eq!(Stage::ALL.map(|stage| *pack.coverage().get(stage)), before);
