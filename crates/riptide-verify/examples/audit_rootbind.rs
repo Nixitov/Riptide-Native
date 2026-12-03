@@ -58,6 +58,7 @@ const REGISTER_END: u64 = u32::MAX as u64 + 1;
 
 struct RootBindings {
     coverage: Coverage,
+    table_ranges: Coverage,
     constants: Vec<RootConstants>,
 }
 
@@ -115,11 +116,14 @@ fn audit(shader: &[u8], root: &[u8], mut out: impl Write) -> Result<bool, String
     let mut declared = Coverage::new();
     let mut passed = true;
     for (index, (binding, name)) in psv.resources().iter().zip(names).enumerate() {
-        let class = match binding.resource_type {
-            1 => 's',
-            2 => 'b',
-            3..=5 => 't',
-            6..=9 => 'u',
+        // Typed views and UAVs with counters require a descriptor table.
+        let (class, coverage) = match binding.resource_type {
+            1 => ('s', &root.coverage),
+            2 => ('b', &root.coverage),
+            3 => ('t', &root.table_ranges),     // Typed SRV.
+            4 | 5 => ('t', &root.coverage),     // Raw/structured SRV or acceleration structure.
+            6 | 9 => ('u', &root.table_ranges), // Typed UAV or structured UAV with a counter.
+            7 | 8 => ('u', &root.coverage),     // Raw/structured UAV without a counter.
             ty => return Err(format!("Unknown PSV0 resource type {ty}.")),
         };
         let slot = (class, binding.space);
@@ -128,7 +132,7 @@ fn audit(shader: &[u8], root: &[u8], mut out: impl Write) -> Result<bool, String
             || format!("<unnamed PSV0 record {index}>"),
             |name| name.escape_debug().to_string(),
         );
-        for (covered, segment) in segments(span.clone(), spans(&root.coverage, slot)) {
+        for (covered, segment) in segments(span.clone(), spans(coverage, slot)) {
             passed &= covered;
             let result = if covered { "present" } else { "missing" };
             report_row(&mut out, result, slot, segment, &name).map_err(write_error)?;
@@ -236,9 +240,10 @@ fn parse_root_bindings(payload: &[u8]) -> Result<RootBindings, &'static str> {
         2 => (6, 3), // Root signature 1.1.
         _ => return Err("Unsupported root signature version."),
     };
-    let mut slots = Coverage::new();
+    let mut coverage = Coverage::new();
+    let mut table_ranges = Coverage::new();
     let mut constants = Vec::new();
-    let mut add = |class, space, first: u32, count| {
+    let add = |slots: &mut Coverage, class, space, first: u32, count| {
         let start = u64::from(first);
         let end = if count == u32::MAX {
             REGISTER_END
@@ -268,7 +273,7 @@ fn parse_root_bindings(payload: &[u8]) -> Result<RootBindings, &'static str> {
                         _ => return Err("Unknown descriptor range type."),
                     };
                     if visibility == 0 {
-                        add(class, space, first, count)?;
+                        add(&mut table_ranges, class, space, first, count)?;
                     }
                 }
             }
@@ -276,7 +281,7 @@ fn parse_root_bindings(payload: &[u8]) -> Result<RootBindings, &'static str> {
                 let [register, space, count] = words_at(payload, offset)?;
                 if visibility == 0 {
                     // The block covers one b register, not one register per value.
-                    add('b', space, register, 1)?;
+                    add(&mut coverage, 'b', space, register, 1)?;
                     constants.push(RootConstants {
                         register,
                         space,
@@ -289,7 +294,7 @@ fn parse_root_bindings(payload: &[u8]) -> Result<RootBindings, &'static str> {
                 let [register, space] = words_at(descriptor, 0)?;
                 let class = ['b', 't', 'u'][kind as usize - 2];
                 if visibility == 0 {
-                    add(class, space, register, 1)?;
+                    add(&mut coverage, class, space, register, 1)?;
                 }
             }
             _ => return Err("Unknown root parameter type."),
@@ -301,12 +306,17 @@ fn parse_root_bindings(payload: &[u8]) -> Result<RootBindings, &'static str> {
     {
         let [register, space, visibility] = words_at(sampler, 40)?;
         if visibility == 0 {
-            add('s', space, register, 1)?;
+            add(&mut coverage, 's', space, register, 1)?;
         }
     }
-    merge_spans(&mut slots);
+    merge_spans(&mut table_ranges);
+    for (&slot, ranges) in &table_ranges {
+        coverage.entry(slot).or_default().extend_from_slice(ranges);
+    }
+    merge_spans(&mut coverage);
     Ok(RootBindings {
-        coverage: slots,
+        coverage,
+        table_ranges,
         constants,
     })
 }
@@ -374,6 +384,10 @@ mod tests {
     }
 
     fn compute(scratch_count: Option<u32>) -> Vec<u8> {
+        compute_with_srv(scratch_count, ResourceViewKind::RawBuffer)
+    }
+
+    fn compute_with_srv(scratch_count: Option<u32>, srv_kind: ResourceViewKind) -> Vec<u8> {
         let mut module = Writer::default();
         let void = module.void();
         let ty = module.func_ty(void, vec![]);
@@ -381,7 +395,7 @@ mod tests {
         let block = module.new_block();
         module.terminate(block, Term::Ret);
 
-        let [zero, one, six, raw] = [0, 1, 6, 11].map(|value| {
+        let [zero, one, six, raw, srv_shape] = [0, 1, 6, 11, srv_kind as u32].map(|value| {
             let value = module.i32(value);
             module.md_value(value)
         });
@@ -399,15 +413,15 @@ mod tests {
         let scratch_size = module.i32(scratch_count.unwrap_or(1));
         let scratch_size = module.md_value(scratch_size);
         let [cbv, srv, uav0, uav1] = [
-            ("Params", zero, zero, one),
-            ("Input", zero, zero, one),
-            ("Output", zero, zero, one),
-            ("Scratch", one, one, scratch_size),
+            ("Params", zero, zero, one, raw),
+            ("Input", zero, zero, one, srv_shape),
+            ("Output", zero, zero, one, raw),
+            ("Scratch", one, one, scratch_size, raw),
         ]
-        .map(|(name, id, register, size)| {
+        .map(|(name, id, register, size, shape)| {
             let name = module.md_str(name);
             module.md_node(
-                [id, buffer, name, zero, register, size, raw]
+                [id, buffer, name, zero, register, size, shape]
                     .map(Some)
                     .to_vec(),
             )
@@ -443,7 +457,7 @@ mod tests {
         };
         let mut bindings = vec![
             binding(ComputeResourceKind::ConstantBuffer, 0, 0),
-            binding(ComputeResourceKind::Srv(ResourceViewKind::RawBuffer), 0, 0),
+            binding(ComputeResourceKind::Srv(srv_kind), 0, 0),
             binding(uav, 0, 0),
         ];
         if let Some(count) = scratch_count {
@@ -472,6 +486,32 @@ mod tests {
         let mut output = Vec::new();
         let passed = audit(shader, root, &mut output).expect("write the audit table");
         (passed, String::from_utf8(output).expect("UTF-8 table"))
+    }
+
+    #[test]
+    fn texture_srv_requires_a_table_but_raw_buffer_accepts_a_root_descriptor() {
+        let texture = compute_with_srv(None, ResourceViewKind::Texture2D);
+        let raw = compute(None);
+        let direct = root(1, 0);
+        let mut table = direct.clone();
+        // Replace the direct SRV at t0 with a one-entry SRV table.
+        table[36..40].copy_from_slice(&0u32.to_le_bytes());
+        table[84..92].copy_from_slice(&words([1, 120]));
+        table.extend(words([0, 1, 0, 0, 0, 0]));
+
+        for (shader, root, expected_pass, expected_row) in [
+            (&texture, &table, true, "present\tt0 space0\tInput"),
+            (&raw, &direct, true, "present\tt0 space0\tInput"),
+            (&texture, &direct, false, "missing\tt0 space0\tInput"),
+        ] {
+            let (passed, report) = report(shader, root);
+            assert_eq!(
+                report.lines().find(|line| line.ends_with("\tInput")),
+                Some(expected_row),
+                "{report}"
+            );
+            assert_eq!(passed, expected_pass, "{report}");
+        }
     }
 
     #[test]
