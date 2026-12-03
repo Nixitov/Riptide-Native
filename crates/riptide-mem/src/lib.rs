@@ -24,6 +24,7 @@ mod address;
 mod budget;
 mod directory;
 mod error;
+pub mod memory_report;
 pub mod replay;
 mod space;
 
@@ -34,4 +35,5 @@ pub use address::{
 pub use budget::{BudgetResource, MemoryBudget, MemoryUsage, Profile, ResourceUsage};
 pub use directory::{BuildReport, Directory, DirectoryBuildError};
 pub use error::MemError;
+pub use memory_report::{Metadata, Row, Value};
 pub use space::{AddressSpace, Backing, PageState};
