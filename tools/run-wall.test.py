@@ -261,6 +261,38 @@ class RunWallTest(unittest.TestCase):
         self.assertIn("verdict: unknown", report)
         self.assertIn(f"- cwd: `{cwd.resolve()}`", report)
 
+    def test_repeat_reports_label_and_presents_distribution(self):
+        out = self.root / "repeat"
+        log = (
+            "DEVICE-REMOVED first=true label=Device.G reason=0x1\n"
+            "DEVICE-REMOVED first=false label=Device.H reason=0x1\n"
+            "counters presents=9\n"
+        )
+        result = self._invoke(
+            out, self._script("import sys; sys.stderr.write(" + repr(log) + ")"),
+            "--repeat", "5",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self._report(out)
+        self.assertIn("5/5 with a first DEVICE-REMOVED-TRANSITION label", report)
+        self.assertIn("- presents=9: 5/5 run(s)", report)
+        for number in range(1, 6):
+            self.assertIn(f"- run {number}: Device.G", report)
+
+    def test_repeat_reports_missing_transition_for_every_run(self):
+        out = self.root / "repeat-variant"
+        log = "counters presents=0\n"
+        result = self._invoke(
+            out, self._script("import sys; sys.stderr.write(" + repr(log) + ")"),
+            "--repeat", "5",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self._report(out)
+        self.assertIn("0/5 with a first DEVICE-REMOVED-TRANSITION label", report)
+        self.assertIn("- presents=0: 5/5 run(s)", report)
+        for number in range(1, 6):
+            self.assertIn(f"- run {number}: no transition observed", report)
+
 
 if __name__ == "__main__":
     unittest.main()

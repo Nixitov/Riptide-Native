@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import os
 import re
 import shlex
@@ -250,12 +251,88 @@ def write_report(out, text):
     return True
 
 
+def repeat_runs(args, parser):
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
+    if args.repeat == 1:
+        return None
+    out = Path(args.out)
+    outcomes = []
+    presents = Counter()
+    invalid = 0
+    labeled = 0
+    script = str(Path(__file__).resolve())
+    for number in range(1, args.repeat + 1):
+        run_out = out / f"run-{number:02d}"
+        command = [
+            sys.executable, script, "--timeout", str(args.timeout), "--out", str(run_out)
+        ]
+        if args.cwd:
+            command += ["--cwd", args.cwd]
+        command += ["--", *args.command]
+        result = subprocess.run(command, check=False)
+        try:
+            text = (run_out / COMBINED_LOG).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        lines, counters, _ = analyse(text)
+        removal = next(
+            (line.strip() for line in lines
+             if line.lstrip().startswith("DEVICE-REMOVED")
+             and re.search(r"\bfirst=true\b", line)),
+            None,
+        )
+        valid = result.returncode == 0 and bool(text.strip())
+        if not valid:
+            invalid += 1
+            outcome = "invalid capture"
+        elif removal is None:
+            outcome = "no transition observed"
+        else:
+            match = re.search(r"\blabel=([^\s]+)", removal)
+            if match:
+                labeled += 1
+                outcome = match.group(1)
+            else:
+                outcome = "transition (label absent)"
+        if "presents" in counters:
+            presents[counters["presents"]] += 1
+        outcomes.append(f"- run {number}: {outcome}")
+    report = [
+        "# Repeated wall report", "", f"- command: `{command_text(args.command)}`",
+        f"- runs: {labeled}/{args.repeat} with a first DEVICE-REMOVED-TRANSITION label",
+        "", "## Per-run outcomes", "", *outcomes, "", "## Presents distribution", "",
+    ]
+    if presents:
+        report.extend(
+            f"- presents={value}: {count}/{args.repeat} run(s)"
+            for value, count in sorted(presents.items())
+        )
+    else:
+        report.append("- unavailable")
+    report += ["", f"- invalid captures: {invalid}/{args.repeat}", ""]
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        (out / REPORT).write_text("\n".join(report), encoding="utf-8")
+    except OSError as exc:
+        print(f"run-wall: cannot write repeated report in {out}: {exc}", file=sys.stderr)
+        return 2
+    print(f"run-wall: repeated report={out / REPORT}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--timeout", type=float, required=True, help="seconds before the command is killed"
     )
     parser.add_argument("--out", required=True, help="directory for logs and the wall report")
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="run the command N times in separate directories",
+    )
     parser.add_argument("--cwd", help="working directory for the command")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="command and arguments after --")
     args = parser.parse_args()
@@ -266,6 +343,10 @@ def main() -> int:
         parser.error("missing command after --")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.repeat > 1:
+        return repeat_runs(args, parser)
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
 
     out = Path(args.out)
     try:
