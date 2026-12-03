@@ -600,6 +600,34 @@ extern "system" fn xmem_free(address: *mut c_void, attributes: u64) {
     xmem_free_default(address, attributes);
 }
 
+/// Create the pagefile-backed section for `size` bytes. A test build can force
+/// the host call to fail, so the reclamation path is exercised deterministically.
+fn create_section(size: usize) -> HANDLE {
+    #[cfg(test)]
+    if section_failure_injected() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: plain section creation.
+    unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | SEC_RESERVE,
+            (size as u64 >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
+    }
+}
+
+#[cfg(test)]
+static SECTION_FAILURE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+fn section_failure_injected() -> bool {
+    SECTION_FAILURE.load(Ordering::Acquire)
+}
+
 extern "system" fn xmem_allocate_physical_pages(
     _flags: u64,
     count: *mut usize,
@@ -623,18 +651,17 @@ extern "system" fn xmem_allocate_physical_pages(
             return 0;
         }
     };
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            PAGE_READWRITE | SEC_RESERVE,
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
+    let handle = create_section(size);
     if handle.is_null() {
+        // The model already budgeted the pages; returning here without
+        // releasing them leaks the physical budget.
+        if let Err(error) = space().free_physical(&numbers) {
+            tracing::error!(
+                ?error,
+                n,
+                "xmem: physical reclaim after section failure rejected"
+            );
+        }
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
@@ -659,22 +686,28 @@ extern "system" fn xmem_free_physical_pages(n: usize, pages: *const usize) -> i3
     }
     // SAFETY: the title passes `n` page numbers.
     let frames = unsafe { std::slice::from_raw_parts(pages, n) };
-    let numbers: Vec<PageNumber> = frames
-        .iter()
-        .filter_map(|frame| PageNumber::from_frame(*frame as u64).ok())
-        .collect();
+    let mut numbers = Vec::with_capacity(frames.len());
+    for frame in frames {
+        match PageNumber::from_frame(*frame as u64) {
+            Ok(page) => numbers.push(page),
+            Err(error) => {
+                tracing::error!(?error, frame, n, "xmem: physical free rejected");
+                return 0;
+            }
+        }
+    }
+    // Validate and free in the model before touching the backing: duplicates,
+    // unknown frames and still-mapped pages all reject here, and a rejected
+    // free must leave the section in place for the next map.
+    if let Err(error) = space().free_physical(&numbers) {
+        tracing::error!(?error, n, "xmem: physical free rejected");
+        return 0;
+    }
     let mut map = physical();
     for frame in frames {
         map.pages.remove(frame);
     }
-    drop(map);
-    match space().free_physical(&numbers) {
-        Ok(()) => 1,
-        Err(error) => {
-            tracing::error!(?error, n, "xmem: physical free rejected");
-            0
-        }
-    }
+    1
 }
 
 /// One range of a console `CopyPageMappingsBatchX` batch, 64 KiB pages.
@@ -1347,6 +1380,20 @@ mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::VirtualAlloc;
 
+    /// Tests that allocate or free physical pages read the process-wide counts,
+    /// so they must not interleave. Each starts from an empty model: the host
+    /// may reuse an address a previous test reserved, and a stale region makes
+    /// the next reservation only partially cover its range.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn setup() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        *space() = AddressSpace::new();
+        physical().pages.clear();
+        reservations().clear();
+        guard
+    }
+
     #[test]
     fn a_committed_placement_is_fully_backed() {
         let size = PAGE * 2;
@@ -1406,6 +1453,7 @@ mod tests {
 
     #[test]
     fn a_mapped_physical_page_is_writeable() {
+        let _guard = setup();
         let mut count = 1usize;
         let mut frame = 0usize;
         assert_eq!(xmem_allocate_physical_pages(0, &mut count, &mut frame), 1);
@@ -1433,6 +1481,7 @@ mod tests {
 
     #[test]
     fn a_scatter_with_page_zero_unmaps() {
+        let _guard = setup();
         let mut count = 1usize;
         let mut frame = 0usize;
         assert_eq!(xmem_allocate_physical_pages(0, &mut count, &mut frame), 1);
@@ -1478,6 +1527,7 @@ mod tests {
 
     #[test]
     fn a_live_view_at_a_wrong_address_is_an_error() {
+        let _guard = setup();
         let mut count = 2usize;
         let mut frames = [0usize; 2];
         assert_eq!(
@@ -1505,6 +1555,7 @@ mod tests {
 
     #[test]
     fn unmapping_a_released_range_twice_is_not_a_failure() {
+        let _guard = setup();
         // The last modeled page is above the host's highest queryable address,
         // so `VirtualQuery` there fails and the range reads as absent.
         let at = (MAX_ADDRESS - PAGE as u64) as usize;
@@ -1532,6 +1583,78 @@ mod tests {
         assert_eq!(xmem_transfer_memory(0, 0), 1);
         assert_eq!(xmem_transfer_memory(2, 0), 0);
         assert_eq!(xmem_transfer_memory(0, 4096), 0);
+    }
+
+    #[test]
+    fn a_rejected_free_keeps_the_section_for_a_later_map() {
+        let _guard = setup();
+        let mut count = 1usize;
+        let mut frame = 0usize;
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, &mut frame), 1);
+        assert_ne!(frame, 0);
+        let first = xmem_virtual_alloc(
+            std::ptr::null_mut(),
+            PAGE,
+            PAGES_64K | MEM_RESERVE,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!first.is_null(), "a 64 KiB placeholder");
+        assert_eq!(xmem_map_physical_pages(first, 1, &frame), first);
+        // The page is still mapped, so the model rejects the free. The backing
+        // must survive the rejection.
+        assert_eq!(xmem_free_physical_pages(1, &frame), 0);
+        let second = xmem_virtual_alloc(
+            std::ptr::null_mut(),
+            PAGE,
+            PAGES_64K | MEM_RESERVE,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!second.is_null(), "a second 64 KiB placeholder");
+        assert_eq!(
+            xmem_map_physical_pages(second, 1, &frame),
+            second,
+            "the section survives a rejected free"
+        );
+        // SAFETY: the two placeholders above, released once each.
+        unsafe {
+            VirtualFree(first, 0, MEM_RELEASE);
+            VirtualFree(second, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn a_valid_free_removes_the_section() {
+        let _guard = setup();
+        let mut count = 1usize;
+        let mut frame = 0usize;
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, &mut frame), 1);
+        assert_ne!(frame, 0);
+        assert!(physical().pages.contains_key(&frame));
+        assert_eq!(xmem_free_physical_pages(1, &frame), 1);
+        assert!(
+            !physical().pages.contains_key(&frame),
+            "a valid free removes the section"
+        );
+    }
+
+    #[test]
+    fn a_failed_section_returns_the_budgeted_pages() {
+        let _guard = setup();
+        let before = space().usage().physical_pages.in_use;
+        SECTION_FAILURE.store(true, Ordering::Release);
+        let mut count = 1usize;
+        let mut frame = usize::MAX;
+        let result = xmem_allocate_physical_pages(0, &mut count, &mut frame);
+        SECTION_FAILURE.store(false, Ordering::Release);
+        assert_eq!(result, 0, "a failed section reports failure");
+        assert_eq!(count, 0);
+        assert_eq!(
+            space().usage().physical_pages.in_use,
+            before,
+            "the budgeted pages return when the section cannot be created"
+        );
     }
 }
 
