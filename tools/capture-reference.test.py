@@ -19,13 +19,13 @@ _mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_mod)
 
 
-def _png(rgb=(0, 0, 0)):
+def _png(rgb=(0, 0, 0), compression=6):
     def chunk(kind, payload):
         body = kind + payload
         return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
     header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
     scanline = b"\x00" + bytes(rgb)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(scanline)) + chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(scanline, compression)) + chunk(b"IEND", b"")
 
 
 def _entry(**overrides):
@@ -74,6 +74,46 @@ def _images(root, reference=None, actual=None):
 
 
 class ManifestTest(unittest.TestCase):
+    def test_cli_psnr_accepts_exact_pixels_with_different_png_bytes(self):
+        with tempfile.TemporaryDirectory() as root:
+            reference = _png(compression=1)
+            actual = _png(compression=9)
+            self.assertNotEqual(reference, actual)
+            _images(root, reference=reference, actual=actual)
+            _compare(root, exact=True, psnr=None, report_id="menu-idle-1440p")
+            list_path = os.path.join(root, "captures.toml")
+            with open(list_path, "w", encoding="utf-8") as handle:
+                handle.write('[[capture]]\nroute = "menu"\nframe = "idle"\nresolution = "1440p"\nreference = "ref/menu-idle-1440p.png"\nactual = "run/menu-idle-1440p.png"\ncompare = "run/menu-idle-1440p.compare.json"\ncapture = "x"\nmode = "psnr"\nthreshold_db = 35.0\n')
+            out = os.path.join(root, "reference.json")
+            result = subprocess.run(
+                [sys.executable, _MODULE_PATH, "--captures", root, "--list", list_path, "--out", out],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(out, encoding="utf-8") as handle:
+                record = json.load(handle)["captures"][0]
+            self.assertTrue(record["pass"])
+            self.assertIsNone(record["compare"]["psnr_db"])
+            self.assertEqual(record["reason"], "exact pixels (PSNR is infinite; reported as null)")
+
+    def test_psnr_null_is_missing_for_non_exact_comparison(self):
+        with tempfile.TemporaryDirectory() as root:
+            _images(root, actual=_png((255, 0, 0)))
+            _compare(root, exact=False, psnr=None, report_id="menu-idle-1440p")
+            manifest, errors = _mod.build_manifest(root, [_entry(mode="psnr", threshold_db=35.0)])
+        self.assertEqual(errors, [])
+        self.assertFalse(manifest["captures"][0]["pass"])
+        self.assertEqual(manifest["captures"][0]["reason"], "PSNR missing")
+
+    def test_exact_mode_still_rejects_different_png_encodings(self):
+        with tempfile.TemporaryDirectory() as root:
+            _images(root, reference=_png(compression=1), actual=_png(compression=9))
+            _compare(root, exact=True, psnr=None)
+            manifest, errors = _mod.build_manifest(root, [_entry()])
+        self.assertEqual(errors, [])
+        self.assertFalse(manifest["captures"][0]["pass"])
+        self.assertEqual(manifest["captures"][0]["reason"], "hash mismatch")
+
     def test_exact_hash_manifest_has_hashes_and_sizes(self):
         with tempfile.TemporaryDirectory() as root:
             _images(root)

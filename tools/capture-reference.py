@@ -182,8 +182,12 @@ def build_manifest(root: Path | str, entries: list[dict]) -> tuple[dict, list[st
                 passed = True
                 reason = "exact hash"
             elif compare["psnr_db"] is None:
-                passed = False
-                reason = "PSNR missing"
+                passed = compare["exact"] and compare["differing_pixels"] == 0
+                reason = (
+                    "exact pixels (PSNR is infinite; reported as null)"
+                    if passed
+                    else "PSNR missing"
+                )
             else:
                 passed = compare["psnr_db"] >= threshold
                 reason = f"PSNR {compare['psnr_db']:.2f} dB >= {threshold:.2f} dB" if passed else f"PSNR {compare['psnr_db']:.2f} dB < {threshold:.2f} dB"
