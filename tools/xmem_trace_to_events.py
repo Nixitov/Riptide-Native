@@ -24,6 +24,11 @@ FIELDS = {
     "D3D12ConfigureVirtualMemoryX": ("page_table_pages",),
 }
 
+SCATTER_ALIASES = {
+    "XMemScatterEmbeddedGPUMemory": "XMemMapPhysicalPagesScatter",
+    "XMemSetDescriptorUpdateScatterInfo": "XMemMapPhysicalPagesScatter",
+}
+
 
 def number(value):
     if type(value) is str:
@@ -42,7 +47,7 @@ def array(values, *, null_entries=False):
 
 
 def event(call):
-    fn = call["fn"]
+    fn = SCATTER_ALIASES.get(call["fn"], call["fn"])
     fields = FIELDS[fn]
     values = {key: call.get(key) for key in fields}
     scatter = fn == "XMemMapPhysicalPagesScatter"
