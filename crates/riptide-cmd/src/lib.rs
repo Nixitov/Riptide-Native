@@ -2,7 +2,7 @@
 
 use std::{cmp::Ordering, collections::HashSet};
 
-use riptide_pack::{PackReader, PipelineKey, Stage};
+use riptide_pack::{PackMiss, PackReader, PipelineKey, Stage};
 use riptide_render::{
     barrier::{
         ALL_SUBRESOURCES, Barrier, BarrierError, Event, ResourceId, ResourceStates, StateTracker,
@@ -40,7 +40,7 @@ pub struct CommandList<'a> {
     pub entries: &'a [Entry],
 }
 
-/// Device-free representation of an emitted host call.
+/// An emitted test event, not a call to the loader or host device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostCall {
     ResourceBarrier { entry_id: u64, barrier: Barrier },
@@ -64,8 +64,9 @@ pub enum ReplayError {
     Barrier(#[from] BarrierError),
 }
 
-/// Check the entry count, IDs, pack, and barriers before emitting any calls.
-/// On success, emit each draw in list order, then close and submit the list.
+/// Check the entry count, IDs, pack, and barriers before emitting any events.
+/// On success, emit the barrier and draw events in list order, followed by
+/// `Close` and `ExecuteCommandLists` events.
 pub fn replay(
     list: CommandList<'_>,
     pack: &mut PackReader,
@@ -83,6 +84,32 @@ pub fn replay(
     for entry in entries {
         if !ids.insert(entry.id) {
             return Err(ReplayError::DuplicateId { id: entry.id });
+        }
+    }
+    // Check both keys before either lookup can change the coverage counters.
+    for (key, requested) in [
+        (header.vertex_shader, Stage::Vs),
+        (header.pixel_shader, Stage::Ps),
+    ] {
+        let actual = if key.stage != requested {
+            key.stage
+        } else {
+            pack.entries()
+                .find(|entry| entry.key.hash == key.hash)
+                .ok_or(SourceError::Miss(PackMiss {
+                    key: key.hash,
+                    stage: requested,
+                }))?
+                .key
+                .stage
+        };
+        if actual != requested {
+            return Err(SourceError::StageMismatch {
+                key: key.hash,
+                requested,
+                actual,
+            }
+            .into());
         }
     }
     let mut source = PackSource::new(pack);

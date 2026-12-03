@@ -41,7 +41,7 @@ fn fixture() -> Result<(Header, PackReader), PackError> {
 }
 
 #[test]
-fn replays_in_order_and_submits_the_closed_list() -> Result<(), Box<dyn std::error::Error>> {
+fn emits_barrier_draws_and_list_events_in_order() -> Result<(), Box<dyn std::error::Error>> {
     let (header, mut pack) = fixture()?;
     let mut calls = Vec::new();
     replay(
@@ -147,9 +147,10 @@ fn rejects_extra_entries_instead_of_dropping_them() -> Result<(), PackError> {
 }
 
 #[test]
-fn pack_miss_prevents_any_host_calls() -> Result<(), PackError> {
+fn pack_miss_emits_nothing_and_preserves_coverage() -> Result<(), PackError> {
     let (mut header, mut pack) = fixture()?;
     header.pixel_shader = PipelineKey::derive(Stage::Ps, b"absent", b"");
+    let before = Stage::ALL.map(|stage| *pack.coverage().get(stage));
     let mut calls = Vec::new();
     let result = replay(
         CommandList {
@@ -167,6 +168,7 @@ fn pack_miss_prevents_any_host_calls() -> Result<(), PackError> {
         })))
     );
     assert!(calls.is_empty());
+    assert_eq!(Stage::ALL.map(|stage| *pack.coverage().get(stage)), before);
     Ok(())
 }
 
