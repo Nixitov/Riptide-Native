@@ -14,12 +14,13 @@ SCATTER_FUNCTIONS = (
     "XMemSetDescriptorUpdateScatterInfo",
 )
 SCATTER_HEADER = "applied scatter map transcript (seq frame [VA trace-page]...):"
+MAX_UNSIGNED = (1 << 64) - 1
 
 
 def number(value):
     if isinstance(value, str):
-        return int(value, 16 if value.lower().startswith("0x") else 10)
-    if type(value) is int and value >= 0:
+        value = int(value, 16 if value.lower().startswith("0x") else 10)
+    if type(value) is int and 0 <= value <= MAX_UNSIGNED:
         return value
     raise ValueError(f"invalid unsigned number: {value!r}")
 

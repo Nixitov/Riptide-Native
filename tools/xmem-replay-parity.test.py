@@ -31,6 +31,42 @@ def transcript(*rows):
 
 
 class ReplayParityTest(unittest.TestCase):
+    def test_unsigned_u64_bounds_preserve_decimal_and_hex_forms(self):
+        maximum = 2**64 - 1
+        self.assertEqual(parity.number(maximum), maximum)
+        self.assertEqual(parity.number(str(maximum)), maximum)
+        self.assertEqual(parity.number(hex(maximum)), maximum)
+
+    def test_out_of_range_numbers_are_cli_input_errors_without_parity(self):
+        cases = (
+            ("trace", '{"fn":"XMemMapPhysicalPages","seq":7,"frame":0,'
+             '"address":"0x10000","n":1,"pages":["-1"]}\n',
+             transcript().getvalue(), False, "trace line 1: seq=7: invalid unsigned number: -1\n"),
+            ("transcript", trace((7, 0, 0x10000, 20)).getvalue(),
+             transcript((7, 0, 0x10000, 20)).getvalue().replace(
+                 "7 0 0x10000 20", f"7 0 {2**64} 20"), False,
+             f"transcript line 4: invalid unsigned number: {2**64}\n"),
+            ("scatter", '{"fn":"XMemMapPhysicalPagesScatter","seq":"0x10000000000000000",'
+             '"frame":0,"n":1,"addresses":["0x10000"],"pages":[20]}\n',
+             "XMem replay (synthetic)\n"
+             "applied scatter map transcript (seq frame [VA trace-page]...):\n7 0 0x10000 20\n",
+             True, f"trace line 1: invalid unsigned number: {2**64}\n"),
+        )
+        for label, raw_trace, raw_transcript, scatter, diagnostic in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                trace_path = Path(directory) / "trace.jsonl"
+                transcript_path = Path(directory) / "transcript.txt"
+                trace_path.write_text(raw_trace, encoding="utf-8")
+                transcript_path.write_text(raw_transcript, encoding="utf-8")
+                command = [sys.executable, SPEC.origin]
+                if scatter:
+                    command.append("--scatter")
+                command.extend([trace_path, transcript_path])
+                result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 2, label)
+            self.assertEqual(result.stderr, diagnostic, label)
+            self.assertEqual(result.stdout, "", label)
+
     def test_incomplete_one_page_trace_record_is_a_cli_input_error(self):
         malformed = (
             ('{"fn":"XMemMapPhysicalPages","seq":7,"frame":0,'
