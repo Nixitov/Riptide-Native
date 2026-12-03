@@ -15,10 +15,11 @@ $root = Join-Path ([System.IO.Path]::GetTempPath()) ('evidence-index-selftest-' 
 $index = Join-Path $root 'INDEX.md'
 
 function Assert-Run {
-    param([int]$Code, [string]$Message, [switch]$Check)
+    param([int]$Code, [string]$Message, [switch]$Check, [switch]$Strict)
 
     $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $generator, '-Path', $root)
     if ($Check) { $arguments += '-Check' }
+    if ($Strict) { $arguments += '-Strict' }
     $output = & $hostExe @arguments | Out-String
     if ($LASTEXITCODE -ne $Code -or -not $output.Contains($Message)) {
         throw "Expected exit $Code and '$Message'; got exit ${LASTEXITCODE}: $output"
@@ -233,6 +234,40 @@ echo fallback
     # Valid link: the fixtures already in the tree produce clean link targets; confirm
     # that -Check passes (no link errors) on a freshly generated, current index.
     Assert-Run 0 'docs/evidence/INDEX.md is up to date' -Check
+
+    # -- Evidence-content link fixtures --
+    # A relative link inside an entry resolves; a fenced code sample that looks like
+    # a link is ignored; an external URL is ignored.
+    $linkTarget = Join-Path $root 'linked-target-2026-12-04.md'
+    [System.IO.File]::WriteAllText($linkTarget, "# Linked target 2026-12-04`n")
+    $linkOk = Join-Path $root 'link-ok-2026-12-04.md'
+    [System.IO.File]::WriteAllText($linkOk, @'
+# Link ok 2026-12-04
+
+See [the target](linked-target-2026-12-04.md#top) and [outside](https://example.invalid/x).
+
+```python
+result = suite['run_scatter'](fixture.raw, rows)
+```
+'@)
+    $linkBroken = Join-Path $root 'link-broken-2026-12-04.md'
+    [System.IO.File]::WriteAllText($linkBroken, @'
+# Link broken 2026-12-04
+
+See [the missing target](missing-target-2026-12-04.md).
+'@)
+    Assert-Run 0 'INDEX.md'
+    # Default -Check keeps the index contract only.
+    Assert-Run 0 'docs/evidence/INDEX.md is up to date' -Check
+    # -Strict names the broken entry link and exits 1.
+    Assert-Run 1 'link-broken-2026-12-04.md: broken link missing-target-2026-12-04.md not found' -Check -Strict
+
+    Remove-Item -LiteralPath $linkBroken -Force
+    Assert-Run 0 'INDEX.md'
+    Assert-Run 0 'docs/evidence/INDEX.md is up to date' -Check -Strict
+
+    Remove-Item -LiteralPath $linkTarget, $linkOk -Force
+    Assert-Run 0 'INDEX.md'
 
     # Dead link: add a dated file, regenerate (index now references it), delete the
     # file, and confirm -Check reports the named error.

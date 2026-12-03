@@ -18,11 +18,18 @@ or absent command is shown as "no command" and is not an error.
 An undated file goes in the Missing dates summary and causes exit 1 in either
 mode. Only the generated index is written, as UTF-8 without BOM with LF endings.
 
+With `-Strict`, a relative link inside an evidence entry must also resolve.
+Fenced code and inline code spans are skipped so a code sample cannot look like
+a link. The strict mode is intended for a CI `-Check` gate.
+
 .PARAMETER Path
 Evidence directory. Defaults to ../docs/evidence relative to this script.
 
 .PARAMETER Check
 Compare the index bytes without writing. Exit 1 if missing or stale.
+
+.PARAMETER Strict
+Also validate the relative links inside every evidence entry. Use with -Check.
 
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/evidence-index.ps1
@@ -33,7 +40,8 @@ pwsh -NoProfile -File tools/evidence-index.ps1 -Check
 [CmdletBinding()]
 param(
     [string]$Path = '',
-    [switch]$Check
+    [switch]$Check,
+    [switch]$Strict
 )
 
 $ErrorActionPreference = 'Stop'
@@ -121,6 +129,49 @@ foreach ($relative in $paths) {
             $linkErrors.Add("entry $relative -> $link escapes docs/evidence/")
         } elseif (-not [System.IO.File]::Exists($resolved)) {
             $linkErrors.Add("entry $relative -> $link not found")
+        }
+    }
+    if ($Strict) {
+        # Validate relative links inside the entry. Skip fenced code and inline
+        # code spans so a code sample cannot be mistaken for a markdown link.
+        $inFence = $false
+        $fenceChar = ''
+        $fenceLength = 0
+        foreach ($line in [System.IO.File]::ReadLines($file)) {
+            if ($inFence) {
+                if ($line -cmatch ('^ {0,3}' + [regex]::Escape($fenceChar) + '{' + $fenceLength + ',}[ \t]*$')) {
+                    $inFence = $false
+                }
+                continue
+            }
+            if ($line -cmatch '^ {0,3}(`{3,}|~{3,})') {
+                $fenceChar = [string]$Matches[1][0]
+                $fenceLength = $Matches[1].Length
+                $inFence = $true
+                continue
+            }
+            $prose = [regex]::Replace($line, '(`+)([^`]*?)\1', '')
+            foreach ($match in [regex]::Matches($prose, '\]\(\s*(<[^>]*>|[^)\s]+)')) {
+                $target = $match.Groups[1].Value.Trim()
+                if ($target.StartsWith('<') -and $target.EndsWith('>')) {
+                    $target = $target.Substring(1, $target.Length - 2)
+                }
+                if ($target -match '^(?:https?://|mailto:|#)' -or $target.StartsWith('//')) { continue }
+                $target = ($target -replace '#.*$', '') -replace '\?.*$', ''
+                if (-not $target) { continue }
+                $target = [Uri]::UnescapeDataString($target)
+                try {
+                    $targetPath = Join-Path (Split-Path -Parent $file) $target
+                    $targetFull = [System.IO.Path]::GetFullPath($targetPath)
+                } catch {
+                    $linkErrors.Add("entry ${relative}: broken link $target (invalid path)")
+                    continue
+                }
+                if (-not [System.IO.File]::Exists($targetFull) -and
+                    -not [System.IO.Directory]::Exists($targetFull)) {
+                    $linkErrors.Add("entry ${relative}: broken link $target not found")
+                }
+            }
         }
     }
     $summary = 'no command'

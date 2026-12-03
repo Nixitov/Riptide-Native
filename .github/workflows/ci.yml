@@ -25,9 +25,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check the evidence index
+      # The strict check fails on a stale index, a missing entry, a broken index
+      # link, or a broken relative link inside an evidence entry (#464).
+      - name: Check the evidence contract
         shell: pwsh
-        run: ./tools/evidence-index.ps1 -Check
+        run: ./tools/evidence-index.ps1 -Check -Strict
 
       - name: Self-test evidence-index
         shell: pwsh
