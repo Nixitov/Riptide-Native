@@ -366,7 +366,14 @@ mod tests {
         values.into_iter().flat_map(u32::to_le_bytes).collect()
     }
 
-    fn compute() -> Vec<u8> {
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        hex.lines()
+            .flat_map(|line| (0..line.len()).step_by(2).map(move |i| &line[i..i + 2]))
+            .map(|pair| u8::from_str_radix(pair, 16).unwrap())
+            .collect()
+    }
+
+    fn compute(scratch_count: Option<u32>) -> Vec<u8> {
         let mut module = Writer::default();
         let void = module.void();
         let ty = module.func_ty(void, vec![]);
@@ -389,22 +396,28 @@ mod tests {
         let ptr = module.ptr(ty);
         let buffer = module.undef(ptr);
         let buffer = module.md_value(buffer);
+        let scratch_size = module.i32(scratch_count.unwrap_or(1));
+        let scratch_size = module.md_value(scratch_size);
         let [cbv, srv, uav0, uav1] = [
-            ("Params", zero, zero),
-            ("Input", zero, zero),
-            ("Output", zero, zero),
-            ("Scratch", one, one),
+            ("Params", zero, zero, one),
+            ("Input", zero, zero, one),
+            ("Output", zero, zero, one),
+            ("Scratch", one, one, scratch_size),
         ]
-        .map(|(name, id, register)| {
+        .map(|(name, id, register, size)| {
             let name = module.md_str(name);
             module.md_node(
-                [id, buffer, name, zero, register, one, raw]
+                [id, buffer, name, zero, register, size, raw]
                     .map(Some)
                     .to_vec(),
             )
         });
         let srv = module.md_node(vec![Some(srv)]);
-        let uav = module.md_node(vec![Some(uav0), Some(uav1)]);
+        let mut uavs = vec![Some(uav0)];
+        if scratch_count.is_some() {
+            uavs.push(Some(uav1));
+        }
+        let uav = module.md_node(uavs);
         let cbv = module.md_node(vec![Some(cbv)]);
         let resources = module.md_node(vec![Some(srv), Some(uav), Some(cbv), None]);
         module.named_md("dx.resources", vec![resources]);
@@ -422,18 +435,21 @@ mod tests {
             has_counter: false,
             used_by_atomic64: false,
         };
-        let bindings = [
-            (ComputeResourceKind::ConstantBuffer, 0),
-            (ComputeResourceKind::Srv(ResourceViewKind::RawBuffer), 0),
-            (uav, 0),
-            (uav, 1),
-        ]
-        .map(|(kind, register)| ComputeResourceBinding {
+        let binding = |kind, first_register, last_register| ComputeResourceBinding {
             kind,
             space: 0,
-            first_register: register,
-            last_register: register,
-        });
+            first_register,
+            last_register,
+        };
+        let mut bindings = vec![
+            binding(ComputeResourceKind::ConstantBuffer, 0, 0),
+            binding(ComputeResourceKind::Srv(ResourceViewKind::RawBuffer), 0, 0),
+            binding(uav, 0, 0),
+        ];
+        if let Some(count) = scratch_count {
+            // Scratch starts at u1, so the inclusive end equals the count.
+            bindings.push(binding(uav, 1, count));
+        }
         let psv =
             Psv0::build_compute_with_resources([1, 1, 1], RuntimeVersion::V0, "main", &bindings)
                 .unwrap();
@@ -443,12 +459,12 @@ mod tests {
             .unwrap()
     }
 
-    fn root(scratch: u32) -> Vec<u8> {
+    fn root(scratch: u32, space: u32) -> Vec<u8> {
         // Root signature 1.1: root constants b0 and three root descriptors.
         words([
             2, 4, 24, 0, 120, 0, // Header.
             1, 0, 72, 3, 0, 84, 4, 0, 96, 4, 0, 108, // Parameters.
-            0, 0, 19, 0, 0, 0, 0, 0, 0, scratch, 0, 0, // Parameter payloads.
+            0, 0, 19, 0, 0, 0, 0, 0, 0, scratch, space, 0, // Parameter payloads.
         ])
     }
 
@@ -460,19 +476,14 @@ mod tests {
 
     #[test]
     fn reports_call_48_bindings_and_dword_count_from_dxc_root_signature() {
-        let hex = include_str!("../tests/fixtures/call-48-root.dxbc.hex");
-        let root = hex
-            .lines()
-            .flat_map(|line| (0..line.len()).step_by(2).map(move |i| &line[i..i + 2]))
-            .map(|pair| u8::from_str_radix(pair, 16).unwrap())
-            .collect::<Vec<_>>();
+        let root = decode_hex(include_str!("../tests/fixtures/call-48-root.dxbc.hex"));
         let rts0 = Container::parse_parts(&root)
             .unwrap()
             .into_iter()
             .find(|part| part.fourcc == *b"RTS0")
             .unwrap();
         assert_eq!(&root[rts0.data_range][..4], &1u32.to_le_bytes());
-        let (passed, report) = report(&compute(), &root);
+        let (passed, report) = report(&compute(Some(1)), &root);
         assert!(passed);
         assert_eq!(
             report.lines().collect::<Vec<_>>(),
@@ -491,29 +502,65 @@ mod tests {
 
     #[test]
     fn names_exactly_one_missing_resource_and_one_extra_register_after_a_move() {
-        let (passed, report) = report(&compute(), &root(2));
-        assert!(!passed);
-        let mismatches = report
-            .lines()
-            .filter(|line| line.starts_with("missing\t") || line.starts_with("extra\t"))
-            .collect::<Vec<_>>();
+        let shader = compute(Some(1));
+        for (register, space, extra) in [(2, 0, "u2 space0"), (1, 1, "u1 space1")] {
+            let (passed, report) = report(&shader, &root(register, space));
+            assert!(!passed, "{report}");
+            let mismatches = report
+                .lines()
+                .filter(|line| line.starts_with("missing\t") || line.starts_with("extra\t"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                mismatches,
+                [
+                    "missing\tu1 space0\tScratch",
+                    &format!("extra\t{extra}\t<root only>"),
+                ],
+            );
+            println!("{}", mismatches.join("\n"));
+        }
+    }
+
+    #[test]
+    fn b0_covers_only_the_cbv_when_all_three_classes_use_register_zero() {
+        // Root signature 1.1 with only a CBV descriptor at b0 space0.
+        let root = words([2, 1, 24, 0, 0, 0, 2, 0, 36, 0, 0, 0]);
+        let (passed, report) = report(&compute(None), &root);
+        assert!(!passed, "{report}");
         assert_eq!(
-            mismatches,
+            report.lines().collect::<Vec<_>>(),
             [
-                "missing\tu1 space0\tScratch",
-                "extra\tu2 space0\t<root only>"
-            ]
+                "RESULT\tREGISTER\tRESOURCE",
+                "present\tb0 space0\tParams",
+                "missing\tt0 space0\tInput",
+                "missing\tu0 space0\tOutput",
+            ],
         );
-        println!("{}", mismatches.join("\n"));
+    }
+
+    #[test]
+    fn unbounded_psv_range_requires_coverage_through_the_last_register() {
+        let (passed, report) = report(&compute(Some(u32::MAX)), &root(1, 0));
+        assert!(!passed, "{report}");
+        assert_eq!(
+            report
+                .lines()
+                .filter(|line| line.ends_with("\tScratch"))
+                .collect::<Vec<_>>(),
+            [
+                "present\tu1 space0\tScratch",
+                "missing\tu2-u4294967295 space0\tScratch",
+            ],
+        );
     }
 
     #[test]
     fn reports_but_accepts_extra_root_bindings() {
-        let mut root = root(1);
+        let mut root = root(1, 0);
         // Add a compute-visible static sampler at s3 in space4.
         root[12..16].copy_from_slice(&1u32.to_le_bytes());
         root.extend(words([0, 1, 1, 1, 0, 1, 1, 0, 0, 0, 3, 4, 0]));
-        let (passed, report) = report(&compute(), &root);
+        let (passed, report) = report(&compute(Some(1)), &root);
         assert!(passed);
         assert!(
             report
@@ -525,8 +572,7 @@ mod tests {
 
     #[test]
     fn checks_descriptor_ranges_in_a_wrapped_root_signature() {
-        const CS_RESOURCES: &[u8] =
-            include_bytes!("../../riptide-dxbc/tests/fixtures/cs_resources/cs_6_0.dxbc");
+        let shader = decode_hex(include_str!("../tests/fixtures/cs-resources.dxbc.hex"));
         // Root signature 1.0: CBV b7 space1, UAV u2 space3, static sampler
         // s1 space2 and an SRV table for t4 onwards (shader needs t3-t4).
         let mut payload = words([
@@ -565,11 +611,10 @@ mod tests {
         root.extend(words([size]));
         root.extend(payload);
 
-        let (passed, report) = report(CS_RESOURCES, &root);
+        let (passed, report) = report(&shader, &root);
         assert!(!passed);
         for (status, register) in [
             ("present", "b7 space1"),
-            ("present", "s1 space2"),
             ("missing", "t3 space2"),
             ("present", "t4 space2"),
             ("present", "u2 space3"),
@@ -582,6 +627,12 @@ mod tests {
                 "{report}"
             );
         }
+        assert!(
+            report
+                .lines()
+                .any(|line| line == "present\ts1 space2\tsource_sampler"),
+            "{report}"
+        );
         assert_eq!(report.lines().count(), 7);
     }
 
@@ -603,7 +654,7 @@ mod tests {
         let shader_path = dir.join("compute-without-psv0.dxbc");
         let root_path = dir.join("matching.rts0");
         fs::write(&shader_path, shader).unwrap();
-        fs::write(&root_path, root(1)).unwrap();
+        fs::write(&root_path, root(1, 0)).unwrap();
         let result = run(&shader_path, &root_path, io::sink());
         fs::remove_dir_all(dir).unwrap();
         let error = result.unwrap_err();

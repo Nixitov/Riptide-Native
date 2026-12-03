@@ -31,12 +31,22 @@ shader produces exactly these two differences:
 | missing | `u1 space0` | `Scratch` |
 | extra | `u2 space0` | `<root only>` |
 
+Moving `u1` to space 1 without changing the register also fails: the audit
+reports `u1 space0` as missing and `u1 space1` as extra. When the root
+signature binds only `b0 space0`, the audit reports `b0 space0` as present
+and `t0 space0` and `u0 space0` as missing.
+
 Missing bindings fail the audit; extra root slots are informational because a signature can be a superset. "Nothing stale" means every PSV0 resource has a binding, not that every root slot is used.
 
 A separate test keeps all four bindings and adds `s3 space4`. The audit
 reports the extra register and passes. The pinned resource fixture also
-checks descriptor-table coverage, an unbounded range, a static sampler,
-and nonzero register spaces.
+checks an unbounded descriptor table, nonzero register spaces, and the
+static sampler row `present s1 space2 source_sampler`.
+
+For an unbounded shader range, the audit checks every register from the PSV0
+lower bound through `u32::MAX`, not only the first register. When the shader
+declares an unbounded range starting at `u1 space0` and the signature covers
+only `u1`, the audit reports `u2-u4294967295 space0` as missing.
 
 The audit rejects `compute-without-psv0.dxbc` with the existing
 `Psv0Missing` diagnostic. The example names the input file in the error.
@@ -66,6 +76,21 @@ xxd -p -c 16 "$work/call-48.dxbc" \
   > crates/riptide-verify/tests/fixtures/call-48-root.dxbc.hex
 ```
 
+`crates/riptide-verify/tests/fixtures/cs-resources.dxbc.hex` contains the
+4,060-byte output of the same DXC build with reflection retained in DXIL.
+The decoded bytes have SHA-256
+`04ec1898b4ae0e1a8e83253f8d63c96976746f04e81f63a11b32ffb41b2a861f`.
+With the same `work` and `DXC_DIR`, run:
+
+```sh
+xvfb-run -a env WINEPREFIX="$work/wineprefix" WINEDEBUG=-all \
+  WINEDLLOVERRIDES='mscoree,mshtml=' wine "$DXC_DIR/dxc.exe" \
+  -T cs_6_0 -E main -Qkeep_reflect_in_dxil -Fo "$work/cs-resources.dxbc" \
+  crates/riptide-dxbc/tests/fixtures/cs_resources/cs_6_0.hlsl
+xxd -p -c 16 "$work/cs-resources.dxbc" \
+  > crates/riptide-verify/tests/fixtures/cs-resources.dxbc.hex
+```
+
 ## Usage
 
 To audit another pair, run:
@@ -78,3 +103,4 @@ The second argument accepts a DXBC file with an `RTS0` part or a bare
 `RTS0` payload. The audit supports root signature 1.0 and 1.1, not 1.2.
 The 1.1 tests use synthetic signatures only.
 It checks register coverage, not root-signature compatibility on a device.
+The audit does not check whether root descriptors can bind typed SRVs, typed UAVs, or structured UAVs with counters.
