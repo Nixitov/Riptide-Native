@@ -738,6 +738,108 @@ fn rejects_more_than_eight_render_targets() {
     );
 }
 
+fn assert_target_zero_logic_op_rejected(blend_enable: bool, independent_blend_enable: bool) {
+    let (bytes, keys) = pack_bytes([(Stage::Vs, b"vertex"), (Stage::Ps, b"pixel")]);
+    let mut state = GraphicsState {
+        rtv_formats: &[Format(28)], // R8G8B8A8_UNORM
+        ..GraphicsState::default()
+    };
+    state.blend_state.render_target[0].logic_op_enable = true;
+    state.blend_state.render_target[0].blend_enable = blend_enable;
+    state.blend_state.independent_blend_enable = independent_blend_enable;
+    let mut pack = Pack::parse(&bytes).unwrap();
+    let mut device = FakeDevice::default();
+
+    let result = build_and_create(
+        &mut device,
+        &mut pack,
+        &keys,
+        &RootSignatureDesc::default(),
+        PipelineKind::Graphics(&state),
+    );
+    assert!(device.creates.is_empty(), "{:?}", device.creates);
+    assert_eq!(
+        result,
+        Err(PsoError::TargetZeroLogicOpBlendConflict {
+            blend_enable,
+            independent_blend_enable,
+        })
+    );
+}
+
+#[test]
+fn rejects_target_zero_logic_op_with_blend_enabled() {
+    assert_target_zero_logic_op_rejected(true, false);
+}
+
+#[test]
+fn rejects_target_zero_logic_op_with_independent_blend_enabled() {
+    assert_target_zero_logic_op_rejected(false, true);
+}
+
+#[test]
+fn preserves_blend_state_outside_target_zero_logic_op_conflicts() {
+    let (bytes, keys) = pack_bytes([(Stage::Vs, b"vertex"), (Stage::Ps, b"pixel")]);
+    let mut pack = Pack::parse(&bytes).unwrap();
+    let formats = [Format(28); 2]; // R8G8B8A8_UNORM
+    let default = GraphicsState::default().blend_state;
+
+    let mut logic_only = default;
+    logic_only.render_target[0].logic_op_enable = true;
+
+    let mut independent = default;
+    independent.independent_blend_enable = true;
+    independent.render_target[0].blend_enable = true;
+
+    let mut other_target = independent;
+    other_target.render_target[1].logic_op_enable = true;
+    other_target.render_target[1].blend_enable = true;
+
+    let mut no_targets = logic_only;
+    no_targets.render_target[0].blend_enable = true;
+    no_targets.independent_blend_enable = true;
+
+    for (blend_state, rtv_formats) in [
+        (logic_only, &formats[..1]),
+        (independent, &formats[..]),
+        (other_target, &formats[..]),
+        (other_target, &formats[..1]),
+        (no_targets, &formats[..0]),
+    ] {
+        let state = GraphicsState {
+            blend_state,
+            rtv_formats,
+            ..GraphicsState::default()
+        };
+        let mut expected_formats = [Format::UNKNOWN; MAX_RENDER_TARGETS];
+        expected_formats[..rtv_formats.len()].copy_from_slice(rtv_formats);
+        let mut device = FakeDevice {
+            expected_graphics: Some(GraphicsPipelineDesc {
+                vs: Some(b"vertex"),
+                ps: Some(b"pixel"),
+                blend_state,
+                num_render_targets: rtv_formats.len() as u32,
+                rtv_formats: expected_formats,
+                ..default_graphics_desc()
+            }),
+            ..FakeDevice::default()
+        };
+
+        build_and_create(
+            &mut device,
+            &mut pack,
+            &keys,
+            &RootSignatureDesc::default(),
+            PipelineKind::Graphics(&state),
+        )
+        .unwrap();
+        assert!(matches!(
+            device.creates.as_slice(),
+            [Create::RootSignature, Create::Graphics { .. }]
+        ));
+    }
+}
+
 #[test]
 fn rejects_forced_sampling_with_depth_or_stencil_before_creation() {
     let (bytes, keys) = pack_bytes([(Stage::Vs, b"vertex"), (Stage::Ps, b"pixel")]);

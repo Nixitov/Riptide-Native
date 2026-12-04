@@ -114,6 +114,13 @@ pub enum PsoError<E> {
         depth_enable: bool,
         stencil_enable: bool,
     },
+    #[error(
+        "render_target[0].logic_op_enable requires render_target[0].blend_enable and independent_blend_enable to be false (blend_enable={blend_enable}, independent_blend_enable={independent_blend_enable})"
+    )]
+    TargetZeroLogicOpBlendConflict {
+        blend_enable: bool,
+        independent_blend_enable: bool,
+    },
     #[error("could not create root signature: {0}")]
     RootSignature(#[source] E),
     #[error("could not create pipeline: {0}")]
@@ -217,6 +224,19 @@ where
                     forced_sample_count,
                     depth_enable,
                     stencil_enable,
+                }
+                .into());
+            }
+
+            let target_zero = state.blend_state.render_target[0];
+            let independent_blend_enable = state.blend_state.independent_blend_enable;
+            if count != 0
+                && target_zero.logic_op_enable
+                && (target_zero.blend_enable || independent_blend_enable)
+            {
+                return Err(PsoError::TargetZeroLogicOpBlendConflict {
+                    blend_enable: target_zero.blend_enable,
+                    independent_blend_enable,
                 }
                 .into());
             }
