@@ -335,7 +335,7 @@ pub struct Pack<'a> {
     bytes: &'a [u8],
     entries: Vec<Entry>,
     coverage: Coverage,
-    verified: Vec<bool>,
+    blob_checks: Vec<Option<bool>>,
     blob_hashes: u64,
 }
 
@@ -347,12 +347,12 @@ impl<'a> Pack<'a> {
     /// ends before the declared end of the blob.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, PackError> {
         let parsed = parse_structure(bytes, true)?;
-        let verified = vec![true; parsed.entries.len()];
+        let blob_checks = vec![Some(true); parsed.entries.len()];
         Ok(Self {
             bytes,
             entries: parsed.entries,
             coverage: parsed.coverage,
-            verified,
+            blob_checks,
             blob_hashes: 0,
         })
     }
@@ -392,7 +392,7 @@ impl<'a> Pack<'a> {
             self.bytes,
             &self.entries[index],
             index,
-            &mut self.verified,
+            &mut self.blob_checks,
             &mut self.blob_hashes,
         )?;
         self.coverage.stages[key.stage as usize].hits = self.coverage.stages[key.stage as usize]
@@ -428,7 +428,7 @@ pub struct PackReader {
     bytes: Vec<u8>,
     entries: Vec<Entry>,
     coverage: Coverage,
-    verified: Vec<bool>,
+    blob_checks: Vec<Option<bool>>,
     blob_hashes: u64,
 }
 
@@ -436,12 +436,12 @@ impl PackReader {
     /// Open a pack, validating its structure and root but not every blob.
     pub fn open(bytes: Vec<u8>) -> Result<Self, PackError> {
         let parsed = parse_structure(&bytes, false)?;
-        let verified = vec![false; parsed.entries.len()];
+        let blob_checks = vec![None; parsed.entries.len()];
         Ok(Self {
             bytes,
             entries: parsed.entries,
             coverage: parsed.coverage,
-            verified,
+            blob_checks,
             blob_hashes: 0,
         })
     }
@@ -482,7 +482,7 @@ impl PackReader {
             &self.bytes,
             &self.entries[index],
             index,
-            &mut self.verified,
+            &mut self.blob_checks,
             &mut self.blob_hashes,
         )?;
         let row = &mut self.coverage.stages[key.stage as usize];
@@ -571,16 +571,17 @@ fn verify_blob(
     bytes: &[u8],
     entry: &Entry,
     index: usize,
-    verified: &mut [bool],
+    blob_checks: &mut [Option<bool>],
     blob_hashes: &mut u64,
 ) -> Result<(), PackLookupError> {
-    if verified[index] {
-        return Ok(());
+    let matches = *blob_checks[index].get_or_insert_with(|| {
+        let hash = blake3::hash(&bytes[entry.blob_range.clone()]);
+        *blob_hashes += 1;
+        hash.as_bytes() == &entry.blob_hash
+    });
+    if matches {
+        Ok(())
+    } else {
+        Err(PackLookupError::BlobHashMismatch { entry: index })
     }
-    if blake3::hash(&bytes[entry.blob_range.clone()]).as_bytes() != &entry.blob_hash {
-        return Err(PackLookupError::BlobHashMismatch { entry: index });
-    }
-    verified[index] = true;
-    *blob_hashes += 1;
-    Ok(())
 }

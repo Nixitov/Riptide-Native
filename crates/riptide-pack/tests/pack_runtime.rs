@@ -1,4 +1,4 @@
-use riptide_pack::{PackReader, PipelineKey, Stage};
+use riptide_pack::{PackLookupError, PackReader, PipelineKey, Stage};
 
 #[test]
 fn thousand_entry_reader_hashes_each_blob_once() {
@@ -27,6 +27,46 @@ fn thousand_entry_reader_hashes_each_blob_once() {
         reader.blob_hashes(),
         reader.entries().count()
     );
+}
+
+#[test]
+fn reader_hashes_a_mismatched_blob_once() {
+    const DIRECTORY_START: usize = 44;
+    const ENTRY_LEN: usize = 81;
+    const BLOB_HASH_OFFSET: usize = 49;
+
+    let mut builder = riptide_pack::PackBuilder::default();
+    let bad = builder
+        .add(Stage::Cs, b"bad", b"", b"first blob".to_vec())
+        .unwrap();
+    let good_blob = b"valid blob";
+    let good = builder
+        .add(Stage::Cs, b"good", b"", good_blob.to_vec())
+        .unwrap();
+    let (mut bytes, manifest) = builder.build().unwrap();
+    let index = manifest
+        .pipelines
+        .iter()
+        .position(|entry| entry.key == bad)
+        .unwrap();
+    bytes[DIRECTORY_START + index * ENTRY_LEN + BLOB_HASH_OFFSET] ^= 1;
+    let directory_end = DIRECTORY_START + manifest.pipelines.len() * ENTRY_LEN;
+    let root = blake3::hash(&bytes[DIRECTORY_START..directory_end]);
+    bytes[12..DIRECTORY_START].copy_from_slice(root.as_bytes());
+
+    let mut reader = PackReader::open(bytes).unwrap();
+    assert_eq!(reader.blob_hashes(), 0);
+    for _ in 0..2 {
+        assert_eq!(
+            reader.lookup(&bad),
+            Err(PackLookupError::BlobHashMismatch { entry: index })
+        );
+    }
+    assert_eq!(reader.blob_hashes(), 1);
+    assert_eq!(reader.lookup(&good), Ok(good_blob.as_slice()));
+    assert_eq!(reader.blob_hashes(), 2);
+    assert_eq!(reader.coverage().get(Stage::Cs).hits, 1);
+    assert_eq!(reader.coverage().get(Stage::Cs).misses, 0);
 }
 
 #[test]
