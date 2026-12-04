@@ -11,7 +11,19 @@ use std::process::ExitCode;
 
 use riptide_pack::{PackBuilder, PackError};
 use riptide_render::roots::{native_pack_flags, native_pack_key, native_pack_stage};
-use riptide_shader::emit::{encode_host_shader, translate};
+use riptide_shader::emit::{HostShader, encode_host_shader, translate};
+
+const HELP: &str = "\
+usage: native_pack <container> <out.hsh> [node_mask] [flags]
+       native_pack --merge <out.hsh> <existing.hsh> <container>...
+       native_pack --merge-manifest [--allow-partial] <out.hsh> <existing.hsh> <manifest.tsv>
+
+--merge-manifest rows are tab-separated: <container> <node_mask> <flags>
+[<expected-key>]. By default a row that cannot be read, translated or verified,
+or whose key does not match the expected column, makes the merge exit nonzero
+and no pack is written. --allow-partial writes the pack and exits 0 so a
+historical partial merge can be reproduced.
+";
 
 fn number(text: &str) -> Option<u32> {
     match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
@@ -48,6 +60,7 @@ enum Command {
         output: PathBuf,
         existing: PathBuf,
         manifest: PathBuf,
+        allow_partial: bool,
     },
 }
 
@@ -64,17 +77,22 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, &'static st
         });
     }
     if args.next_if(|arg| arg == "--merge-manifest").is_some() {
-        let (Some(output), Some(existing), Some(manifest)) =
-            (args.next(), args.next(), args.next())
-        else {
+        let rest: Vec<String> = args.collect();
+        let allow_partial = rest.iter().any(|arg| arg == "--allow-partial");
+        let positional: Vec<&String> = rest
+            .iter()
+            .filter(|arg| *arg != "--allow-partial")
+            .collect();
+        if positional.len() != 3 {
             return Err(
-                "usage: native_pack --merge-manifest <out.hsh> <existing.hsh> <manifest.tsv>",
+                "usage: native_pack --merge-manifest [--allow-partial] <out.hsh> <existing.hsh> <manifest.tsv>",
             );
-        };
+        }
         return Ok(Command::MergeManifest {
-            output: output.into(),
-            existing: existing.into(),
-            manifest: manifest.into(),
+            output: positional[0].into(),
+            existing: positional[1].into(),
+            manifest: positional[2].into(),
+            allow_partial,
         });
     }
 
@@ -147,6 +165,7 @@ fn reject_aliases(command: &Command) -> Result<(), String> {
             output,
             existing,
             manifest,
+            ..
         } => {
             let output_path = canonical_output(output)?;
             let existing_path = canonical(existing)?;
@@ -193,7 +212,12 @@ fn main() -> ExitCode {
 }
 
 fn run(args: impl Iterator<Item = String>) -> ExitCode {
-    let command = match parse_args(args) {
+    let args: Vec<String> = args.collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        print!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    let command = match parse_args(args.into_iter()) {
         Ok(command) => command,
         Err(error) => {
             eprintln!("{error}");
@@ -220,7 +244,8 @@ fn run(args: impl Iterator<Item = String>) -> ExitCode {
             output,
             existing,
             manifest,
-        } => merge_manifest(output, existing, manifest),
+            allow_partial,
+        } => return merge_manifest(output, existing, manifest, allow_partial),
     }
     ExitCode::SUCCESS
 }
@@ -343,11 +368,144 @@ fn manifest_row(line: &str) -> Option<(PathBuf, u32, u32, Option<String>)> {
     Some((PathBuf::from(container), node_mask, pso_flags, expected))
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MergeCounts {
+    merged: u64,
+    failed: u64,
+    mismatch: u64,
+    duplicate: u64,
+}
+
+impl MergeCounts {
+    /// A failed or mismatched row makes the whole merge untrustworthy. A
+    /// duplicate is the normal result of re-running a manifest over a pack
+    /// that already holds the entry, so it does not close the merge.
+    fn fail_closed(&self) -> bool {
+        self.failed > 0 || self.mismatch > 0
+    }
+
+    fn record(&mut self, result: RowResult) {
+        match result {
+            RowResult::Merged => self.merged += 1,
+            RowResult::Failed => self.failed += 1,
+            RowResult::Mismatch => self.mismatch += 1,
+            RowResult::Duplicate => self.duplicate += 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowResult {
+    Merged,
+    Failed,
+    Mismatch,
+    Duplicate,
+}
+
+fn merge_exit(counts: &MergeCounts, allow_partial: bool) -> ExitCode {
+    if counts.fail_closed() && !allow_partial {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+type TranslateRow<'a> = &'a mut dyn FnMut(&[u8]) -> Result<HostShader, String>;
+type VerifyRow<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), Vec<String>>;
+
+#[allow(clippy::too_many_arguments)]
+fn manifest_row_outcome(
+    builder: &mut PackBuilder,
+    input: &Path,
+    node_mask: u32,
+    pso_flags: u32,
+    expected: Option<&str>,
+    line: usize,
+    translate_row: TranslateRow<'_>,
+    verify_row: VerifyRow<'_>,
+) -> RowResult {
+    let container = match std::fs::read(input) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!(
+                "NATIVE-PACK manifest read {} line {}: {error}",
+                input.display(),
+                line
+            );
+            return RowResult::Failed;
+        }
+    };
+    let host = match translate_row(&container) {
+        Ok(host) => host,
+        Err(error) => {
+            eprintln!(
+                "NATIVE-PACK manifest translate {} line {}: {error}",
+                input.display(),
+                line
+            );
+            return RowResult::Failed;
+        }
+    };
+    if let Err(diagnostics) = verify_row(&host.dxil) {
+        for diagnostic in diagnostics {
+            eprintln!(
+                "NATIVE-PACK manifest verify {} line {}: {diagnostic}",
+                input.display(),
+                line
+            );
+        }
+        return RowResult::Failed;
+    }
+    let Some(stage) = native_pack_stage(host.stage) else {
+        eprintln!("NATIVE-PACK manifest unsupported stage {:?}", host.stage);
+        return RowResult::Failed;
+    };
+    let Some(key) = native_pack_key(host.stage, &container, node_mask, pso_flags) else {
+        eprintln!("NATIVE-PACK manifest unsupported stage {:?}", host.stage);
+        return RowResult::Failed;
+    };
+    let key_hex: String = key.hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    if let Some(expected) = expected
+        && expected != key_hex
+    {
+        eprintln!(
+            "NATIVE-PACK manifest key mismatch {} line {} expected={expected} computed={key_hex}",
+            input.display(),
+            line
+        );
+        return RowResult::Mismatch;
+    }
+    let flags = native_pack_flags(node_mask, pso_flags);
+    let blob = encode_host_shader(&host);
+    match builder.add(stage, &container, &flags, blob) {
+        Ok(_) => RowResult::Merged,
+        Err(PackError::DuplicateKey) => RowResult::Duplicate,
+        Err(error) => {
+            eprintln!(
+                "NATIVE-PACK manifest add {} line {}: {error}",
+                input.display(),
+                line
+            );
+            RowResult::Failed
+        }
+    }
+}
+
 /// Merge a per-container manifest. Each row carries its own node mask and PSO
 /// flags, because the pack key includes both; a single (0, 0) default would
 /// miss the node-mask-1 compute PSOs. The expected key column is checked
 /// before insertion, so a mismatched translation is counted, not packed.
-fn merge_manifest(output: PathBuf, existing: PathBuf, manifest: PathBuf) {
+///
+/// A failed or mismatched row closes the merge by default: the summary still
+/// names the counters, but the output pack is not written and the exit status
+/// is nonzero. `--allow-partial` writes it and exits 0 for historical
+/// reproduction.
+fn merge_manifest(
+    output: PathBuf,
+    existing: PathBuf,
+    manifest: PathBuf,
+    allow_partial: bool,
+) -> ExitCode {
     // The translated entries join the pack key with the host's wave limit, and
     // the runtime derives the same limit from its adapter, so the offline pack
     // must be built for the host it will run on (as `merge_packs` and
@@ -391,85 +549,33 @@ fn merge_manifest(output: PathBuf, existing: PathBuf, manifest: PathBuf) {
             std::process::exit(2);
         }
     };
-    let mut merged = 0u64;
-    let mut failed = 0u64;
-    let mut mismatch = 0u64;
-    let mut duplicate = 0u64;
+    let mut counts = MergeCounts::default();
+    let mut translate_row =
+        |container: &[u8]| translate(container).map_err(|error| error.to_string());
+    let mut verify_row = |dxil: &[u8]| -> Result<(), Vec<String>> {
+        riptide_verify::verify_with_psv0(dxil)
+            .map(|_| ())
+            .map_err(|diagnostics| {
+                diagnostics
+                    .into_iter()
+                    .map(|diagnostic| diagnostic.to_string())
+                    .collect()
+            })
+    };
     for (index, line) in text.lines().enumerate() {
         let Some((input, node_mask, pso_flags, expected)) = manifest_row(line) else {
             continue;
         };
-        let container = match std::fs::read(&input) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                eprintln!(
-                    "NATIVE-PACK manifest read {} line {}: {error}",
-                    input.display(),
-                    index + 1
-                );
-                failed += 1;
-                continue;
-            }
-        };
-        let host = match translate(&container) {
-            Ok(host) => host,
-            Err(error) => {
-                eprintln!(
-                    "NATIVE-PACK manifest translate {} line {}: {error}",
-                    input.display(),
-                    index + 1
-                );
-                failed += 1;
-                continue;
-            }
-        };
-        if let Err(diagnostics) = riptide_verify::verify_with_psv0(&host.dxil) {
-            for diagnostic in diagnostics {
-                eprintln!(
-                    "NATIVE-PACK manifest verify {} line {}: {diagnostic}",
-                    input.display(),
-                    index + 1
-                );
-            }
-            failed += 1;
-            continue;
-        }
-        let Some(stage) = native_pack_stage(host.stage) else {
-            eprintln!("NATIVE-PACK manifest unsupported stage {:?}", host.stage);
-            failed += 1;
-            continue;
-        };
-        let Some(key) = native_pack_key(host.stage, &container, node_mask, pso_flags) else {
-            eprintln!("NATIVE-PACK manifest unsupported stage {:?}", host.stage);
-            failed += 1;
-            continue;
-        };
-        let key_hex: String = key.hash.iter().map(|byte| format!("{byte:02x}")).collect();
-        if let Some(expected) = expected.as_deref()
-            && expected != key_hex
-        {
-            eprintln!(
-                "NATIVE-PACK manifest key mismatch {} line {} expected={expected} computed={key_hex}",
-                input.display(),
-                index + 1
-            );
-            mismatch += 1;
-            continue;
-        }
-        let flags = native_pack_flags(node_mask, pso_flags);
-        let blob = encode_host_shader(&host);
-        match builder.add(stage, &container, &flags, blob) {
-            Ok(_) => merged += 1,
-            Err(PackError::DuplicateKey) => duplicate += 1,
-            Err(error) => {
-                eprintln!(
-                    "NATIVE-PACK manifest add {} line {}: {error}",
-                    input.display(),
-                    index + 1
-                );
-                failed += 1;
-            }
-        }
+        counts.record(manifest_row_outcome(
+            &mut builder,
+            &input,
+            node_mask,
+            pso_flags,
+            expected.as_deref(),
+            index + 1,
+            &mut translate_row,
+            &mut verify_row,
+        ));
     }
     let (bytes, _) = match builder.build() {
         Ok(built) => built,
@@ -478,15 +584,28 @@ fn merge_manifest(output: PathBuf, existing: PathBuf, manifest: PathBuf) {
             std::process::exit(1);
         }
     };
+    println!(
+        "NATIVE-PACK manifest merged={} failed={} mismatch={} duplicate={} pack={} path={}",
+        counts.merged,
+        counts.failed,
+        counts.mismatch,
+        counts.duplicate,
+        bytes.len(),
+        output.display()
+    );
+    let exit = merge_exit(&counts, allow_partial);
+    if exit != ExitCode::SUCCESS {
+        eprintln!(
+            "NATIVE-PACK manifest not written: failed={} mismatch={}; pass --allow-partial to reproduce the partial pack",
+            counts.failed, counts.mismatch
+        );
+        return exit;
+    }
     if let Err(error) = std::fs::write(&output, &bytes) {
         eprintln!("NATIVE-PACK write {}: {error}", output.display());
         std::process::exit(2);
     }
-    println!(
-        "NATIVE-PACK manifest merged={merged} failed={failed} mismatch={mismatch} duplicate={duplicate} pack={} path={}",
-        bytes.len(),
-        output.display()
-    );
+    ExitCode::SUCCESS
 }
 
 fn single_pack(input: PathBuf, output: PathBuf, node_mask: u32, pso_flags: u32) {
@@ -551,10 +670,27 @@ fn single_pack(input: PathBuf, output: PathBuf, node_mask: u32, pso_flags: u32) 
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, ExitCode, parse_args, parse_key_args, run};
+    use super::{
+        Command, ExitCode, HostShader, MergeCounts, PackBuilder, RowResult, manifest_row_outcome,
+        merge_exit, parse_args, parse_key_args, run,
+    };
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn fake_host() -> HostShader {
+        HostShader {
+            stage: riptide_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+        }
     }
 
     #[test]
@@ -616,6 +752,29 @@ mod tests {
                 output: "output.hsh".into(),
                 existing: "existing.hsh".into(),
                 manifest: "manifest.tsv".into(),
+                allow_partial: false,
+            })
+        );
+    }
+
+    #[test]
+    fn merge_manifest_opt_out_flag_is_parsed() {
+        assert_eq!(
+            parse_args(
+                args(&[
+                    "--merge-manifest",
+                    "--allow-partial",
+                    "output.hsh",
+                    "existing.hsh",
+                    "manifest.tsv"
+                ])
+                .into_iter()
+            ),
+            Ok(Command::MergeManifest {
+                output: "output.hsh".into(),
+                existing: "existing.hsh".into(),
+                manifest: "manifest.tsv".into(),
+                allow_partial: true,
             })
         );
     }
@@ -628,10 +787,89 @@ mod tests {
             &["input.xsc", "output.hsh", "1", "2", "3"],
             &["--merge", "output.hsh"],
             &["--merge-manifest", "output.hsh"],
+            &["--merge-manifest", "--allow-partial", "output.hsh"],
+            &[
+                "--merge-manifest",
+                "output.hsh",
+                "existing.hsh",
+                "manifest.tsv",
+                "extra",
+            ],
         ] {
             assert!(parse_args(args(values).into_iter()).is_err());
             assert_eq!(run(args(values).into_iter()), ExitCode::from(2));
         }
+    }
+
+    #[test]
+    fn help_exits_zero() {
+        assert_eq!(run(args(&["--help"]).into_iter()), ExitCode::SUCCESS);
+        assert_eq!(run(args(&["-h"]).into_iter()), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn merge_gate_closes_on_failures_and_mismatches() {
+        let failed = MergeCounts {
+            failed: 1,
+            ..MergeCounts::default()
+        };
+        assert_eq!(merge_exit(&failed, false), ExitCode::from(1));
+        assert_eq!(merge_exit(&failed, true), ExitCode::SUCCESS);
+
+        let mismatch = MergeCounts {
+            mismatch: 1,
+            ..MergeCounts::default()
+        };
+        assert_eq!(merge_exit(&mismatch, false), ExitCode::from(1));
+        assert_eq!(merge_exit(&mismatch, true), ExitCode::SUCCESS);
+
+        let duplicate = MergeCounts {
+            duplicate: 1,
+            ..MergeCounts::default()
+        };
+        assert_eq!(merge_exit(&duplicate, false), ExitCode::SUCCESS);
+        assert_eq!(
+            merge_exit(
+                &MergeCounts {
+                    merged: 1,
+                    ..MergeCounts::default()
+                },
+                false
+            ),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn verifier_failure_row_is_counted_and_closes_the_merge() {
+        let dir = std::env::temp_dir().join(format!("native-pack-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("row.xsc");
+        std::fs::write(&input, b"synthetic").unwrap();
+
+        let mut builder = PackBuilder::default();
+        let mut translate_row = |_container: &[u8]| Ok::<_, String>(fake_host());
+        let mut verify_row =
+            |_dxil: &[u8]| -> Result<(), Vec<String>> { Err(vec!["bad record".to_owned()]) };
+        let result = manifest_row_outcome(
+            &mut builder,
+            &input,
+            0,
+            0,
+            None,
+            1,
+            &mut translate_row,
+            &mut verify_row,
+        );
+        assert_eq!(result, RowResult::Failed);
+
+        let mut counts = MergeCounts::default();
+        counts.record(result);
+        assert_eq!(counts.failed, 1);
+        assert_eq!(merge_exit(&counts, false), ExitCode::from(1));
+        assert_eq!(merge_exit(&counts, true), ExitCode::SUCCESS);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
