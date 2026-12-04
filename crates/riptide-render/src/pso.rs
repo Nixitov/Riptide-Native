@@ -121,6 +121,13 @@ pub enum PsoError<E> {
         blend_enable: bool,
         independent_blend_enable: bool,
     },
+    #[error(
+        "input_layout[{index}] is per-vertex and requires instance_data_step_rate 0, got {instance_data_step_rate}"
+    )]
+    PerVertexStepRate {
+        index: usize,
+        instance_data_step_rate: u32,
+    },
     #[error("could not create root signature: {0}")]
     RootSignature(#[source] E),
     #[error("could not create pipeline: {0}")]
@@ -239,6 +246,19 @@ where
                     independent_blend_enable,
                 }
                 .into());
+            }
+
+            const PER_VERTEX_DATA: u32 = 0; // D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA
+            for (index, element) in state.input_layout.iter().enumerate() {
+                if element.input_slot_class == PER_VERTEX_DATA
+                    && element.instance_data_step_rate != 0
+                {
+                    return Err(PsoError::PerVertexStepRate {
+                        index,
+                        instance_data_step_rate: element.instance_data_step_rate,
+                    }
+                    .into());
+                }
             }
 
             let root_signature = device

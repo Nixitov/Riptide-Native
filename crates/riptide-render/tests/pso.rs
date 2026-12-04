@@ -168,15 +168,26 @@ fn creates_vertex_pixel_graphics_with_the_pack_blobs_and_graphics_state() {
         flags: 1, // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
         ..RootSignatureDesc::default()
     };
-    let layout = [InputElementDesc {
-        semantic_name: c"POSITION",
-        semantic_index: 0,
-        format: Format(6), // R32G32B32_FLOAT
-        input_slot: 0,
-        aligned_byte_offset: 0,
-        input_slot_class: 0, // PER_VERTEX_DATA
-        instance_data_step_rate: 0,
-    }];
+    let layout = [
+        InputElementDesc {
+            semantic_name: c"POSITION",
+            semantic_index: 0,
+            format: Format(6), // R32G32B32_FLOAT
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0, // PER_VERTEX_DATA
+            instance_data_step_rate: 0,
+        },
+        InputElementDesc {
+            semantic_name: c"COLOR",
+            semantic_index: 0,
+            format: Format(28), // R8G8B8A8_UNORM
+            input_slot: 1,
+            aligned_byte_offset: 0,
+            input_slot_class: 1, // PER_INSTANCE_DATA
+            instance_data_step_rate: 1,
+        },
+    ];
     let state = GraphicsState {
         input_layout: &layout,
         rtv_formats: &[Format(28), Format(10)],
@@ -735,6 +746,62 @@ fn rejects_more_than_eight_render_targets() {
         &keys,
         PipelineKind::Graphics(&state),
         PsoError::TooManyRenderTargets { count: 9 },
+    );
+}
+
+#[test]
+fn rejects_nonzero_per_vertex_step_rate_before_creation() {
+    let (bytes, keys) = pack_bytes([(Stage::Vs, b"vertex")]);
+    let mut pack = Pack::parse(&bytes).unwrap();
+    let root = RootSignatureDesc {
+        flags: 1, // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        ..RootSignatureDesc::default()
+    };
+    let position = InputElementDesc {
+        semantic_name: c"POSITION",
+        semantic_index: 0,
+        format: Format(6), // R32G32B32_FLOAT
+        input_slot: 0,
+        aligned_byte_offset: 0,
+        input_slot_class: 0, // PER_VERTEX_DATA
+        instance_data_step_rate: 0,
+    };
+    let layout = [
+        position,
+        InputElementDesc {
+            semantic_name: c"NORMAL",
+            input_slot: 1,
+            instance_data_step_rate: 1,
+            ..position
+        },
+    ];
+    let state = GraphicsState {
+        input_layout: &layout,
+        ..GraphicsState::default()
+    };
+    let mut device = FakeDevice {
+        expected_graphics: Some(GraphicsPipelineDesc {
+            vs: Some(b"vertex"),
+            input_layout: &layout,
+            ..default_graphics_desc()
+        }),
+        ..FakeDevice::default()
+    };
+
+    let result = build_and_create(
+        &mut device,
+        &mut pack,
+        &keys,
+        &root,
+        PipelineKind::Graphics(&state),
+    );
+    assert!(device.creates.is_empty(), "{:?}", device.creates);
+    assert_eq!(
+        result,
+        Err(PsoError::PerVertexStepRate {
+            index: 1,
+            instance_data_step_rate: 1,
+        })
     );
 }
 
