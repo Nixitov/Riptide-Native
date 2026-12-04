@@ -292,6 +292,29 @@ This note predates the metadata contract.
     Assert-Code -Result $modifiedLegacy -Expected 1 -Label 'changed/modified-legacy'
     Assert-Contains -Text $modifiedLegacy.Output -Needle 'legacy.md: missing command' -Label 'changed/modified-legacy'
 
+    # Pure renames into a new date directory must be checked on the new path.
+    Set-Content -LiteralPath (Join-Path $changedEvidence 'rename-bad-src.md') -Value $legacyInvalid -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $changedEvidence 'rename-valid-src.md') -Value $valid -Encoding UTF8
+    & git -C $changedRepo add -A
+    & git -C $changedRepo commit -q -m 'seed rename sources'
+    $renameBase = (& git -C $changedRepo rev-parse HEAD).Trim()
+
+    & git -C $changedRepo mv 'docs/evidence/rename-valid-src.md' 'docs/evidence/2026-12-02/renamed-valid.md'
+    & git -C $changedRepo commit -q -m 'rename valid entry'
+    $renamedValid = Invoke-Checker -ScanPath $changedEvidence -Changed $renameBase -Strict
+    Assert-Code -Result $renamedValid -Expected 0 -Label 'changed/renamed-valid'
+    Assert-Contains -Text $renamedValid.Output -Needle 'checked 1 evidence files' -Label 'changed/renamed-valid'
+
+    $renameBadBase = (& git -C $changedRepo rev-parse HEAD).Trim()
+    $renameDateDir = Join-Path $changedEvidence '2026-12-05'
+    New-Item -ItemType Directory -Path $renameDateDir -Force | Out-Null
+    & git -C $changedRepo mv 'docs/evidence/rename-bad-src.md' 'docs/evidence/2026-12-05/renamed-bad.md'
+    & git -C $changedRepo commit -q -m 'rename invalid entry'
+    $renamedBad = Invoke-Checker -ScanPath $changedEvidence -Changed $renameBadBase -Strict
+    Assert-Code -Result $renamedBad -Expected 1 -Label 'changed/renamed-bad'
+    Assert-Contains -Text $renamedBad.Output -Needle '2026-12-05/renamed-bad.md: missing command' -Label 'changed/renamed-bad'
+    Assert-Contains -Text $renamedBad.Output -Needle '2026-12-05/renamed-bad.md: missing result' -Label 'changed/renamed-bad'
+
     $unknownBase = Invoke-Checker -ScanPath $changedEvidence -Changed 'does-not-exist' -Strict
     Assert-Code -Result $unknownBase -Expected 2 -Label 'changed/unknown-base'
 
@@ -306,6 +329,7 @@ This note predates the metadata contract.
     Write-Output 'PASS -Changed skips unchanged legacy notes'
     Write-Output 'PASS -Changed fails added and modified invalid entries'
     Write-Output 'PASS -Changed accepts an added or modified valid entry'
+    Write-Output 'PASS -Changed checks renamed entries on their new path'
     Write-Output 'PASS -Changed with an unknown base exits 2'
     Write-Output 'PASS evidence-check self-test'
     exit 0

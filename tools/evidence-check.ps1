@@ -74,7 +74,7 @@ if ($Changed) {
         Write-Output ("error: -Changed needs {0} inside a git repository" -f $root)
         exit 2
     }
-    $changedPaths = @(& git -C $repoRoot diff --name-only --diff-filter=AM ("{0}...HEAD" -f $Changed) 2>$null)
+    $changedPaths = @(& git -C $repoRoot diff --name-only --diff-filter=AMR ("{0}...HEAD" -f $Changed) 2>$null)
     if ($LASTEXITCODE -ne 0) {
         Write-Output ("error: git diff against {0} failed" -f $Changed)
         exit 2
