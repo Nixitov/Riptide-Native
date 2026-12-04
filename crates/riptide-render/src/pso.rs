@@ -106,6 +106,14 @@ pub enum PsoError<E> {
     MeshInputLayout,
     #[error("graphics has {count} render targets; at most 8 are supported")]
     TooManyRenderTargets { count: usize },
+    #[error(
+        "forced_sample_count is {forced_sample_count} but requires depth_enable and stencil_enable to be false (depth_enable={depth_enable}, stencil_enable={stencil_enable})"
+    )]
+    ForcedSampleCountDepthStencilConflict {
+        forced_sample_count: u32,
+        depth_enable: bool,
+        stencil_enable: bool,
+    },
     #[error("could not create root signature: {0}")]
     RootSignature(#[source] E),
     #[error("could not create pipeline: {0}")]
@@ -197,6 +205,22 @@ where
                 .get_mut(..count)
                 .ok_or(PsoError::TooManyRenderTargets { count })?
                 .copy_from_slice(state.rtv_formats);
+
+            let forced_sample_count = state.rasterizer_state.forced_sample_count;
+            let DepthStencilDesc {
+                depth_enable,
+                stencil_enable,
+                ..
+            } = state.depth_stencil_state;
+            if forced_sample_count != 0 && (depth_enable || stencil_enable) {
+                return Err(PsoError::ForcedSampleCountDepthStencilConflict {
+                    forced_sample_count,
+                    depth_enable,
+                    stencil_enable,
+                }
+                .into());
+            }
+
             let root_signature = device
                 .create_root_signature(root_desc)
                 .map_err(PsoError::RootSignature)?;

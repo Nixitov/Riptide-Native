@@ -737,3 +737,88 @@ fn rejects_more_than_eight_render_targets() {
         PsoError::TooManyRenderTargets { count: 9 },
     );
 }
+
+#[test]
+fn rejects_forced_sampling_with_depth_or_stencil_before_creation() {
+    let (bytes, keys) = pack_bytes([(Stage::Vs, b"vertex"), (Stage::Ps, b"pixel")]);
+    let mut pack = Pack::parse(&bytes).unwrap();
+    for (depth_enable, stencil_enable) in [(true, false), (false, true), (true, true)] {
+        let mut state = GraphicsState {
+            rtv_formats: &[Format(28)], // R8G8B8A8_UNORM
+            dsv_format: Format(45),     // D24_UNORM_S8_UINT
+            ..GraphicsState::default()
+        };
+        state.rasterizer_state.forced_sample_count = 4;
+        state.depth_stencil_state.depth_enable = depth_enable;
+        state.depth_stencil_state.stencil_enable = stencil_enable;
+        let mut device = FakeDevice::default();
+
+        let result = build_and_create(
+            &mut device,
+            &mut pack,
+            &keys,
+            &RootSignatureDesc::default(),
+            PipelineKind::Graphics(&state),
+        );
+        assert!(
+            device.creates.is_empty(),
+            "depth_enable={depth_enable}, stencil_enable={stencil_enable}: {:?}",
+            device.creates
+        );
+        assert_eq!(
+            result,
+            Err(PsoError::ForcedSampleCountDepthStencilConflict {
+                forced_sample_count: 4,
+                depth_enable,
+                stencil_enable,
+            })
+        );
+    }
+}
+
+#[test]
+fn creates_graphics_with_forced_sampling_or_depth_stencil_alone() {
+    let (bytes, keys) = pack_bytes([(Stage::Vs, b"vertex"), (Stage::Ps, b"pixel")]);
+    let mut pack = Pack::parse(&bytes).unwrap();
+    let mut rtv_formats = [Format::UNKNOWN; MAX_RENDER_TARGETS];
+    rtv_formats[0] = Format(28); // R8G8B8A8_UNORM
+    for (forced_sample_count, depth_enable, stencil_enable, dsv_format) in [
+        (4, false, false, Format::UNKNOWN),
+        (0, true, true, Format(45)), // D24_UNORM_S8_UINT
+    ] {
+        let mut state = GraphicsState {
+            rtv_formats: &rtv_formats[..1],
+            dsv_format,
+            ..GraphicsState::default()
+        };
+        state.rasterizer_state.forced_sample_count = forced_sample_count;
+        state.depth_stencil_state.depth_enable = depth_enable;
+        state.depth_stencil_state.stencil_enable = stencil_enable;
+        let mut device = FakeDevice {
+            expected_graphics: Some(GraphicsPipelineDesc {
+                vs: Some(b"vertex"),
+                ps: Some(b"pixel"),
+                rasterizer_state: state.rasterizer_state,
+                depth_stencil_state: state.depth_stencil_state,
+                num_render_targets: 1,
+                rtv_formats,
+                dsv_format,
+                ..default_graphics_desc()
+            }),
+            ..FakeDevice::default()
+        };
+
+        build_and_create(
+            &mut device,
+            &mut pack,
+            &keys,
+            &RootSignatureDesc::default(),
+            PipelineKind::Graphics(&state),
+        )
+        .unwrap();
+        assert!(matches!(
+            device.creates.as_slice(),
+            [Create::RootSignature, Create::Graphics { .. }]
+        ));
+    }
+}
