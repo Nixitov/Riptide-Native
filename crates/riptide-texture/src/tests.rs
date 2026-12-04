@@ -49,7 +49,7 @@ fn bc_formats_reject_multisampled_layouts() {
             };
             assert_eq!(
                 Texture::new(&desc),
-                Err(Error::Invalid),
+                Err(Error::InvalidSampleCount),
                 "DXGI format {format} with {samples} samples"
             );
         }
@@ -82,7 +82,7 @@ fn uncompressed_formats_keep_multisample_layout_rules() {
         swizzle: Swizzle::LINEAR,
         ..color
     };
-    assert_eq!(Texture::new(&linear), Err(Error::Invalid));
+    assert_eq!(Texture::new(&linear), Err(Error::InvalidSampleCount));
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn linear_layouts_require_one_sample() {
 
     for samples in [2, 4, 8] {
         let multisampled = Desc { samples, ..linear };
-        assert_eq!(Layout::new(&multisampled), Err(Error::Invalid));
+        assert_eq!(Layout::new(&multisampled), Err(Error::InvalidSampleCount));
 
         let tiled = Layout::new(&Desc {
             swizzle: Swizzle::SW_64KB_R_X,
@@ -132,11 +132,11 @@ fn extents_past_the_hardware_limit_are_invalid() {
             (u32::MAX, u32::MAX),
         ] {
             let result = Layout::new(&desc(w, h, 1, 16, swizzle));
-            assert_eq!(result, Err(Error::Invalid), "{w}x{h}");
+            assert_eq!(result, Err(Error::InvalidExtent), "{w}x{h}");
         }
         let mut deep = desc(1, 1, 1, 16, swizzle);
         deep.depth = u32::MAX;
-        assert_eq!(Layout::new(&deep), Err(Error::Invalid));
+        assert_eq!(Layout::new(&deep), Err(Error::InvalidExtent));
     }
 }
 
@@ -155,13 +155,6 @@ fn block_compression_is_two_dimensional_with_8_or_16_byte_blocks() {
     }
 
     let cases = [
-        Desc {
-            dimension: Dimension::Tex1d,
-            height: 1,
-            block: 4,
-            element_bytes: 8,
-            ..desc(64, 1, 7, 16, Swizzle::SW_4KB_S)
-        },
         Desc {
             dimension: Dimension::Tex3d,
             depth: 16,
@@ -182,7 +175,11 @@ fn block_compression_is_two_dimensional_with_8_or_16_byte_blocks() {
         },
     ];
     for d in cases {
-        assert_eq!(Layout::new(&d), Err(Error::Invalid), "{d:?}");
+        assert_eq!(
+            Layout::new(&d),
+            Err(Error::InvalidBlockCompression),
+            "{d:?}"
+        );
     }
 }
 
@@ -194,7 +191,11 @@ fn unsupported_block_factors_are_invalid() {
             element_bytes: 8,
             ..desc(64, 64, 1, 8, Swizzle::SW_4KB_S)
         };
-        assert_eq!(Layout::new(&d), Err(Error::Invalid), "{d:?}");
+        assert_eq!(
+            Layout::new(&d),
+            Err(Error::InvalidBlockCompression),
+            "{d:?}"
+        );
     }
 }
 
@@ -716,15 +717,83 @@ fn volume_copy_rejects_overflowing_depth_pitch() {
 }
 
 #[test]
-fn bad_descriptions_and_buffers_are_refused() {
+fn rejects_zero_width() {
+    let error = Layout::new(&desc(0, 4, 1, 4, Swizzle::SW_4KB_S)).unwrap_err();
+    assert_eq!(error, Error::InvalidExtent);
     assert_eq!(
-        Layout::new(&desc(0, 4, 1, 4, Swizzle::SW_4KB_S)),
-        Err(Error::Invalid)
+        error.to_string(),
+        "texture width, height, and depth must be in 1..=16384"
     );
+}
+
+#[test]
+fn rejects_unsupported_element_sizes() {
+    for bytes in [3, 12] {
+        let error = Layout::new(&desc(4, 4, 1, bytes, Swizzle::SW_4KB_S)).unwrap_err();
+        assert_eq!(error, Error::InvalidElementSize);
+        assert_eq!(
+            error.to_string(),
+            "texture element size must be 1, 2, 4, 8, or 16 bytes"
+        );
+    }
+}
+
+#[test]
+fn rejects_block_compression_on_1d_textures() {
+    let error = Layout::new(&Desc {
+        dimension: Dimension::Tex1d,
+        block: 4,
+        ..desc(64, 1, 7, 8, Swizzle::SW_4KB_S)
+    })
+    .unwrap_err();
+    assert_eq!(error, Error::InvalidBlockCompression);
+    assert_eq!(error.to_string(), "unsupported texture block compression");
+}
+
+#[test]
+fn rejects_height_or_swizzle_unsupported_by_dimension() {
+    for d in [
+        Desc {
+            dimension: Dimension::Tex1d,
+            ..desc(4, 2, 1, 4, Swizzle::LINEAR)
+        },
+        Desc {
+            dimension: Dimension::Tex3d,
+            ..desc(4, 4, 1, 4, Swizzle::SW_4KB_D)
+        },
+    ] {
+        let error = Layout::new(&d).unwrap_err();
+        assert_eq!(error, Error::UnsupportedDimension);
+        assert_eq!(
+            error.to_string(),
+            "texture height or swizzle is not supported for this dimension"
+        );
+    }
+}
+
+#[test]
+fn rejects_sixteen_samples() {
+    let error = Layout::new(&Desc {
+        samples: 16,
+        ..desc(4, 4, 1, 4, Swizzle::SW_4KB_S)
+    })
+    .unwrap_err();
+    assert_eq!(error, Error::InvalidSampleCount);
     assert_eq!(
-        Layout::new(&desc(4, 4, 1, 12, Swizzle::SW_4KB_S)),
-        Err(Error::Invalid)
+        error.to_string(),
+        "sample count is not supported for this texture layout"
     );
+}
+
+#[test]
+fn rejects_seventeen_mips() {
+    let error = Layout::new(&desc(4, 4, 17, 4, Swizzle::SW_4KB_S)).unwrap_err();
+    assert_eq!(error, Error::InvalidMipCount);
+    assert_eq!(error.to_string(), "texture mip count must be in 1..=16");
+}
+
+#[test]
+fn unknown_swizzles_and_invalid_copies_are_refused() {
     assert_eq!(
         Layout::new(&desc(4, 4, 1, 4, Swizzle(3))),
         Err(Error::UnsupportedSwizzle(3))

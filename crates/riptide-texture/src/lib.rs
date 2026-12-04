@@ -102,9 +102,20 @@ pub enum Dimension {
 /// A layout or copy error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// The description makes no texture (zero size, bad element size, a
-    /// mode this dimension cannot use, too many mips).
+    /// A mip, slice, or coordinate is out of range for an existing layout.
     Invalid,
+    /// A texture extent is zero or exceeds the hardware limit.
+    InvalidExtent,
+    /// The number of bytes per element is not supported.
+    InvalidElementSize,
+    /// The block factor or block-compressed layout is not supported.
+    InvalidBlockCompression,
+    /// The texture dimension does not support the height or swizzle.
+    UnsupportedDimension,
+    /// The sample count is invalid or not supported by this layout.
+    InvalidSampleCount,
+    /// The number of mip levels is out of range.
+    InvalidMipCount,
     /// This hardware swizzle number has no layout in this crate.
     UnsupportedSwizzle(u32),
     /// This DXGI format has no layout in this crate.
@@ -119,6 +130,23 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Invalid => f.write_str("invalid texture description or coordinates"),
+            Self::InvalidExtent => {
+                write!(
+                    f,
+                    "texture width, height, and depth must be in 1..={MAX_EXTENT}"
+                )
+            }
+            Self::InvalidElementSize => {
+                f.write_str("texture element size must be 1, 2, 4, 8, or 16 bytes")
+            }
+            Self::InvalidBlockCompression => f.write_str("unsupported texture block compression"),
+            Self::UnsupportedDimension => {
+                f.write_str("texture height or swizzle is not supported for this dimension")
+            }
+            Self::InvalidSampleCount => {
+                f.write_str("sample count is not supported for this texture layout")
+            }
+            Self::InvalidMipCount => write!(f, "texture mip count must be in 1..={MAX_MIPS}"),
             Self::UnsupportedSwizzle(n) => write!(f, "unsupported swizzle mode {n}"),
             Self::UnsupportedFormat(n) => write!(f, "unsupported DXGI format {n}"),
             Self::Unsupported => f.write_str("texture layout does not support addressing"),
@@ -321,28 +349,40 @@ impl Layout {
             .swizzle
             .block_log2()
             .ok_or(Error::UnsupportedSwizzle(d.swizzle.0))?;
-        let valid = (1..=MAX_EXTENT).contains(&d.width)
-            && (1..=MAX_EXTENT).contains(&d.height)
-            && (1..=MAX_EXTENT).contains(&d.depth)
-            && (1..=MAX_MIPS).contains(&d.mips)
-            && d.element_bytes.is_power_of_two()
-            && d.element_bytes <= 16
-            && (d.block == 1
-                || (d.block == 4
-                    && d.dimension == Dimension::Tex2d
-                    && matches!(d.element_bytes, 8 | 16)))
-            && d.samples.is_power_of_two()
-            && d.samples <= 8
-            && (d.samples == 1
-                || (d.block == 1
-                    && d.dimension == Dimension::Tex2d
-                    && d.mips == 1
-                    && d.swizzle != Swizzle::LINEAR))
-            && (d.dimension != Dimension::Tex1d || d.height == 1)
-            && (d.dimension != Dimension::Tex3d
-                || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
-        if !valid {
-            return Err(Error::Invalid);
+        if [d.width, d.height, d.depth]
+            .into_iter()
+            .any(|extent| !(1..=MAX_EXTENT).contains(&extent))
+        {
+            return Err(Error::InvalidExtent);
+        }
+        if !(1..=MAX_MIPS).contains(&d.mips) {
+            return Err(Error::InvalidMipCount);
+        }
+        if !d.element_bytes.is_power_of_two() || d.element_bytes > 16 {
+            return Err(Error::InvalidElementSize);
+        }
+        if !(d.block == 1
+            || (d.block == 4
+                && d.dimension == Dimension::Tex2d
+                && matches!(d.element_bytes, 8 | 16)))
+        {
+            return Err(Error::InvalidBlockCompression);
+        }
+        if !d.samples.is_power_of_two()
+            || d.samples > 8
+            || (d.samples != 1
+                && (d.block != 1
+                    || d.dimension != Dimension::Tex2d
+                    || d.mips != 1
+                    || d.swizzle == Swizzle::LINEAR))
+        {
+            return Err(Error::InvalidSampleCount);
+        }
+        if (d.dimension == Dimension::Tex1d && d.height != 1)
+            || (d.dimension == Dimension::Tex3d
+                && !matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27))
+        {
+            return Err(Error::UnsupportedDimension);
         }
         if block_log2 == 0 {
             Ok(Layout::linear(d))
