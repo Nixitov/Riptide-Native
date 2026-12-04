@@ -137,6 +137,7 @@ fn diff_image_highlights_changed_pixels_and_writes_png() {
         data,
     };
     let diff = diff_image(image(&a), image(&b)).unwrap();
+    assert_eq!(&diff.data[4..8], &[20, 40, 0, 255]);
     let comparison = compare(image(&a), image(&b)).unwrap();
     assert_eq!(comparison.diff_bbox, Some((1, 0, 3, 2)));
     for y in 0..2 {
@@ -204,6 +205,30 @@ fn diff_image_highlights_alpha_only_changes_on_black_pixels() {
     )
     .unwrap();
     assert_eq!(diff.data, [4, 4, 4, 255]);
+}
+
+#[test]
+fn diff_image_distinguishes_alpha_only_changes_from_identical_source_rgb() {
+    for (gray, alpha) in [(4, 1), (255, 64)] {
+        let a = [gray, gray, gray, 0, gray, gray, gray, 0];
+        let mut b = a;
+        b[7] = alpha;
+        let image = |data| Image {
+            width: 2,
+            height: 1,
+            pitch: 8,
+            data,
+        };
+
+        let diff = diff_image(image(&a), image(&b)).unwrap();
+        assert_eq!(&diff.data[..4], &[gray, gray, gray, 255]);
+        assert_eq!(diff.data[7], 255);
+        assert_ne!(
+            &diff.data[..3],
+            &diff.data[4..7],
+            "alpha-only change must stand out from unchanged gray {gray}"
+        );
+    }
 }
 
 #[test]
