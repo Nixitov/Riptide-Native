@@ -192,8 +192,16 @@ def build_manifest(root: Path | str, entries: list[dict]) -> tuple[dict, list[st
                     else "PSNR missing"
                 )
             else:
-                passed = compare["psnr_db"] >= threshold
-                reason = f"PSNR {compare['psnr_db']:.2f} dB >= {threshold:.2f} dB" if passed else f"PSNR {compare['psnr_db']:.2f} dB < {threshold:.2f} dB"
+                psnr = compare["psnr_db"]
+                passed = psnr >= threshold
+                score_text, threshold_text = f"{psnr:.2f}", f"{threshold:.2f}"
+                if not passed and score_text == threshold_text:
+                    score_text, threshold_text = str(psnr), str(threshold)
+                    if isinstance(psnr, int) and threshold.is_integer():
+                        # A float's short form can round across a nearby integer score.
+                        threshold_text = f"{threshold:.0f}"
+                operator = ">=" if passed else "<"
+                reason = f"PSNR {score_text} dB {operator} {threshold_text} dB"
             records.append({
                 "route": entry["route"],
                 "frame": entry["frame"],
