@@ -245,15 +245,17 @@ class RunWallTest(unittest.TestCase):
         report = self._report(out)
         self.assertIn(f"executable not found: {name}", report)
 
-    def test_empty_log_is_not_an_error(self):
+    def test_empty_log_fails_closed_by_name(self):
         out = self.root / "empty"
         cwd = self.root / "empty-cwd"
         cwd.mkdir()
         result = self._invoke(out, self._script("pass"), "--cwd", str(cwd))
 
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("empty capture", result.stdout + result.stderr)
         report = self._report(out)
         self.assertIn("- log: empty", report)
+        self.assertIn("- result: exit 0; empty capture", report)
         self.assertIn("- pso=absent", report)
         self.assertIn("- last MISSING-CALL: absent", report)
         self.assertIn("- last BREAKPOINT: absent", report)
@@ -261,11 +263,53 @@ class RunWallTest(unittest.TestCase):
         self.assertIn("verdict: unknown", report)
         self.assertIn(f"- cwd: `{cwd.resolve()}`", report)
 
+    def test_empty_log_is_allowed_with_explicit_flag(self):
+        out = self.root / "empty-allowed"
+        cwd = self.root / "empty-allowed-cwd"
+        cwd.mkdir()
+        result = self._invoke(
+            out, self._script("pass"), "--cwd", str(cwd), "--allow-empty"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self._report(out)
+        self.assertIn("- log: empty", report)
+        self.assertIn("- result: exit 0", report)
+        self.assertIn("- pso=absent", report)
+        self.assertIn("verdict: unknown", report)
+        self.assertIn(f"- cwd: `{cwd.resolve()}`", report)
+
+    def test_require_markers_fails_closed_without_a_marker(self):
+        out = self.root / "require-markers-missing"
+        result = self._invoke(
+            out,
+            self._script("import sys; sys.stderr.write('plain probe line\\n')"),
+            "--require-markers",
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("required marker missing", result.stdout + result.stderr)
+        report = self._report(out)
+        self.assertIn("- result: exit 0; required marker missing", report)
+
+    def test_require_markers_accepts_a_present_marker(self):
+        out = self.root / "require-markers-present"
+        result = self._invoke(
+            out,
+            self._script("import sys; sys.stderr.write('D3D12-PRESENT image 1\\n')"),
+            "--require-markers",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self._report(out)
+        self.assertIn("- D3D12-PRESENT image: 1 line(s)", report)
+
     def test_repeat_reports_settings_label_and_presents_distribution(self):
         out = self.root / "repeat"
         cwd = self.root / "work"
         cwd.mkdir()
         log = (
+            "Game State: Game Init, Frame 0\n"
             "DEVICE-REMOVED first=true label=Device.G reason=0x1\n"
             "DEVICE-REMOVED first=false label=Device.H reason=0x1\n"
             "counters presents=9\n"
@@ -295,7 +339,7 @@ class RunWallTest(unittest.TestCase):
 
     def test_repeat_reports_missing_transition_for_every_run(self):
         out = self.root / "repeat-variant"
-        log = "counters presents=0\n"
+        log = "D3D12-PRESENT image 1\ncounters presents=0\n"
         result = self._invoke(
             out, self._script("import sys; sys.stderr.write(" + repr(log) + ")"),
             "--repeat", "5",
@@ -306,6 +350,68 @@ class RunWallTest(unittest.TestCase):
         self.assertIn("- presents=0: 5/5 run(s)", report)
         for number in range(1, 6):
             self.assertIn(f"- run {number}: no transition observed", report)
+
+    def test_repeat_empty_captures_fail_with_invalid_count(self):
+        out = self.root / "repeat-empty"
+        result = self._invoke(out, self._script("pass"), "--repeat", "3")
+
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("invalid captures: 3/3", result.stdout + result.stderr)
+        report = self._report(out)
+        self.assertIn("- invalid captures: 3/3", report)
+        for number in range(1, 4):
+            self.assertIn(f"- run {number}: invalid capture", report)
+
+    def test_repeat_empty_captures_are_allowed_with_explicit_flag(self):
+        out = self.root / "repeat-empty-allowed"
+        result = self._invoke(
+            out, self._script("pass"), "--repeat", "3", "--allow-empty"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self._report(out)
+        self.assertIn("- invalid captures: 3/3", report)
+
+    def test_repeat_without_a_marker_fails_by_name(self):
+        out = self.root / "repeat-no-marker"
+        log = "counters presents=0\n"
+        result = self._invoke(
+            out,
+            self._script("import sys; sys.stderr.write(" + repr(log) + ")"),
+            "--repeat", "3",
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no marker", result.stdout + result.stderr)
+        report = self._report(out)
+        self.assertIn("- invalid captures: 0/3", report)
+        for number in range(1, 4):
+            self.assertIn(f"- run {number}: no marker observed", report)
+
+    def test_repeat_without_a_marker_is_allowed_with_explicit_flag(self):
+        out = self.root / "repeat-no-marker-allowed"
+        log = "counters presents=0\n"
+        result = self._invoke(
+            out,
+            self._script("import sys; sys.stderr.write(" + repr(log) + ")"),
+            "--repeat", "3",
+            "--allow-empty",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self._report(out)
+        self.assertIn("- invalid captures: 0/3", report)
+
+    def test_repeat_child_failure_fails_with_invalid_count(self):
+        out = self.root / "repeat-child-failure"
+        log = "Game State: Game Init, Frame 0\n"
+        code = "import sys; sys.stderr.write(" + repr(log) + "); sys.exit(2)"
+        result = self._invoke(out, self._script(code), "--repeat", "2")
+
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("invalid captures: 2/2", result.stdout + result.stderr)
+        report = self._report(out)
+        self.assertIn("- invalid captures: 2/2", report)
 
 
 if __name__ == "__main__":

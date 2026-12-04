@@ -44,6 +44,7 @@ REPORT = "wall-report.md"
 TIMEOUT_CODE = 124
 MISSING_CODE = 127
 START_FAILED_CODE = 126
+INVALID_CODE = 1
 
 
 def command_text(argv):
@@ -262,6 +263,7 @@ def repeat_runs(args, parser):
     presents = Counter()
     invalid = 0
     labeled = 0
+    marker_runs = 0
     script = str(Path(__file__).resolve())
     for number in range(1, args.repeat + 1):
         run_out = out / f"run-{number:02d}"
@@ -270,13 +272,17 @@ def repeat_runs(args, parser):
         ]
         if args.cwd:
             command += ["--cwd", args.cwd]
+        if args.allow_empty:
+            command.append("--allow-empty")
         command += ["--", *args.command]
         result = subprocess.run(command, check=False)
         try:
             text = (run_out / COMBINED_LOG).read_text(encoding="utf-8", errors="replace")
         except OSError:
             text = ""
-        lines, counters, _ = analyse(text)
+        lines, counters, markers = analyse(text)
+        if markers:
+            marker_runs += 1
         removal = next(
             (line.strip() for line in lines
              if line.lstrip().startswith("DEVICE-REMOVED")
@@ -287,6 +293,8 @@ def repeat_runs(args, parser):
         if not valid:
             invalid += 1
             outcome = "invalid capture"
+        elif not markers:
+            outcome = "no marker observed"
         elif removal is None:
             outcome = "no transition observed"
         else:
@@ -321,6 +329,14 @@ def repeat_runs(args, parser):
         print(f"run-wall: cannot write repeated report in {out}: {exc}", file=sys.stderr)
         return 2
     print(f"run-wall: repeated report={out / REPORT}")
+    failures = []
+    if invalid and not args.allow_empty:
+        failures.append(f"invalid captures: {invalid}/{args.repeat}")
+    if marker_runs == 0 and (args.require_markers or not args.allow_empty):
+        failures.append(f"no marker in {args.repeat} run(s)")
+    if failures:
+        print(f"run-wall: {'; '.join(failures)}; report={out / REPORT}", file=sys.stderr)
+        return INVALID_CODE
     return 0
 
 
@@ -335,6 +351,19 @@ def main() -> int:
         type=int,
         default=1,
         help="run the command N times in separate directories",
+    )
+    parser.add_argument(
+        "--require-markers",
+        action="store_true",
+        help="fail unless the capture contains a Game State or D3D12-PRESENT image line",
+    )
+    parser.add_argument(
+        "--allow-empty",
+        "--permissive",
+        dest="allow_empty",
+        action="store_true",
+        help="keep the permissive behaviour: do not fail an empty capture or a "
+        "repeated run without a marker",
     )
     parser.add_argument("--cwd", help="working directory for the command")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="command and arguments after --")
@@ -479,6 +508,16 @@ def main() -> int:
         code = process.returncode if process.returncode is not None else 0
         result = f"exit {code}"
 
+    capture_errors = []
+    if not text.strip() and not args.allow_empty:
+        capture_errors.append("empty capture")
+    if args.require_markers and not markers:
+        capture_errors.append("required marker missing")
+    if capture_errors:
+        result = f"{result}; {'; '.join(capture_errors)}"
+        if code == 0:
+            code = INVALID_CODE
+
     if lines:
         log_text = f"{len(lines)} line(s)"
     else:
@@ -500,7 +539,11 @@ def main() -> int:
     if not write_report(out, report):
         return 2
 
-    print(f"run-wall: {result}; report={out / REPORT}")
+    status = f"run-wall: {result}; report={out / REPORT}"
+    if capture_errors:
+        print(status, file=sys.stderr)
+    else:
+        print(status)
     return code
 
 
