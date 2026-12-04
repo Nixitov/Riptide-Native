@@ -1015,6 +1015,9 @@ impl Module {
                         r.clear();
                         r.push(u64::from(inst.ty.0));
                         for &(v, b) in incoming {
+                            if !seen[b] {
+                                continue; // This predecessor has no emitted value or block ID.
+                            }
                             r.push(signed(i64::from(inst_id) - i64::from(abs(v))));
                             r.push(from(b));
                         }

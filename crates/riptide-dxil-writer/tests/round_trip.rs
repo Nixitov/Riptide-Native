@@ -1,6 +1,6 @@
 use riptide_dxil::module::MODULE_BLOCK;
 use riptide_dxil::{Module as ReadModule, Op, Operand, Record, Term as ReadTerm};
-use riptide_dxil_writer::{Module, Target, Term};
+use riptide_dxil_writer::{Bin, Module, Target, Term};
 
 const FUNCTION_BLOCK: u64 = 12;
 
@@ -94,6 +94,48 @@ fn insertvalue_writes_relative_operands_and_literal_indices() {
     );
     assert_eq!(function.records[5].operands, [1, 4, 0].map(Operand::Value));
     assert_eq!(function.records[6].operands, [1, 0].map(Operand::Value));
+}
+
+#[test]
+fn phi_omits_the_incoming_value_from_a_pruned_predecessor() {
+    let mut module = new_module();
+    let i32_ty = module.int(32);
+    let output = module.global("output", i32_ty, 0);
+    let one = module.i32(1);
+    let two = module.i32(2);
+    let cond = module.bool(true);
+    let entry = module.new_block();
+    let dead = module.new_block();
+    let side = module.new_block();
+    let join = module.new_block();
+
+    module.terminate(entry, Term::CondBr(cond, join, side));
+    let dead_value = module.bin(dead, Bin::Add, one, two);
+    module.terminate(dead, Term::Br(join));
+    module.terminate(side, Term::Br(join));
+    let phi = module.phi(join, i32_ty);
+    module.set_phi(phi, vec![(two, side), (dead_value, dead), (one, entry)]);
+    module.store(join, output, phi);
+    module.terminate(join, Term::Ret);
+
+    let bytes = module.write(Target::host());
+    assert_eq!(bytes, module.write(Target::host()));
+    let decoded = ReadModule::parse(&bytes).expect("reader parses the full module");
+    let body = decoded.functions[0].body.as_ref().expect("main has a body");
+    assert_eq!(body.block_count, 3);
+    let [phi] = body.blocks[2].phis.as_slice() else {
+        panic!("expected one phi in the join block");
+    };
+    let Op::Phi(incoming) = &body.insts[*phi as usize].op else {
+        panic!("expected a phi instruction");
+    };
+    let pairs: Vec<_> = incoming
+        .iter()
+        .map(|(value, block)| (value.id, *block))
+        .collect();
+    // The value IDs are output=0, main=1, one=2, two=3, cond=4.
+    // The emitted block order is entry, side, join.
+    assert_eq!(pairs, [(3, 1), (2, 0)]);
 }
 
 #[test]
