@@ -4,34 +4,41 @@
 //! cargo run -p riptide-dxbc --example dump -- <container>
 //! ```
 
-use std::{env, fs, path::Path, process::ExitCode};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::Path,
+    process::ExitCode,
+};
 
-use riptide_dxbc::{Container, Part, psv0::Psv0};
+use riptide_dxbc::{Container, ErrorKind, ParseError, Part, psv0::Psv0};
 
-fn dump_part(part: &Part, payload: &[u8]) {
-    print!(
+fn dump_part(output: &mut impl Write, part: &Part, payload: &[u8]) -> io::Result<()> {
+    write!(
+        output,
         "{} offset={:#x} size={}",
         part.fourcc.escape_ascii(),
         part.header_offset,
         payload.len()
-    );
+    )?;
     match (&part.fourcc, payload.as_chunks::<4>().0) {
-        (b"SFI0", [low, high, ..]) => print!(
+        (b"SFI0", [low, high, ..]) => write!(
+            output,
             " flags={:#010x},{:#010x}",
             u32::from_le_bytes(*low),
             u32::from_le_bytes(*high)
-        ),
-        (b"HASH", [flags, ..]) => print!(" flags={:#010x}", u32::from_le_bytes(*flags)),
+        )?,
+        (b"HASH", [flags, ..]) => write!(output, " flags={:#010x}", u32::from_le_bytes(*flags))?,
         (b"PSV0", _) => {
             if let Ok(psv0) = Psv0::parse(payload)
                 && let Some(info) = &psv0.runtime().v4
             {
-                print!(" flags={:#010x}", info.flags);
+                write!(output, " flags={:#010x}", info.flags)?;
             }
         }
         _ => {}
     }
-    println!();
+    writeln!(output)
 }
 
 fn main() -> ExitCode {
@@ -48,20 +55,79 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let container = match Container::parse(&bytes) {
-        Ok(container) => container,
+    dump(&bytes, path, io::stdout().lock()).unwrap_or_else(|error| {
+        eprintln!("write inventory: {error}");
+        ExitCode::FAILURE
+    })
+}
+
+fn inventory(bytes: &[u8]) -> Result<(Vec<Part>, usize), ParseError> {
+    match Container::parse(bytes) {
+        Ok(container) => Ok((container.parts, container.size)),
+        Err(error) if error.kind == ErrorKind::MissingDxil => {
+            // Standalone containers have no program to parse.
+            let parts = Container::parse_parts(bytes)?;
+            // The layout check bounds the declared size against the input.
+            let size = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+            Ok((parts, size as usize))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn dump(bytes: &[u8], path: &Path, mut output: impl Write) -> io::Result<ExitCode> {
+    let (parts, size) = match inventory(bytes) {
+        Ok(inventory) => inventory,
         Err(error) => {
             eprintln!("parse {}: {error}", path.display());
-            return ExitCode::FAILURE;
+            return Ok(ExitCode::FAILURE);
         }
     };
-    for part in &container.parts {
-        dump_part(part, &bytes[part.data_range.clone()]);
+    for part in &parts {
+        dump_part(&mut output, part, &bytes[part.data_range.clone()])?;
     }
-    println!(
-        "total parts={} size={}",
-        container.parts.len(),
-        container.size
-    );
-    ExitCode::SUCCESS
+    writeln!(output, "total parts={} size={size}", parts.len())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_parts_in_a_standalone_root_signature() {
+        // Root signature 1.1 with no parameters, static samplers, or flags.
+        let payload: Vec<u8> = [2u32, 0, 24, 0, 24, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let bytes = riptide_dxbc::build(&[(*b"RTS0", &payload)]);
+        let mut output = Vec::new();
+        let status = dump(&bytes, Path::new("root.dxbc"), &mut output).unwrap();
+
+        assert_eq!(status, ExitCode::SUCCESS);
+        assert_eq!(output, b"RTS0 offset=0x24 size=24\ntotal parts=1 size=68\n");
+    }
+
+    #[test]
+    fn keeps_pinned_shader_inventory() {
+        let bytes = include_bytes!("../tests/fixtures/cs_6_0.dxbc");
+        let mut output = Vec::new();
+        let status = dump(bytes, Path::new("cs_6_0.dxbc"), &mut output).unwrap();
+
+        assert_eq!(status, ExitCode::SUCCESS);
+        assert_eq!(
+            output,
+            b"\
+SFI0 offset=0x3c size=8 flags=0x00000000,0x00000000
+ISG1 offset=0x4c size=8
+OSG1 offset=0x5c size=8
+PSV0 offset=0x6c size=84 flags=0x00000000
+STAT offset=0xc8 size=928
+HASH offset=0x470 size=20 flags=0x00000000
+DXIL offset=0x48c size=888
+total parts=7 size=2060
+"
+        );
+    }
 }
