@@ -8,9 +8,9 @@ Last updated: 2026-12-03.
 <!-- progress:start -->
 ```toml
 [progress]
-psos = 53
-draws = 0
-presents = 22
+psos = 60145
+draws = 223
+presents = 74
 tests = "not measured"
 
 [progress.milestones]

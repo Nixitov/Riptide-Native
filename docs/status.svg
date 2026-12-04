@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="640" height="480" viewBox="0 0 640 480" role="img" aria-labelledby="progress-title progress-desc">
   <title id="progress-title">Riptide Native progress</title>
-  <desc id="progress-desc">1 of 7 milestones done; 3 partial, 3 not started. PSOs 53, draws 0, presents 22, tests not measured.</desc>
+  <desc id="progress-desc">1 of 7 milestones done; 3 partial, 3 not started. PSOs 60145, draws 223, presents 74, tests not measured.</desc>
   <style>
     :root { color-scheme: light dark; }
     .bg { fill: #ffffff; }
@@ -32,6 +32,6 @@
   <text x="190" y="88" class="text big">1/7 milestones done</text>
   <text x="24" y="122" class="muted muted-text">1 done, 3 partial, 3 not started</text>
   <text x="24" y="165" class="label">N0</text><rect x="92" y="147" width="24" height="24" rx="4" class="chip done"/><text x="128" y="165" class="state">done</text><text x="128" y="180" class="detail">boot · real device and queues</text><text x="24" y="203" class="label">N1</text><rect x="92" y="185" width="24" height="24" rx="4" class="chip partial"/><text x="128" y="203" class="state">partial</text><text x="128" y="218" class="detail">page model · budget conformance</text><text x="24" y="241" class="label">N2</text><rect x="92" y="223" width="24" height="24" rx="4" class="chip partial"/><text x="128" y="241" class="state">partial</text><text x="128" y="256" class="detail">page-pool registration · overlap contract</text><text x="24" y="279" class="label">N3</text><rect x="92" y="261" width="24" height="24" rx="4" class="chip partial"/><text x="128" y="279" class="state">partial</text><text x="128" y="294" class="detail">53 PSOs · 3 containers rebuilt · storage read</text><text x="24" y="317" class="label">N4</text><rect x="92" y="299" width="24" height="24" rx="4" class="chip not-started"/><text x="128" y="317" class="state">not-started</text><text x="24" y="355" class="label">N5</text><rect x="92" y="337" width="24" height="24" rx="4" class="chip not-started"/><text x="128" y="355" class="state">not-started</text><text x="24" y="393" class="label">N6</text><rect x="92" y="375" width="24" height="24" rx="4" class="chip not-started"/><text x="128" y="393" class="state">not-started</text>
-  <text x="24" y="434" class="text stats">PSOs 53  |  draws 0  |  presents 22  |  tests not measured</text>
+  <text x="24" y="434" class="text stats">PSOs 60145  |  draws 223  |  presents 74  |  tests not measured</text>
   <text x="24" y="462" class="muted muted-text">Snapshot 2026-12-03</text>
 </svg>
