@@ -19,7 +19,12 @@ if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
     exit 2
 }
 
-$raw = gh issue list --state open --json number,title,labels,body
+# gh defaults to 30 issues; page past it so a growing claim queue stays visible.
+function Get-OpenIssues {
+    gh issue list --state open --limit 200 --json number,title,labels,body
+}
+
+$raw = Get-OpenIssues
 if ($LASTEXITCODE -ne 0) {
     Write-Output 'gh issue list failed; check `gh auth status` and the repository remote.'
     exit $LASTEXITCODE
@@ -49,7 +54,7 @@ foreach ($claim in $claims) {
 }
 
 if ($Json) {
-    gh issue list --state open --json number,title,labels,body
+    Get-OpenIssues
     exit $LASTEXITCODE
 }
 

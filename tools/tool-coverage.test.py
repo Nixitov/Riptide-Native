@@ -50,10 +50,6 @@ TEST_SUFFIX_FOR = {
 # Tools that cannot have an offline matching test. Keep this list short: every
 # entry needs a reason, and a stale entry fails the gate.
 ALLOWLIST = {
-    "claims.ps1": (
-        "Needs gh and network access to list and label open claim issues; it "
-        "has no offline fixture and is not run by CI."
-    ),
     "pe_test_fixture.py": (
         "Shared synthetic-PE builder imported by the PE tool tests; it has no "
         "CLI and is not a tool itself."
