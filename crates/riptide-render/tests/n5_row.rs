@@ -83,6 +83,36 @@ fn synthetic_row_can_name_missing_producers() {
 }
 
 #[test]
+fn measurement_requires_one_more_present_than_intervals() {
+    let mut stats = PresentStats::default();
+    for timestamp in [0, 8_000_000] {
+        stats.record(timestamp).unwrap();
+    }
+    let row = |count, record_type| {
+        let profile = Profile {
+            accepted_present_count: Source::Value(count),
+            native_present_probe_line: Source::Value("accepted=2"),
+            ..profile()
+        };
+        Row::from_stats(profile, Source::Value(&stats), record_type)
+    };
+    assert!(row(2, RecordType::Measurement).is_ok());
+    for count in [0, 1, 3] {
+        assert!(
+            matches!(
+                row(count, RecordType::Measurement),
+                Err(RowError::PresentCountMismatch {
+                    accepted_present_count,
+                    sample_count: 1,
+                }) if accepted_present_count == count
+            ),
+            "accepted {count} presents for one interval"
+        );
+    }
+    assert!(row(0, RecordType::Synthetic).is_ok());
+}
+
+#[test]
 fn rejects_sentinels_in_measurements_and_fields_that_require_values() {
     let missing_stats = Source::NotProduced("present timestamps");
     assert!(matches!(

@@ -51,6 +51,13 @@ pub enum RowError {
     MissingProducer(&'static str),
     #[error("{0}: a measurement cannot use a sentinel")]
     MeasurementSentinel(&'static str),
+    #[error(
+        "accepted_present_count {accepted_present_count} must equal sample_count {sample_count} + 1"
+    )]
+    PresentCountMismatch {
+        accepted_present_count: u64,
+        sample_count: usize,
+    },
     #[error(transparent)]
     PresentStats(#[from] PresentStatsError),
 }
@@ -66,6 +73,7 @@ pub struct Row<'a> {
 
 impl<'a> Row<'a> {
     /// Summarizes recorded presents and includes all adjacent intervals in recording order.
+    /// A measurement must report one more accepted present than intervals.
     /// If the stats producer is unavailable, a synthetic row can use its name
     /// as a sentinel for the summary fields and omit the interval samples.
     pub fn from_stats(
@@ -138,7 +146,19 @@ impl<'a> Row<'a> {
             }
         }
         let (summary, interval_samples_ns) = match stats {
-            Source::Value(stats) => (Source::Value(stats.summary()?), Some(stats.intervals_ns())),
+            Source::Value(stats) => {
+                let summary = stats.summary()?;
+                if record_type == RecordType::Measurement
+                    && let Source::Value(accepted_present_count) = profile.accepted_present_count
+                    && usize::try_from(accepted_present_count) != Ok(summary.interval_count + 1)
+                {
+                    return Err(RowError::PresentCountMismatch {
+                        accepted_present_count,
+                        sample_count: summary.interval_count,
+                    });
+                }
+                (Source::Value(summary), Some(stats.intervals_ns()))
+            }
             Source::NotProduced(producer) => {
                 validate_producer("sample_count", producer)?;
                 (Source::NotProduced(producer), None)
