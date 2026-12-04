@@ -120,6 +120,8 @@ def _check_summary(fields, samples, error):
     histogram_total = sum(histogram)
     if histogram_total != count:
         error("present_summary_mismatch", "histogram counts do not sum to intervals")
+    check_mean = samples is None and count > 0 and histogram_total == count
+    min_total = max_total = 0
     bucket_ranges = tuple(zip((0, *HISTOGRAM_EDGES_NS), (*HISTOGRAM_EDGES_NS, None)))
     for index, (bucket_count, (lower, upper)) in enumerate(zip(histogram, bucket_ranges)):
         if bucket_count == 0:
@@ -131,6 +133,10 @@ def _check_summary(fields, samples, error):
                 "present_summary_mismatch",
                 f"occupied histogram bucket {index} has no integer ns value in min_ns..max_ns",
             )
+            check_mean = False
+        elif check_mean:
+            min_total += bucket_count * first
+            max_total += bucket_count * last
     if samples:
         expected_histogram = [0] * 6
         for interval in samples:
@@ -147,6 +153,7 @@ def _check_summary(fields, samples, error):
             bucket = sum(value >= edge for edge in HISTOGRAM_EDGES_NS)
             if histogram[bucket] == 0:
                 error("present_summary_mismatch", f"{label} falls in empty histogram bucket {bucket}")
+                check_mean = False
         if samples is None and count > 0 and histogram_total == count:
             for percentile, value in ((10, p10), (50, p50), (90, p90)):
                 rank = (percentile * count + 99) // 100
@@ -157,6 +164,9 @@ def _check_summary(fields, samples, error):
                         "present_summary_mismatch",
                         f"p{percentile}_ns does not match histogram rank {rank} in bucket {bucket}",
                     )
+        # Bound the floored mean without fixing any sample to an extremum or rank.
+        if check_mean and not min_total // count <= mean <= max_total // count:
+            error("present_summary_mismatch", "mean_ns is outside histogram bounds")
 
 
 def _check_measurement(fields, error):
