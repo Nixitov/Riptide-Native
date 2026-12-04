@@ -19,13 +19,13 @@ _mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_mod)
 
 
-def _png(rgb=(0, 0, 0), compression=6):
+def _png(rgb=(0, 0, 0), compression=6, *, width=1, height=1):
     def chunk(kind, payload):
         body = kind + payload
         return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
-    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    scanline = b"\x00" + bytes(rgb)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(scanline, compression)) + chunk(b"IEND", b"")
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    scanline = b"\x00" + bytes(rgb) * width
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(scanline * height, compression)) + chunk(b"IEND", b"")
 
 
 def _entry(**overrides):
@@ -43,14 +43,14 @@ def _entry(**overrides):
     return entry
 
 
-def _compare(root, exact=True, psnr=None, width=1, height=1, report_id=None):
+def _compare(root, exact=True, psnr=None, width=1, height=1, report_id=None, *, differing_pixels=None):
     payload = {
         "width": width,
         "height": height,
         "exact": exact,
         "psnr_db": psnr,
-        "differing_pixels": 0 if exact else 1,
-        "bbox": None if exact else [0, 0, 1, 1],
+        "differing_pixels": (0 if exact else 1) if differing_pixels is None else differing_pixels,
+        "bbox": None if exact else [0, 0, width, height],
         "threshold_db": None if exact else 35.0,
         "pass": exact or psnr is not None and psnr >= 35.0,
     }
@@ -214,6 +214,31 @@ class ManifestTest(unittest.TestCase):
             _, errors = _mod.build_manifest(root, [_entry()])
         self.assertEqual(len(errors), 1)
         self.assertIn("width must be a positive integer", errors[0])
+
+    def test_differing_pixels_respect_image_area(self):
+        width, height = 2, 3
+        reference = _png(width=width, height=height)
+        for count in (0, 6, 7):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as root:
+                exact = count == 0
+                actual = (
+                    _png(compression=9, width=width, height=height) if exact
+                    else _png((4, 0, 0), width=width, height=height)
+                )
+                psnr = None if exact else 40.0
+                _images(root, reference=reference, actual=actual)
+                path = _compare(root, exact=exact, psnr=psnr, width=width, height=height, differing_pixels=count)
+                manifest, errors = _mod.build_manifest(root, [_entry(mode="psnr", threshold_db=35.0)])
+                if count == 7:
+                    self.assertEqual(errors, [
+                        f"capture[0] (menu/idle): {path}: differing_pixels (7) exceeds image area (6)"
+                    ])
+                    self.assertEqual(manifest["captures"], [])
+                else:
+                    self.assertEqual(errors, [])
+                    record = manifest["captures"][0]
+                    self.assertEqual(record["compare"]["differing_pixels"], count)
+                    self.assertTrue(record["pass"])
 
 
 class ListTest(unittest.TestCase):

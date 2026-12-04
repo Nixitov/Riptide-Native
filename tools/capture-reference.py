@@ -119,6 +119,9 @@ def _compare(path: Path, expected_id: str | None = None) -> dict:
         or not math.isfinite(psnr)
     ):
         raise ValueError(f"{path}: psnr_db must be a finite number or null")
+    area = payload["width"] * payload["height"]
+    if differing > area:
+        raise ValueError(f"{path}: differing_pixels ({differing}) exceeds image area ({area})")
     return {
         "width": payload["width"],
         "height": payload["height"],
