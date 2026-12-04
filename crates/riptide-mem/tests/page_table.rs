@@ -150,6 +150,32 @@ fn a_freed_page_number_is_reused() {
 }
 
 #[test]
+fn unmap_refuses_a_committed_page_without_touching_the_prefix() {
+    let mut space = AddressSpace::new();
+    space.reserve(A..C + PAGE_SIZE).unwrap();
+    space.commit(B..C).unwrap();
+    let pages = space.allocate_physical(1).unwrap();
+    space.map(A, &pages).unwrap();
+    space.map(C, &pages).unwrap();
+    space.write(A, &[7; 8]).unwrap();
+    space.write(B, &[9; 8]).unwrap();
+    let committed = space.query(B);
+    let usage = space.usage();
+
+    assert_eq!(space.unmap(A, 2), Err(MemError::CommittedPage(B)));
+    assert_eq!(space.query(A), PageState::Mapped { physical: pages[0] });
+    assert_eq!(space.query(B), committed);
+    assert_eq!(space.physical_refcount(pages[0]), Some(2));
+    assert_eq!(space.usage(), usage);
+
+    let mut bytes = [0; 8];
+    space.read(A, &mut bytes).unwrap();
+    assert_eq!(bytes, [7; 8]);
+    space.read(B, &mut bytes).unwrap();
+    assert_eq!(bytes, [9; 8]);
+}
+
+#[test]
 fn malformed_ranges_are_rejected() {
     let mut space = AddressSpace::new();
     assert_eq!(space.reserve(A..A).unwrap_err(), MemError::EmptyRange);

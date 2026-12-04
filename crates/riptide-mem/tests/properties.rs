@@ -209,15 +209,20 @@ impl Model {
     }
 
     fn unmap(&mut self, pages: Range<usize>) -> Result<(), MemError> {
-        apply_prefix(pages, |i| {
-            if let Some(page) = &mut self.pages[i] {
-                if matches!(page.backing, Some(Backing::Private(_))) {
-                    return Err(MemError::CommittedPage(page_address(i)));
-                }
-                page.backing = None;
+        for i in pages.clone() {
+            if matches!(
+                self.pages[i]
+                    .as_ref()
+                    .and_then(|page| page.backing.as_ref()),
+                Some(Backing::Private(_))
+            ) {
+                return Err(MemError::CommittedPage(page_address(i)));
             }
-            Ok(())
-        })
+        }
+        for page in self.pages[pages].iter_mut().flatten() {
+            page.backing = None;
+        }
+        Ok(())
     }
 
     fn refs(&self, id: PageNumber) -> u32 {
@@ -563,6 +568,7 @@ fn randomized_address_space_matches_model() {
             Op::Write(at(alias_source), rng.next()),
             Op::Write(at(3), rng.next()),
             Op::Write(at(4), rng.next()),
+            Op::Unmap(3..5),
         ];
         for op in ops {
             scenario.step(op);

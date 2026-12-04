@@ -318,7 +318,7 @@ impl AddressSpace {
         }
         self.check_alias_budget(&targets, pages)?;
         for &page in &targets {
-            self.unmap_page(page)?;
+            self.unmap_page(page);
         }
         for (&page, &physical) in targets.iter().zip(pages) {
             self.pages.insert(page, PageState::Mapped { physical });
@@ -330,7 +330,8 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Unmaps `n` pages; a reserved or absent page is a no-op.
+    /// Unmaps `n` pages. Reserved and absent pages are unchanged.
+    /// A committed page rejects the whole range before any mapping is removed.
     pub fn unmap(&mut self, address: u64, n: usize) -> Result<(), MemError> {
         if n == 0 {
             return Ok(());
@@ -338,7 +339,12 @@ impl AddressSpace {
         let range = checked_range(address, n)?;
         validate_range(&range)?;
         for page in pages_of(&range) {
-            self.unmap_page(page)?;
+            if matches!(self.pages.get(&page), Some(PageState::Committed { .. })) {
+                return Err(MemError::CommittedPage(page));
+            }
+        }
+        for page in pages_of(&range) {
+            self.unmap_page(page);
         }
         Ok(())
     }
@@ -491,18 +497,13 @@ impl AddressSpace {
         Ok(())
     }
 
-    fn unmap_page(&mut self, page: u64) -> Result<(), MemError> {
-        match self.pages.get(&page).copied() {
-            Some(PageState::Mapped { physical }) => {
-                if let Some(entry) = self.physical.get_mut(&physical) {
-                    self.alias_pages -= u64::from(entry.refcount > 1);
-                    entry.refcount = entry.refcount.saturating_sub(1);
-                }
-                self.pages.remove(&page);
-                Ok(())
+    fn unmap_page(&mut self, page: u64) {
+        if let Some(PageState::Mapped { physical }) = self.pages.get(&page).copied() {
+            if let Some(entry) = self.physical.get_mut(&physical) {
+                self.alias_pages -= u64::from(entry.refcount > 1);
+                entry.refcount = entry.refcount.saturating_sub(1);
             }
-            Some(PageState::Committed { .. }) => Err(MemError::CommittedPage(page)),
-            _ => Ok(()),
+            self.pages.remove(&page);
         }
     }
 
