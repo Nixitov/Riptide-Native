@@ -39,6 +39,10 @@ jobs:
         shell: pwsh
         run: ./tools/evidence-check.tests.ps1
 
+      - name: Self-test DXIL validator gates
+        shell: pwsh
+        run: ./tools/dxil-validate.tests.ps1
+
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
@@ -67,6 +71,9 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Self-test DXIL validator gates
+        run: bash tools/dxil-validate.tests.sh
 
       - name: Install the Python test dependencies
         run: |
