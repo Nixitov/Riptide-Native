@@ -54,12 +54,14 @@ class MemoryReportTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def _run(self, *rows):
+    def _run(self, *rows, options=()):
         source = self.root / "fixture.jsonl"
         source.write_text("".join(
             (row if isinstance(row, str) else json.dumps(row)) + "\n" for row in rows
         ), encoding="utf-8")
-        return subprocess.run([sys.executable, CHECKER, source], capture_output=True, text=True)
+        return subprocess.run(
+            [sys.executable, CHECKER, *options, source], capture_output=True, text=True
+        )
 
     def _fails(self, result, rule, line=1):
         self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
@@ -86,13 +88,25 @@ class MemoryReportTest(unittest.TestCase):
         result = subprocess.run([sys.executable, copied], capture_output=True, text=True)
         self._fails(result, "synthetic_not_measurement", line=4)
 
-    def test_empty_file_passes(self):
-        result = self._run()
+    def test_empty_file_fails(self):
+        for rows in ((), ("", " \t")):
+            with self.subTest(rows=rows):
+                result = self._run(*rows)
+                self._fails(result, "no_rows")
+                self.assertIn(f"{self.root / 'fixture.jsonl'}:1:", result.stderr)
+
+    def test_allow_empty_accepts_empty_file(self):
+        result = self._run(options=("--allow-empty",))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             result.stdout,
             "rows: 0; measurement rows: 0; synthetic rows: 0 (not evidence)\n",
         )
+
+    def test_allow_empty_does_not_accept_invalid_rows(self):
+        for row, rule in (("{", "invalid_json"), ({}, "missing_required_field")):
+            with self.subTest(rule=rule):
+                self._fails(self._run(row, options=("--allow-empty",)), rule)
 
     def test_counts_only_measurement_rows_as_evidence(self):
         default = {**_measurement(), "run_id": "test-default", "profile": "Default"}
