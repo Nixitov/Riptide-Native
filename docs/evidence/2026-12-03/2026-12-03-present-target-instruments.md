@@ -1784,6 +1784,51 @@ roots/remap change, separate from #490.
 The mesh gate (0 DrawMeshTasks/DispatchMesh/ExecuteIndirect), the black frame
 (74/74 `nonzero=0`) and #854 remain separate.
 
+## Run 143h/i: the #88 record expects a console GPU VA
+
+**Who writes the slot.** `0x2913480 mov [rsi+0x10], rax` writes `0x76b4260`
+from `0x4fd2940`. The getter calls `0x4fd2980`, which calls the
+`ResourceObject` vtable slot 11 (`0x58` = `resource_gpu_address`) on the mapped
+value `[[record]+8]+0x20`, then translates the result through the GPU/CPU base
+pair (`0x9e3dad0`, `0x9e3dac8`, `0x9e3dac0`).
+
+**The object (run 143h).** SLOT-WRITE #7: `rdx=0x20bcba322a0`, object
+`vtable=0x7ff7b9cb19d8` (the loader's `ResourceObject`). Fields:
+`title_address=0xd1ee10000`, `gpu_address=0`, desc `dimension=3 width=256
+height=256 format=41 layout=0x100 flags=0x300005`, `host=0x20ce76ddd10`,
+`device=0x208ce9581b0`. It is the 256x256 texture from the last
+`D3D12-RESOURCE` lines, so `GetGPUVirtualAddress` is 0 (a texture has no host
+GPU VA). The getter returns 0, the store writes 0, and `0x5ebea10` calls
+`memset(NULL, 0, 0x3ffc0)`.
+
+**What the getter expects.** `0x4fd2940` translates a console GPU VA to a CPU
+pointer: `rax = GetGPUVirtualAddress(object)`; if `[0x9e3dad0] <= rax <
+[0x9e3dad0]+[0x9e3dac8]`, it returns `rax - base + [0x9e3dac0]`. A console VA
+in the title's GPU heap is required; a texture's host GPU VA (0) is not.
+
+**Experiment (reverted).** `resource_gpu_address` returned the non-zero
+`title_address` instead of the host `gpu_address`; its unit test
+(`the_gpu_address_the_title_reads_is_the_console_address`) was red before and
+green after. Run 143i then hit `RESOURCE-BACKING address=0xd5cdc0000
+reason="host CreateCommittedResource failed"` and a debug `int3` at
+`0x1647d03` (operator new returned 0) during graphics PSO creation, before the
+record. So the console VA alone is not enough; the title's GPU-to-CPU page
+mapping or the resource's CPU backing is the next gap. The change and test are
+reverted; the tree is back to the run-143g behavior.
+
+**Remaining HLE failures.** Run 143g has no `E_NOTIMPL`/`MISSING-*` on the
+crashing thread after the user-data 5 fix; the last `CPP-THROW` is a caught
+`_com_error` at line 138454, and the terminal event is the null memset.
+
+**Main path.** `0x53ebea0` (event/vtable dispatcher) -> `0x53ebfe0` (handler
+switch) -> `0x81b270` -> `0x21b8960`, which waits on `0x5ea6930`
+(`[global] == 2`; it is 2) and then calls `0x5bf0b10` -> `0x1decc30` ->
+`0x5b41260` -> `0x5b47ce0` -> callback `0x5bc2e90` -> `0x1dc7650`
+(`mov ecx,2`) -> `0x26205c0`. The `ecx=2` is a fixed argument, not a branch or
+global. The record is written in this startup handler, not a render loop; the
+wait condition became true, so there is no never-true loop gating the write.
+WinMain does not return before the AV.
+
 ## Counters
 
 - presents=74
