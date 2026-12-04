@@ -25,6 +25,25 @@ MISSING_CALL_RE = re.compile(
 )
 REBUILD_RE = re.compile(r"^SHADER-REBUILD\b")
 FENCE_RE = re.compile(r"^FENCE-ORACLE\b")
+CPP_THROW_RE = re.compile(r"^CPP-THROW\b")
+CPP_THROW_START_RE = re.compile(
+    r"^CPP-THROW #(\d+) at=(\S+) magic=(0x[0-9a-fA-F]+) "
+    r"object=(0x[0-9a-fA-F]+) throw_info=(0x[0-9a-fA-F]+)"
+)
+CPP_THROW_TYPE_RE = re.compile(r"^CPP-THROW type=(.*?) pretty=(.*?) image=(.*)$")
+CPP_THROW_WORDS_RE = re.compile(r"^CPP-THROW words=\[(.*?)\] first_module=(.*)$")
+CPP_THROW_COM_ERROR_RE = re.compile(r"^CPP-THROW com_error hr=(0x[0-9a-fA-F]+)$")
+CPP_THROW_SYSTEM_ERROR_RE = re.compile(
+    r"^CPP-THROW system_error message=(.*?) code=(.*?) category=(.*)$"
+)
+CPP_THROW_SCALAR_RE = re.compile(r"^CPP-THROW scalar=(0x[0-9a-fA-F]+)$")
+CPP_THROW_FRAME_RE = re.compile(r"^CPP-THROW frame (\d+) (\S+)$")
+# The loader's HLE record prefixes. A terminal throw is attributed to the last
+# HLE line before it, so a later D3D12-* line means the throw was caught.
+HLE_RE = re.compile(
+    r"^(?:BEHAVIOR|MISSING-(?:D3D12|CALL|EXPORT|QAPI|GAMEINPUT|DSTORAGE)|"
+    r"D3D12-[A-Z0-9-]+)\b"
+)
 
 WATCH_EVENT_RE = re.compile(r"^RESOURCE-WATCH (pending|armed|released|deferred|probe)\b")
 WATCH_SAMPLE_RE = re.compile(r"^RESOURCE-WATCH ((?:interval|frame)=[^ ]*)(?: (.*))?$")
@@ -51,6 +70,60 @@ PAGE = 4096
 
 def parse_hr(text: str) -> str:
     return f"0x{int(text, 16) & 0xFFFFFFFF:08x}"
+
+
+def parse_debug_option(text: str):
+    """Read a Rust ``Option<String>`` debug value, or return the raw text."""
+    text = text.strip()
+    if text == "None":
+        return None
+    match = re.fullmatch(r'Some\("(.*)"\)', text, re.DOTALL)
+    if match:
+        return match.group(1).replace('\\"', '"').replace("\\\\", "\\")
+    match = re.fullmatch(r"Some\((.*)\)", text, re.DOTALL)
+    if match:
+        return match.group(1)
+    return text
+
+
+def cpp_throw_payload(line: str):
+    if match := CPP_THROW_COM_ERROR_RE.match(line):
+        return {"kind": "com_error", "hr": parse_hr(match.group(1))}
+    if match := CPP_THROW_SYSTEM_ERROR_RE.match(line):
+        return {
+            "kind": "system_error",
+            "message": parse_debug_option(match.group(1)),
+            "code": parse_debug_option(match.group(2)),
+            "category": parse_debug_option(match.group(3)),
+        }
+    if match := CPP_THROW_SCALAR_RE.match(line):
+        return {"kind": "scalar", "value": f"0x{int(match.group(1), 16):x}"}
+    return None
+
+
+def breakpoint_text(breakpoint):
+    if breakpoint["offset"]:
+        return f"{breakpoint['module']}+{breakpoint['offset']}"
+    return breakpoint["module"]
+
+
+def new_cpp_throw(line_no: int):
+    return {
+        "line": line_no,
+        "last_line": line_no,
+        "index": None,
+        "at": None,
+        "magic": None,
+        "object": None,
+        "throw_info": None,
+        "type": None,
+        "pretty": None,
+        "image": None,
+        "words": [],
+        "first_module": None,
+        "payload": None,
+        "frames": [],
+    }
 
 
 def watch_range(va, size):
@@ -216,9 +289,48 @@ def analyse(lines):
     rebuilds = 0
     stream = None
     shader_verify = []
+    cpp_throws = []
+    hle_lines = []
 
     for line_no, raw in enumerate(lines, 1):
         line = raw.rstrip("\r\n")
+        if HLE_RE.match(line):
+            hle_lines.append({"line": line_no, "text": line})
+        match = CPP_THROW_START_RE.match(line)
+        if match:
+            record = new_cpp_throw(line_no)
+            record.update(
+                {
+                    "index": int(match.group(1)),
+                    "at": match.group(2),
+                    "magic": match.group(3).lower(),
+                    "object": match.group(4).lower(),
+                    "throw_info": match.group(5).lower(),
+                }
+            )
+            cpp_throws.append(record)
+            continue
+        if CPP_THROW_RE.match(line):
+            if not cpp_throws:
+                cpp_throws.append(new_cpp_throw(line_no))
+            record = cpp_throws[-1]
+            record["last_line"] = line_no
+            if match := CPP_THROW_TYPE_RE.match(line):
+                record["type"] = parse_debug_option(match.group(1))
+                record["pretty"] = parse_debug_option(match.group(2))
+                record["image"] = parse_debug_option(match.group(3))
+            elif match := CPP_THROW_WORDS_RE.match(line):
+                record["words"] = [
+                    word.strip().lower() for word in match.group(1).split(",") if word.strip()
+                ]
+                record["first_module"] = parse_debug_option(match.group(2))
+            elif match := CPP_THROW_FRAME_RE.match(line):
+                record["frames"].append(
+                    {"index": int(match.group(1)), "image": match.group(2)}
+                )
+            elif payload := cpp_throw_payload(line):
+                record["payload"] = payload
+            continue
         match = BEHAVIOR_RE.match(line)
         if match:
             behaviors.append(
@@ -377,17 +489,100 @@ def analyse(lines):
         if later:
             downstream = min(later, key=lambda item: item["line"])
 
+    last_throw = cpp_throws[-1] if cpp_throws else None
+    last_breakpoint = breakpoints[-1] if breakpoints else None
+    last_hle = hle_lines[-1] if hle_lines else None
+
+    def last_hle_before(line_no):
+        return next(
+            (item for item in reversed(hle_lines) if item["line"] < line_no),
+            None,
+        )
+
+    last_event = max(
+        [item["line"] for item in (last_hle, last_breakpoint) if item is not None]
+        + ([last_throw["last_line"]] if last_throw is not None else [])
+        or [0]
+    )
+    terminal = None
+    if last_throw is not None and last_throw["last_line"] == last_event:
+        terminal = {
+            "kind": (last_throw["payload"] or {}).get("kind", "throw"),
+            "line": last_throw["line"],
+            "throw": last_throw,
+            "payload": last_throw["payload"],
+            "terminate": (
+                last_breakpoint
+                if last_breakpoint is not None
+                and last_breakpoint["line"] > last_throw["last_line"]
+                else None
+            ),
+            "last_hle": last_hle_before(last_throw["line"]),
+        }
+    elif last_breakpoint is not None and last_breakpoint["line"] == last_event:
+        before = last_hle_before(last_breakpoint["line"])
+        throw_after_hle = (
+            last_throw
+            if last_throw is not None
+            and last_throw["line"] > (before["line"] if before is not None else 0)
+            else None
+        )
+        if throw_after_hle is not None:
+            terminal = {
+                "kind": (throw_after_hle["payload"] or {}).get("kind", "throw"),
+                "line": throw_after_hle["line"],
+                "throw": throw_after_hle,
+                "payload": throw_after_hle["payload"],
+                "terminate": last_breakpoint,
+                "last_hle": before,
+            }
+        else:
+            terminal = {
+                "kind": "terminate",
+                "line": last_breakpoint["line"],
+                "throw": None,
+                "payload": None,
+                "terminate": last_breakpoint,
+                "last_hle": before,
+            }
+
     if first is not None:
         if exception is not None and exception["line"] > first["line"]:
             verdict = "assert-after-removal"
         else:
             verdict = "device-removed"
+    elif terminal is not None and terminal["throw"] is not None:
+        payload = terminal["throw"]["payload"] or {}
+        if payload.get("kind") == "com_error":
+            verdict = f"CPP-THROW com_error hr={payload['hr']}"
+        elif payload.get("kind") == "scalar":
+            verdict = f"CPP-THROW scalar {payload['value']}"
+        elif payload:
+            verdict = f"CPP-THROW {payload['kind']}"
+        else:
+            verdict = "CPP-THROW"
+        verdict += (
+            f" after {terminal['last_hle']['text']}"
+            if terminal["last_hle"] is not None
+            else " after last HLE: not present"
+        )
     elif missing_calls:
         verdict = "E_NOTIMPL wall" if any(is_notimpl(item["result"]) for item in missing_calls) else "MISSING-CALL wall"
     elif any(item["result"] == "E_NOTIMPL" for item in missing) or any(
         call["hr"] == "0x80004001" for call in behaviors
     ):
         verdict = "E_NOTIMPL wall"
+    elif terminal is not None and terminal["kind"] == "terminate":
+        terminate = terminal["terminate"]
+        verdict = (
+            f"CPP-THROW terminate at={breakpoint_text(terminate)} "
+            f"rip={terminate['rip']}"
+        )
+        verdict += (
+            f" after {terminal['last_hle']['text']}"
+            if terminal["last_hle"] is not None
+            else " after last HLE: not present"
+        )
     elif exception is None and pso_objects:
         verdict = "clean-stop"
     else:
@@ -421,6 +616,7 @@ def analyse(lines):
         ],
         "exception": exception,
         "missing_calls": missing_calls,
+        "cpp_throw": {"records": cpp_throws, "terminal": terminal},
         "downstream": downstream,
         "verdict": verdict,
     }
@@ -492,6 +688,34 @@ def render_text(report):
         )
     else:
         lines.append(f"exception: rip={exception['rip']} {exception['module']}")
+
+    cpp_throw = report.get("cpp_throw") or {}
+    records = cpp_throw.get("records") or []
+    terminal = cpp_throw.get("terminal")
+    if records or (
+        terminal is not None and str(report.get("verdict", "")).startswith("CPP-THROW")
+    ):
+        if records:
+            latest = records[-1]
+            lines.append(
+                f"cpp-throw: type={latest.get('type') or 'unknown'} "
+                f"image={latest.get('image') or 'unknown'} "
+                f"frames={len(latest.get('frames') or [])}"
+            )
+        else:
+            lines.append("cpp-throw: not present")
+        if terminal is not None:
+            terminate = terminal.get("terminate")
+            if terminate is not None:
+                lines.append(
+                    f"  terminate: int3 rip={terminate['rip']} "
+                    f"{breakpoint_text(terminate)}"
+                )
+            last_hle = terminal.get("last_hle")
+            if last_hle is not None:
+                lines.append(f"  last HLE: {last_hle['text']}")
+            else:
+                lines.append("  last HLE: not present")
 
     downstream = report.get("downstream")
     if downstream is not None and report.get("first_removal") is not None:

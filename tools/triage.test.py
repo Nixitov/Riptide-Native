@@ -56,6 +56,49 @@ MISSING-CALL D3D12!CreatePlacedResourceX from game_scarlett_master.exe+0x2474606
 BEHAVIOR call #15 CreatePlacedResourceX hr=0xffffffff80004001 backing host CreateCommittedResource failed va=0xdb07f0000
 """
 
+# Run 124: the terminal event is a title _com_error E_OUTOFMEMORY, not the
+# earlier MISSING-D3D12 E_NOTIMPL lines. Record fields follow the logger in
+# crates/riptide-loader/examples/run.rs:356-409; the object/throw_info values
+# are synthetic fixture addresses.
+RUN_124 = """\
+D3D12-DEVICE mode=real feature=12_0
+D3D12-QUEUE created kind=0 (DIRECT)
+D3D12-PSO graphics object=0x100 root=0x200 vs=3532 ps=3829 rtv=87 targets=1 topology=Triangle
+MISSING-D3D12 Device.Unknown from game_scarlett_master.exe+0x12b981e -> E_NOTIMPL
+MISSING-D3D12 Device.CreateStream from game_scarlett_master.exe+0x2479a87 -> E_NOTIMPL
+MISSING-CALL D3D12!CreatePlacedResourceX from game_scarlett_master.exe+0x2474606 -> E_NOTIMPL
+D3D12-PSO compute failed hr=0x8007000e root=0x2516216f9c0 cs=0xa17d7cdb90 bytes=3484 magic=[44,58,42,43] (DXBC) blake3=7f61193d2c0e5f22 node_mask=1
+CPP-THROW #0 at=D3D12Core.dll+0x2fb060 magic=0x19930520 object=0x1000 throw_info=0x2000
+CPP-THROW type=Some(".?AV_com_error@@") pretty=Some("_com_error") image=Some("D3D12Core.dll+0x2fb060")
+CPP-THROW words=[0x1cc8007000e, 0x0, 0x2, 0x1000, 0x2000, 0x0] first_module=Some("d3d12.dll")
+CPP-THROW com_error hr=0x8007000e
+CPP-THROW frame 0 run.exe+0x3747
+CPP-THROW frame 1 ntdll.dll+0xc9c5c
+CPP-THROW frame 2 KERNELBASE.dll+0xc569a
+CPP-THROW frame 3 ucrtbase.dll+0x55a9
+CPP-THROW frame 4 d3d12.dll+0x187b
+CPP-THROW frame 5 D3D12Core.dll+0x21980
+CPP-THROW frame 6 D3D12Core.dll+0x7783
+CPP-THROW frame 7 D3D12Core.dll+0xd896c
+CPP-THROW frame 8 run.exe+0x92f44
+CPP-THROW frame 9 run.exe+0x8d70f
+CPP-THROW frame 10 riptide-image-2d3fbea0ca5034e7.dll+0xc468
+"""
+
+# Run 143u: the title reaches its terminate/report int3 at RVA 0x2219650
+# after the allocation query; there is no HLE E_NOTIMPL before it. The RIP is
+# the synthetic host address used by the other fixtures; the title RVA and the
+# last HLE line are the values recorded in the 2026-12-03 evidence note.
+RUN_143U = """\
+D3D12-DEVICE mode=real feature=12_0
+D3D12-QUEUE created kind=0 (DIRECT)
+D3D12-PSO graphics object=0x100 root=0x200 vs=3532 ps=3829 rtv=87 targets=1 topology=Triangle
+D3D12-PSO graphics object=0x300 root=0x400 vs=0x500 ps=0x600 bytes=38248
+D3D12-RESOURCE request va=0x10000000 dimension=1 width=4096 height=1
+D3D12-ALLOC2 size=2490368 alignment=65536 dimension=3 width=960 height=540 format=42 layout=0x102 flags=0x300004
+BREAKPOINT rip=0x7ff8cb2971fb game_scarlett_master.exe+0x2219650
+"""
+
 WATCH_LOG = """\
 D3D12-RESOURCE request va=0x10000000 dimension=1 width=182452224 height=1
 RESOURCE-WATCH deferred va=0x10000000 guarded=0 requested=182452224 (retry on the next mapping)
@@ -188,6 +231,64 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(report["verdict"], "device-removed")
         self.assertIn("CreatePlacedResourceX", report["downstream"]["call"])
         self.assertIn("verdict: device-removed", _mod.render_text(report))
+
+    def test_run_124_cpp_throw_outranks_an_earlier_notimpl_wall(self):
+        report = _mod.analyse(RUN_124.splitlines())
+        self.assertNotEqual(report["verdict"], "E_NOTIMPL wall")
+        self.assertIn("CPP-THROW com_error hr=0x8007000e", report["verdict"])
+        self.assertIn("D3D12-PSO compute failed hr=0x8007000e", report["verdict"])
+        terminal = report["cpp_throw"]["terminal"]
+        self.assertEqual(terminal["kind"], "com_error")
+        self.assertEqual(terminal["payload"], {"kind": "com_error", "hr": "0x8007000e"})
+        self.assertEqual(terminal["throw"]["type"], ".?AV_com_error@@")
+        self.assertEqual(terminal["throw"]["image"], "D3D12Core.dll+0x2fb060")
+        self.assertEqual(terminal["throw"]["frames"][0], {"index": 0, "image": "run.exe+0x3747"})
+        self.assertEqual(
+            terminal["last_hle"]["text"],
+            "D3D12-PSO compute failed hr=0x8007000e root=0x2516216f9c0 "
+            "cs=0xa17d7cdb90 bytes=3484 magic=[44,58,42,43] (DXBC) "
+            "blake3=7f61193d2c0e5f22 node_mask=1",
+        )
+        self.assertIsNone(terminal["terminate"])
+        text = _mod.render_text(report)
+        self.assertIn(
+            "cpp-throw: type=.?AV_com_error@@ image=D3D12Core.dll+0x2fb060 frames=11",
+            text,
+        )
+        self.assertIn("last HLE: D3D12-PSO compute failed hr=0x8007000e", text)
+        self.assertIn(
+            "verdict: CPP-THROW com_error hr=0x8007000e after "
+            "D3D12-PSO compute failed hr=0x8007000e",
+            text,
+        )
+        self.assertIn("missing calls:", text)
+        self.assertIn("exception: not present", text)
+
+    def test_run_143u_terminate_int3_names_the_last_hle(self):
+        report = _mod.analyse(RUN_143U.splitlines())
+        self.assertNotEqual(report["verdict"], "unknown")
+        self.assertIn("CPP-THROW terminate", report["verdict"])
+        self.assertIn("game_scarlett_master.exe+0x2219650", report["verdict"])
+        self.assertIn("D3D12-ALLOC2 size=2490368", report["verdict"])
+        terminal = report["cpp_throw"]["terminal"]
+        self.assertEqual(terminal["kind"], "terminate")
+        self.assertIsNone(terminal["throw"])
+        self.assertEqual(terminal["terminate"]["offset"], "0x2219650")
+        self.assertEqual(
+            terminal["last_hle"]["text"],
+            "D3D12-ALLOC2 size=2490368 alignment=65536 dimension=3 "
+            "width=960 height=540 format=42 layout=0x102 flags=0x300004",
+        )
+        text = _mod.render_text(report)
+        self.assertIn(
+            "terminate: int3 rip=0x7ff8cb2971fb game_scarlett_master.exe+0x2219650",
+            text,
+        )
+        self.assertIn(
+            "verdict: CPP-THROW terminate at=game_scarlett_master.exe+0x2219650 "
+            "rip=0x7ff8cb2971fb after D3D12-ALLOC2 size=2490368",
+            text,
+        )
 
     def test_absent_sections_are_not_invented(self):
         report = _mod.analyse(MINIMAL.splitlines())
