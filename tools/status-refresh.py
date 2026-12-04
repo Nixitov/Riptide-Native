@@ -73,9 +73,7 @@ def refresh(status: Path, evidence: Path, readme: Path, svg: Path, snapshot: str
     updated, changed = update_status(original, counters, progress)
     if check:
         return [f"{report}: " + ", ".join(changed)] if changed else []
-    if changed:
-        status.write_text(updated, encoding="utf-8")
-    data = progress.load_status(status)
+    data = progress.parse_status(updated)
     today = progress.parse_snapshot_date(snapshot)
     svg_text = progress.render_svg(data, today)
     block = progress.render_readme(data, today)
@@ -83,6 +81,8 @@ def refresh(status: Path, evidence: Path, readme: Path, svg: Path, snapshot: str
     readme_text = readme_path.read_text(encoding="utf-8")
     new_readme = progress.update_readme(readme_text, block)
     svg_path = svg
+    if changed:
+        status.write_text(updated, encoding="utf-8")
     if new_readme != readme_text:
         readme_path.write_text(new_readme, encoding="utf-8")
     svg_path.parent.mkdir(parents=True, exist_ok=True)

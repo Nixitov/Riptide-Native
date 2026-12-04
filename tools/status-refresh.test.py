@@ -74,6 +74,26 @@ class UpdateTest(unittest.TestCase):
             self.assertIn("**1/7 milestones done**", readme.read_text(encoding="utf-8"))
             self.assertIn("Snapshot 2026-12-03", svg.read_text(encoding="utf-8"))
 
+    def test_refresh_missing_readme_marker_leaves_outputs_unchanged(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            status = root / "STATUS.md"
+            status_bytes = STATUS.encode("utf-8")
+            status.write_bytes(status_bytes)
+            evidence = root / "evidence"
+            report(evidence / "2026-12-03" / "run.md", presents=22)
+            readme = root / "README.md"
+            readme_bytes = b"before\n<!-- progress:start -->\nold\n"
+            readme.write_bytes(readme_bytes)
+            svg = root / "docs/status.svg"
+
+            with self.assertRaisesRegex(ValueError, r"README\.md has no progress block"):
+                mod.refresh(status, evidence, readme, svg, "2026-12-03", False)
+
+            self.assertEqual(readme.read_bytes(), readme_bytes)
+            self.assertEqual(status.read_bytes(), status_bytes)
+            self.assertFalse(svg.exists())
+
     def test_check_does_not_write(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
@@ -86,7 +106,9 @@ class UpdateTest(unittest.TestCase):
             svg = root / "docs/status.svg"
             changes = mod.refresh(status, evidence, readme, svg, "2026-12-03", True)
             self.assertEqual(len(changes), 1)
-            self.assertIn("presents = 0", status.read_text(encoding="utf-8"))
+            self.assertEqual(status.read_text(encoding="utf-8"), STATUS)
+            self.assertEqual(readme.read_text(encoding="utf-8"), STATUS)
+            self.assertFalse(svg.exists())
 
 
 if __name__ == "__main__":
