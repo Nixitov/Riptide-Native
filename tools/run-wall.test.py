@@ -261,23 +261,37 @@ class RunWallTest(unittest.TestCase):
         self.assertIn("verdict: unknown", report)
         self.assertIn(f"- cwd: `{cwd.resolve()}`", report)
 
-    def test_repeat_reports_label_and_presents_distribution(self):
+    def test_repeat_reports_settings_label_and_presents_distribution(self):
         out = self.root / "repeat"
+        cwd = self.root / "work"
+        cwd.mkdir()
         log = (
             "DEVICE-REMOVED first=true label=Device.G reason=0x1\n"
             "DEVICE-REMOVED first=false label=Device.H reason=0x1\n"
             "counters presents=9\n"
         )
         result = self._invoke(
-            out, self._script("import sys; sys.stderr.write(" + repr(log) + ")"),
+            out,
+            self._script(
+                "from pathlib import Path; import sys; print(Path.cwd()); "
+                "sys.stderr.write(" + repr(log) + ")"
+            ),
             "--repeat", "5",
+            "--cwd", str(cwd / ".." / cwd.name),
+            wall_timeout="7.25",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         report = self._report(out)
         self.assertIn("5/5 with a first DEVICE-REMOVED-TRANSITION label", report)
         self.assertIn("- presents=9: 5/5 run(s)", report)
+        self.assertIn("- invalid captures: 0/5", report)
         for number in range(1, 6):
             self.assertIn(f"- run {number}: Device.G", report)
+            stdout = (out / f"run-{number:02d}" / "stdout.log").read_text(encoding="utf-8")
+            self.assertEqual(Path(stdout.rstrip("\n")), cwd.resolve())
+        for line in (f"- cwd: `{cwd.resolve()}`", "- per-run timeout: 7.25s"):
+            with self.subTest(line=line):
+                self.assertIn(line, report.splitlines())
 
     def test_repeat_reports_missing_transition_for_every_run(self):
         out = self.root / "repeat-variant"

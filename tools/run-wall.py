@@ -257,6 +257,7 @@ def repeat_runs(args, parser):
     if args.repeat == 1:
         return None
     out = Path(args.out)
+    cwd = os.path.realpath(args.cwd or os.curdir)
     outcomes = []
     presents = Counter()
     invalid = 0
@@ -300,6 +301,8 @@ def repeat_runs(args, parser):
         outcomes.append(f"- run {number}: {outcome}")
     report = [
         "# Repeated wall report", "", f"- command: `{command_text(args.command)}`",
+        f"- cwd: `{cwd}`",
+        f"- per-run timeout: {args.timeout}s",
         f"- runs: {labeled}/{args.repeat} with a first DEVICE-REMOVED-TRANSITION label",
         "", "## Per-run outcomes", "", *outcomes, "", "## Presents distribution", "",
     ]
