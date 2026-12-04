@@ -281,24 +281,47 @@ class MeasurementLogTest(unittest.TestCase):
         )
         self._fails(self._run(row), "present_summary_mismatch")
 
+    def test_summary_only_rejects_missing_extremum_bucket(self):
+        for extremum, histogram, bucket in (
+            ("min_ns", "0,3,0,0,0,0", 0),
+            ("max_ns", "3,0,0,0,0,0", 1),
+        ):
+            with self.subTest(extremum=extremum):
+                row = _measurement()
+                del row["interval_samples_ns"]
+                row["present_stats_line"] = row["present_stats_line"].replace(
+                    "[2,1,0,0,0,0]", f"[{histogram}]"
+                )
+                result = self._run(row)
+                self._fails(result, "present_summary_mismatch")
+                self.assertIn(f"{extremum} falls in empty histogram bucket {bucket}", result.stderr)
+
     def test_summary_only_accepts_interval_at_histogram_boundary(self):
-        row = _measurement()
-        del row["interval_samples_ns"]
-        row.update({
-            "sample_count": 1,
-            "p10_interval_ns": 8_000_000,
-            "p50_interval_ns": 8_000_000,
-            "p90_interval_ns": 8_000_000,
-            "max_interval_ns": 8_000_000,
-            "accepted_present_count": 2,
-            "present_stats_line": (
-                "present_stats intervals=1 min_ns=8000000 p10_ns=8000000 "
-                "p50_ns=8000000 p90_ns=8000000 max_ns=8000000 "
-                "mean_ns=8000000 histogram=[0,1,0,0,0,0]"
-            ),
-        })
-        result = self._run(row)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        for edge, histogram in (
+            (8_000_000, "0,1,0,0,0,0"),
+            (16_000_000, "0,0,1,0,0,0"),
+            (20_000_000, "0,0,0,1,0,0"),
+            (34_000_000, "0,0,0,0,1,0"),
+            (50_000_000, "0,0,0,0,0,1"),
+        ):
+            with self.subTest(edge=edge):
+                row = _measurement()
+                del row["interval_samples_ns"]
+                row.update({
+                    "sample_count": 1,
+                    "p10_interval_ns": edge,
+                    "p50_interval_ns": edge,
+                    "p90_interval_ns": edge,
+                    "max_interval_ns": edge,
+                    "accepted_present_count": 2,
+                    "present_stats_line": (
+                        f"present_stats intervals=1 min_ns={edge} p10_ns={edge} "
+                        f"p50_ns={edge} p90_ns={edge} max_ns={edge} "
+                        f"mean_ns={edge} histogram=[{histogram}]"
+                    ),
+                })
+                result = self._run(row)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_independent_errors_on_the_same_row(self):
         result = self._run({**_measurement(), "internal_resolution": "720p", "build_profile": "debug"})

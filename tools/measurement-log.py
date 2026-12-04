@@ -141,6 +141,11 @@ def _check_summary(fields, samples, error):
                 "present_summary_mismatch",
                 "min_ns, mean_ns or histogram does not match interval_samples_ns",
             )
+    else:
+        for label, value in (("min_ns", minimum), ("max_ns", maximum)):
+            bucket = sum(value >= edge for edge in HISTOGRAM_EDGES_NS)
+            if histogram[bucket] == 0:
+                error("present_summary_mismatch", f"{label} falls in empty histogram bucket {bucket}")
 
 
 def _check_measurement(fields, error):
