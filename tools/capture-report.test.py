@@ -3,6 +3,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -86,6 +88,16 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(summary["compared"], 1)
         self.assertEqual(missing, [])
 
+    def test_non_exact_finite_psnr_without_threshold_is_counted_as_over(self):
+        with _tmpdir() as root:
+            payload = _payload("a", passed=False, differing=1)
+            payload["threshold_db"] = None
+            _write(root, "a.compare.json", payload)
+            summary, missing, errors = _mod.build_report([_entry("a")], root)
+        self.assertEqual(errors, [])
+        self.assertEqual((summary["compared"], summary["over"]), (1, 1))
+        self.assertEqual(missing, [])
+
 
 class ErrorTest(unittest.TestCase):
     def test_malformed_json_is_named(self):
@@ -131,6 +143,31 @@ class ErrorTest(unittest.TestCase):
         self.assertTrue(any("pass must match psnr_db vs threshold_db" in e for e in errors))
         self.assertEqual(summary["compared"], 0)
         self.assertEqual(missing, ["a"])
+
+    def test_cli_rejects_missing_or_null_psnr_for_non_exact_report(self):
+        with _tmpdir() as root:
+            list_path = os.path.join(root, "list.toml")
+            with open(list_path, "w", encoding="utf-8") as fh:
+                fh.write("[[regression]]\n")
+                for field, value in _entry("a").items():
+                    fh.write(f"{field} = {json.dumps(value)}\n")
+
+            for omit_psnr in (False, True):
+                with self.subTest(omit_psnr=omit_psnr):
+                    payload = _payload("a", differing=1)
+                    if omit_psnr:
+                        payload.pop("psnr_db")
+                    else:
+                        payload["psnr_db"] = None
+                    path = _write(root, "a.compare.json", payload)
+                    result = subprocess.run(
+                        [sys.executable, _MODULE_PATH, "--dir", root, "--list", list_path],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(f"{path}: psnr_db", result.stderr)
+                    self.assertIn("compared: 0\n", result.stdout)
+                    self.assertIn("missing: 1\n", result.stdout)
 
     def test_non_exact_pass_without_threshold_is_rejected(self):
         with _tmpdir() as root:
