@@ -323,6 +323,37 @@ class MeasurementLogTest(unittest.TestCase):
                 result = self._run(row)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_summary_only_checks_nearest_rank_buckets(self):
+        row = _measurement()
+        del row["interval_samples_ns"]
+        # Ranks 2, 6 and 10 fall in buckets 1, 1 and 4. The mean rounds down.
+        row.update({
+            "sample_count": 11,
+            "p10_interval_ns": 8_000_000,
+            "p50_interval_ns": 8_000_000,
+            "p90_interval_ns": 34_000_000,
+            "max_interval_ns": 50_000_000,
+            "accepted_present_count": 12,
+            "present_stats_line": (
+                "present_stats intervals=11 min_ns=7999999 p10_ns=8000000 "
+                "p50_ns=8000000 p90_ns=34000000 max_ns=50000000 "
+                "mean_ns=21272727 histogram=[1,5,0,0,4,1]"
+            ),
+        })
+        result = self._run(row)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        for percentile, value in ((10, 7_999_999), (50, 34_000_000), (90, 50_000_000)):
+            with self.subTest(percentile=percentile):
+                field = f"p{percentile}_interval_ns"
+                label = f"p{percentile}_ns"
+                line = row["present_stats_line"].replace(
+                    f"{label}={row[field]}", f"{label}={value}"
+                )
+                result = self._run({**row, field: value, "present_stats_line": line})
+                self._fails(result, "present_summary_mismatch")
+                self.assertIn(f"{label} does not match histogram rank", result.stderr)
+
     def test_independent_errors_on_the_same_row(self):
         result = self._run({**_measurement(), "internal_resolution": "720p", "build_profile": "debug"})
         self._fails(result, "resolution_not_1440p")

@@ -117,7 +117,8 @@ def _check_summary(fields, samples, error):
         return
     if not minimum <= p10 <= p50 <= p90 <= maximum or not minimum <= mean <= maximum:
         error("present_summary_mismatch", "inconsistent summary statistics")
-    if sum(histogram) != count:
+    histogram_total = sum(histogram)
+    if histogram_total != count:
         error("present_summary_mismatch", "histogram counts do not sum to intervals")
     bucket_ranges = tuple(zip((0, *HISTOGRAM_EDGES_NS), (*HISTOGRAM_EDGES_NS, None)))
     for index, (bucket_count, (lower, upper)) in enumerate(zip(histogram, bucket_ranges)):
@@ -146,6 +147,16 @@ def _check_summary(fields, samples, error):
             bucket = sum(value >= edge for edge in HISTOGRAM_EDGES_NS)
             if histogram[bucket] == 0:
                 error("present_summary_mismatch", f"{label} falls in empty histogram bucket {bucket}")
+        if samples is None and count > 0 and histogram_total == count:
+            for percentile, value in ((10, p10), (50, p50), (90, p90)):
+                rank = (percentile * count + 99) // 100
+                bucket = sum(value >= edge for edge in HISTOGRAM_EDGES_NS)
+                before = sum(histogram[:bucket])
+                if not before < rank <= before + histogram[bucket]:
+                    error(
+                        "present_summary_mismatch",
+                        f"p{percentile}_ns does not match histogram rank {rank} in bucket {bucket}",
+                    )
 
 
 def _check_measurement(fields, error):
