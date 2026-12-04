@@ -117,6 +117,56 @@ fn census_parses_the_fixture_and_names_invalid_lines() {
 }
 
 #[test]
+fn census_rejects_input_without_pipelines() {
+    for input in [
+        "",
+        "\n\n",
+        "# notes only\n",
+        "# timeout module=partial.bin offset=0x0\n",
+    ] {
+        let error = Census::parse(input).expect_err("a census without pipelines must fail");
+        assert_eq!(error, CensusError::NoPipelines, "{input:?}");
+        assert_eq!(error.to_string(), "no pipelines", "{input:?}");
+    }
+}
+
+#[test]
+fn cli_rejects_a_census_without_pipelines_and_writes_no_pack() {
+    let dir = TestDir::new("no-pipelines");
+    let blobs = dir.blobs();
+    let census = dir.0.join("input.census");
+    for (index, text) in ["", "# notes only\n"].into_iter().enumerate() {
+        fs::write(&census, text).unwrap();
+        let pack_path = dir.0.join(format!("output-{index}.hsh"));
+        let report_path = dir.0.join(format!("report-{index}.txt"));
+        let manifest_path = dir.0.join(format!("manifest-{index}.json"));
+        let result = Command::new(env!("CARGO_BIN_EXE_pack-build"))
+            .arg("--census")
+            .arg(&census)
+            .arg("--blobs")
+            .arg(&blobs)
+            .arg("--out")
+            .arg(&pack_path)
+            .arg("--report")
+            .arg(&report_path)
+            .arg("--manifest")
+            .arg(&manifest_path)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{text:?}");
+        assert!(
+            String::from_utf8(result.stderr)
+                .unwrap()
+                .contains("pack-build: no pipelines"),
+            "{text:?}"
+        );
+        assert!(!pack_path.exists(), "{text:?}");
+        assert!(!report_path.exists(), "{text:?}");
+        assert!(!manifest_path.exists(), "{text:?}");
+    }
+}
+
+#[test]
 fn pack_build_is_deterministic_and_reports_each_pipeline_and_stage() {
     let dir = TestDir::new("library");
     let blobs = dir.blobs();
@@ -420,7 +470,8 @@ fn each_scan_note_kind_makes_coverage_incomplete() {
     let blobs = dir.blobs();
     let out = dir.0.join("out.hsh");
     for line in SCANNER_CENSUS.lines().filter(|line| line.starts_with('#')) {
-        let census = Census::parse(line).unwrap();
+        let text = format!("{line}\npipeline noted compute\nstage CS {VERTEX_HASH} -");
+        let census = Census::parse(&text).unwrap();
         let report = build_pack(&census, &blobs, &out).unwrap();
         assert!(report.incomplete, "{line}");
         assert_eq!(report.notes, census.notes());

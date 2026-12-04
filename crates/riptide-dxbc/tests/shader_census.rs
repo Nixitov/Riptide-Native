@@ -6,7 +6,7 @@ use std::{
 
 use riptide_dxbc::{Container, ErrorKind};
 use riptide_pack::{
-    Census,
+    Census, CensusError,
     cache::source_hash,
     report::{PipelineOutcome, build_pack},
 };
@@ -242,7 +242,7 @@ fn names_limits_and_rejects_directories() {
     ] {
         let text = stdout(scan(&module, &options));
         assert_eq!(text, expected);
-        assert!(Census::parse(&text).unwrap().pipelines().is_empty());
+        assert_eq!(Census::parse(&text).unwrap_err(), CensusError::NoPipelines);
     }
     assert!(
         stdout(scan(

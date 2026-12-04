@@ -163,10 +163,13 @@ pub enum CensusError {
     BadFlags { line: usize },
     #[error("line {line}: pipeline {id:?} has no stages")]
     EmptyPipeline { line: usize, id: String },
+    #[error("no pipelines")]
+    NoPipelines,
 }
 
 impl Census {
-    /// Parse a census. Each pipeline must declare at least one stage.
+    /// Parse a census. Each pipeline must declare at least one stage, and the
+    /// census must declare at least one pipeline.
     pub fn parse(input: &str) -> Result<Self, CensusError> {
         let mut pipelines = Vec::new();
         let mut notes = Vec::new();
@@ -253,6 +256,9 @@ impl Census {
         }
         if let Some(last) = current {
             pipelines.push(finish_pipeline(last)?);
+        }
+        if pipelines.is_empty() {
+            return Err(CensusError::NoPipelines);
         }
         pipelines.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         Ok(Self { pipelines, notes })
