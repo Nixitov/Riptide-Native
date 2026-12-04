@@ -669,6 +669,43 @@ fn write_dxv_inputs() {
 }
 
 #[test]
+fn intrinsics_tsv_keeps_example_control_whitespace_in_one_field() {
+    let mut inventory = intrinsics::Inventory {
+        symbols: vec![intrinsics::Symbol {
+            symbol: "xbox.TestOp".into(),
+            total: 1,
+            shaders: 1,
+            signatures: vec![intrinsics::Signature {
+                types: vec!["i32".into()],
+                count: 1,
+                example: "example.dxbc".into(),
+            }],
+        }],
+        skipped: vec![],
+    };
+    assert_eq!(
+        inventory.to_tsv(),
+        "symbol\ttotal\tshaders\tsignature\tcalls\texample\n\
+         xbox.TestOp\t1\t1\ti32\t1\texample.dxbc\nskipped: 0\n"
+    );
+
+    inventory.symbols[0].signatures[0].example = "one\ttwo\nthree\rfour.dxbc".into();
+    assert_eq!(
+        inventory.to_tsv(),
+        "symbol\ttotal\tshaders\tsignature\tcalls\texample\n\
+         xbox.TestOp\t1\t1\ti32\t1\tone\\ttwo\\nthree\\rfour.dxbc\nskipped: 0\n"
+    );
+    assert_eq!(
+        inventory.to_json(),
+        concat!(
+            r#"{"symbols":[{"symbol":"xbox.TestOp","total":1,"shaders":1,"signatures":["#,
+            r#"{"types":["i32"],"count":1,"example":"one\ttwo\nthree\rfour.dxbc"}]}],"skipped":[]}"#,
+            "\n"
+        )
+    );
+}
+
+#[test]
 fn intrinsics_inventory_is_empty_for_clean_fixtures_and_aggregates_console_calls() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("intrinsics-inventory-{}", std::process::id()));

@@ -156,7 +156,11 @@ impl Inventory {
                     symbol.shaders,
                     signature.types.join(","),
                     signature.count,
-                    signature.example
+                    signature
+                        .example
+                        .replace('\t', "\\t")
+                        .replace('\n', "\\n")
+                        .replace('\r', "\\r")
                 )
                 .expect("writing to a String is infallible");
             }
