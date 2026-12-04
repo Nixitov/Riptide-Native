@@ -1,3 +1,9 @@
+`	ext
+command: target\release\examples\run.exe --exe C:\Users\Nix\Desktop\gta6\GTA6.Xbox.v1.0.2.1\game_scarlett_master.exe --cache C:\Users\Nix\AppData\Local\Temp\opencode\riptide-wall-142\cache --runner-hash A71CB6FDC6EE073448EB0202675E6459C599B8D6E939624AAF8119DCE1FCD7C4
+date: 2026-12-03
+host: Windows, NVIDIA RTX 5070, real D3D12 device (RIPTIDE_D3D12_REAL=1)
+result: exit 3221225477 (0xC0000005); presents=74 draws=223 pso=60145; terminal is the #88 memset(NULL,0,0x3ffc0).
+```n
 # Present-target instruments: the UI draws do bind the present planes, and both targets read zero
 
 **Runs 62-63, 2026-12-03.** Pack `%TEMP%\opencode\riptide-native-mesh2-release.hsh`
