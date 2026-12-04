@@ -145,12 +145,26 @@ class ErrorTest(unittest.TestCase):
         self.assertEqual(summary["compared"], 0)
         self.assertEqual(missing, ["a"])
 
+    def test_db_fields_reject_booleans_and_nonfinite_numbers(self):
+        for field in ("psnr_db", "threshold_db"):
+            for value in (True, False, float("nan"), float("inf"), float("-inf")):
+                with self.subTest(field=field, value=value), _tmpdir() as root:
+                    payload = _payload("a")
+                    payload[field] = value
+                    path = _write(root, "a.compare.json", payload)
+                    summary, missing, errors = _mod.build_report([_entry("a")], root)
+                    self.assertEqual(
+                        errors, [f"{path}: {field} must be a finite number or null"]
+                    )
+                    self.assertEqual(summary["compared"], 0)
+                    self.assertEqual(missing, ["a"])
+
     def test_consistent_non_exact_pass_flags_are_accepted(self):
         with _tmpdir() as root:
             passed = _payload("a", passed=True)
             passed.update(psnr_db=35.0, threshold_db=35.0)
             failed = _payload("b", passed=False)
-            failed.update(psnr_db=20.0, threshold_db=35.0)
+            failed.update(psnr_db=20, threshold_db=35)
             _write(root, "a.compare.json", passed)
             _write(root, "b.compare.json", failed)
             summary, missing, errors = _mod.build_report(

@@ -22,6 +22,7 @@ import argparse
 import glob
 import importlib.util
 import json
+import math
 import os
 import sys
 import tomllib
@@ -67,6 +68,10 @@ def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_finite_number(value):
+    return _is_int(value) or (isinstance(value, float) and math.isfinite(value))
+
+
 def validate_report(payload, path):
     """Return a list of named shape errors for one decoded report."""
     if not isinstance(payload, dict):
@@ -84,11 +89,13 @@ def validate_report(payload, path):
     if not _is_int(differing) or differing < 0:
         errors.append(f"{path}: differing_pixels must be a non-negative integer")
     psnr = payload.get("psnr_db")
-    if psnr is not None and not isinstance(psnr, (int, float)):
-        errors.append(f"{path}: psnr_db must be a number or null")
     threshold = payload.get("threshold_db")
-    if threshold is not None and not isinstance(threshold, (int, float)):
-        errors.append(f"{path}: threshold_db must be a number or null")
+    psnr_is_finite = _is_finite_number(psnr)
+    threshold_is_finite = _is_finite_number(threshold)
+    if psnr is not None and not psnr_is_finite:
+        errors.append(f"{path}: psnr_db must be a finite number or null")
+    if threshold is not None and not threshold_is_finite:
+        errors.append(f"{path}: threshold_db must be a finite number or null")
 
     bbox = payload.get("bbox")
     if bbox is not None:
@@ -115,10 +122,8 @@ def validate_report(payload, path):
         )
     if (
         exact is False
-        and isinstance(psnr, (int, float))
-        and not isinstance(psnr, bool)
-        and isinstance(threshold, (int, float))
-        and not isinstance(threshold, bool)
+        and psnr_is_finite
+        and threshold_is_finite
         and isinstance(passed, bool)
     ):
         # frame_compare writes PSNR rounded to six decimal places. Allow either
