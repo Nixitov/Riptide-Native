@@ -117,7 +117,7 @@ a capped 12 GB card is only a proxy. Until that session exists, 8 GB performance
   already have the shape: `victory-shader/src/fold.rs:1-5` folds console Wave64 compute
   into Wave32 with the same effects, and the ray test harness runs emitted DXIL on
   hardware and WARP bit-for-bit against `bvh.rs` (`public-v082/docs/riptide-rt-programme.md:11-15`,
-  `:142-143`). N3 should gate on bit-exact per shader class, not "it compiled".
+  `:142-143`). N3 should gate on bit-exact per shader class, not "it compiled". Folding is compute-only and opt-in via `VICTORY_WAVE_FOLDED=1` (see `docs/wave64-folded.md`).
 - Dual-mode is not automatically required. The title is Xbox Series X; the translator
   folds Wave64 to Wave32 piecemeal and has known gaps (`docs/riptide-journal.md:29-32`,
   `docs/underwater-wave32.md`). The native path can fold or emit both; compiling both
