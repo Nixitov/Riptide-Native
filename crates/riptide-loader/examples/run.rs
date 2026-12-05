@@ -20,6 +20,7 @@ mod windows_impl {
 
     use anyhow::{Context, Result, bail};
     use riptide_loader::boot::BootResolver;
+    use riptide_loader::trace::TraceRegistration;
     use riptide_loader::{UnimplementedPolicy, prepare, win};
 
     /// Agility SDK opt-in. The D3D12 loader reads these two exports at process
@@ -92,13 +93,27 @@ mod windows_impl {
         }
     }
 
+    /// Whether the hook at `index` is installed for this registration path and
+    /// probe setting. The registration bridge is the only hook the gate
+    /// controls; the filter body stays observable and the phase guard stays
+    /// behind `RIPTIDE_PHASE_PROBE`.
+    fn installs_hook(index: usize, registration: TraceRegistration, phase_probe: bool) -> bool {
+        match index {
+            0 => riptide_loader::trace::installs_bridge(registration),
+            2 => phase_probe,
+            _ => true,
+        }
+    }
+
     /// Patches `int3` into the title's filter registration/filter body and,
     /// when `RIPTIDE_PHASE_PROBE` is set, the Game Init phase guard. The
     /// vectored handler restores the byte, single-steps it, and patches it back.
-    fn install_title_hooks(base: usize) {
+    /// The registration hook is installed only when the ADR 0023 bridge is
+    /// selected; by default the title executes its own registration.
+    fn install_title_hooks(base: usize, registration: TraceRegistration) {
         let phase_probe = std::env::var_os("RIPTIDE_PHASE_PROBE").is_some();
         for (index, rva) in HOOK_RVAS.iter().enumerate() {
-            if index == 2 && !phase_probe {
+            if !installs_hook(index, registration, phase_probe) {
                 continue;
             }
             let address = base + rva;
@@ -108,9 +123,21 @@ mod windows_impl {
             HOOK_ORIGINAL[index].store(original, Ordering::Release);
             set_byte(address, 0xCC);
         }
+        if !riptide_loader::trace::installs_bridge(registration) {
+            eprintln!(
+                "HOOK trace-registration native: no int3 at {:x}; the title registers and dispatches its callback",
+                base + riptide_loader::trace::TRACE_REGISTER_RVA
+            );
+        }
+        let installed: Vec<&str> = HOOK_NAMES
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| installs_hook(*index, registration, phase_probe))
+            .map(|(_, name)| *name)
+            .collect();
         eprintln!(
-            "HOOK installed {} at {:x} / {:x} phase_probe={phase_probe}",
-            HOOK_NAMES.join(","),
+            "HOOK installed {} rvas={:x}/{:x} phase_probe={phase_probe} registration={registration:?}",
+            installed.join(","),
             base + HOOK_RVAS[0],
             base + HOOK_RVAS[1]
         );
@@ -494,7 +521,7 @@ mod windows_impl {
                             (*context).R8 as usize,
                         )
                     };
-                    if rdx == title_base + 0x56a2a60 {
+                    if riptide_loader::trace::is_title_trace_callback(rdx, title_base) {
                         riptide_loader::hle::xmem::map_pool_range(rdx, r8, rcx);
                     }
                 }
@@ -886,7 +913,7 @@ mod windows_impl {
             modules.push((name.clone(), dll.base(), dll.info().size_of_image as usize));
         }
         riptide_loader::boot::set_modules(modules);
-        install_title_hooks(main.base());
+        install_title_hooks(main.base(), riptide_loader::trace::selected_registration());
         if std::env::var_os("RIPTIDE_TRACE_WATCH").is_some_and(|value| value == "1") {
             let base = main.base();
             std::thread::spawn(move || {
@@ -1062,12 +1089,23 @@ mod windows_impl {
 
     #[cfg(test)]
     mod tests {
-        use super::readable_len;
+        use super::{installs_hook, readable_len};
+        use riptide_loader::trace::TraceRegistration;
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
             VirtualAlloc, VirtualFree,
         };
         use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+
+        #[test]
+        fn the_gate_controls_only_the_registration_hook() {
+            assert!(!installs_hook(0, TraceRegistration::Native, false));
+            assert!(installs_hook(0, TraceRegistration::Bridge, false));
+            assert!(installs_hook(1, TraceRegistration::Native, false));
+            assert!(installs_hook(1, TraceRegistration::Native, true));
+            assert!(!installs_hook(2, TraceRegistration::Native, false));
+            assert!(installs_hook(2, TraceRegistration::Native, true));
+        }
 
         #[test]
         fn readable_len_stops_at_an_uncommitted_page() {

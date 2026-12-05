@@ -29,3 +29,27 @@ feature may depend on the bridge. A follow-up claim removes it.
 - The default-on run 82/86 evidence is valid for the bridge as it stands.
 - The bridge must be removed before the N2 milestone closes.
 - The follow-up claim records the removal; the next slice is the post-DXGI throw site.
+
+## Removal preparation (2026-12-03, branch `feat/52-int3-removal`)
+
+The bridge is now behind `RIPTIDE_TRACE_BRIDGE`. The default on the branch is
+`native`: no `int3` at `0x5c8f990`, so the title executes its own registration.
+`RIPTIDE_TRACE_BRIDGE=1` restores this bridge for A/B evidence. This is not a
+merge claim: the live trace has not yet shown that the native registration
+dispatches `0x56a2a60`, so #52 stays open.
+
+The callback (`0x56a2a60`) and the pool cursor (`xmem::map_pool_range`) are
+unchanged. The bridge's dispatch predicate moved to
+`trace::is_title_trace_callback`; it still dispatches only the title callback.
+
+The missing live piece is the registration record and its mapping trigger:
+
+- the global list address and record layout written by `0x5c8f990` before it
+  jumps to `0x4deb500`;
+- the pool map/commit event that runs the registered `0x56a2a60` callback. Our
+  port reserves the 0x283 pool as one flat region, so no 64 MiB block map
+  happens after registration.
+
+Without those, a native dispatcher would guess the record layout or write the
+trace global, which ADR 0021 forbids. Evidence:
+`docs/evidence/2026-12-03/2026-12-03-int3-removal-gate.md`.
