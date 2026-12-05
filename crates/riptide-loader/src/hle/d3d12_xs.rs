@@ -6748,26 +6748,44 @@ fn probe_device_removed(host: *mut c_void, label: &'static str) {
     );
 }
 
-/// Device `GetDeviceRemovedReason` (PC slot 37): return the host's reason.
-extern "system" fn get_device_removed_reason(this: *mut DeviceObject) -> i32 {
+static DEVICE_REMOVED_QUERIES: AtomicU64 = AtomicU64::new(0);
+static DEVICE_REMOVED_LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn device_removed_probe_enabled() -> bool {
+    std::env::var_os("RIPTIDE_DEVICE_REMOVED_PROBE").is_some()
+}
+
+/// Device `GetDeviceRemovedReason` (PC slot 37): forward the host's reason
+/// whenever the host device exists. `verbose` only adds the per-query line; it
+/// never changes the value returned.
+fn get_device_removed_reason_with_probe(this: *mut DeviceObject, verbose: bool) -> i32 {
     if this.is_null() {
         return E_INVALIDARG;
     }
     // SAFETY: checked non-null; the device lives for the call.
     let host = unsafe { (*this).host };
-    if host.is_null() || std::env::var_os("RIPTIDE_DEVICE_REMOVED_PROBE").is_none() {
+    let queries = DEVICE_REMOVED_QUERIES.fetch_add(1, Ordering::Relaxed) + 1;
+    if host.is_null() {
+        if verbose || queries == 1 {
+            eprintln!(
+                "D3D12-DEVICE-REMOVED query n={queries} host=missing -> E_FAIL (instrument default)"
+            );
+        }
         return E_FAIL;
     }
-    let removed = unsafe {
-        host_method::<HostDeviceRemovedReason>(host, pc::device::GET_DEVICE_REMOVED_REASON)
-    };
-    // SAFETY: the host device and its own removed-reason method.
-    let reason = unsafe { removed(host) };
-    eprintln!(
-        "D3D12-DEVICE-REMOVED query reason={reason:#010x} ({})",
-        device_removed_reason_name(reason)
-    );
+    let reason = device_reason(host);
+    let previous = DEVICE_REMOVED_LAST.swap(reason as u32, Ordering::Relaxed);
+    if verbose || queries == 1 || previous != reason as u32 {
+        eprintln!(
+            "D3D12-DEVICE-REMOVED query n={queries} reason={reason:#010x} ({})",
+            device_removed_reason_name(reason)
+        );
+    }
     reason
+}
+
+extern "system" fn get_device_removed_reason(this: *mut DeviceObject) -> i32 {
+    get_device_removed_reason_with_probe(this, device_removed_probe_enabled())
 }
 
 static FENCE_ORACLE: Mutex<Option<(usize, usize)>> = Mutex::new(None);
@@ -15908,5 +15926,109 @@ mod allocator_callback_tests {
             ..ResourceDesc::default()
         };
         assert!(!is_depth_resource(&colour, 28));
+    }
+}
+
+#[cfg(test)]
+mod device_removed_reason_tests {
+    use super::*;
+
+    const REMOVED: i32 = 0x887a_0005u32 as i32;
+
+    #[repr(C)]
+    struct FakeReasonHost {
+        vtable: *const usize,
+        storage: [usize; 96],
+    }
+
+    extern "system" fn host_healthy(_this: *mut c_void) -> i32 {
+        S_OK
+    }
+
+    extern "system" fn host_removed(_this: *mut c_void) -> i32 {
+        REMOVED
+    }
+
+    fn fake_host(reason: unsafe extern "system" fn(*mut c_void) -> i32) -> Box<FakeReasonHost> {
+        let mut host = Box::new(FakeReasonHost {
+            vtable: std::ptr::null(),
+            storage: [0; 96],
+        });
+        host.storage[pc::device::GET_DEVICE_REMOVED_REASON] = reason as *const () as usize;
+        host.vtable = host.storage.as_ptr();
+        host
+    }
+
+    fn device_with(host: *mut c_void) -> DeviceObject {
+        DeviceObject {
+            vtable: std::ptr::null(),
+            _reserved: 0,
+            _null_constant_buffer: 0,
+            out_of_line: [0; 16],
+            host,
+            refs: AtomicUsize::new(1),
+        }
+    }
+
+    #[test]
+    fn a_healthy_host_reason_is_forwarded() {
+        let host = fake_host(host_healthy);
+        let mut device = device_with(&*host as *const FakeReasonHost as *mut c_void);
+        assert_eq!(
+            get_device_removed_reason_with_probe(&mut device, false),
+            S_OK
+        );
+    }
+
+    #[test]
+    fn a_removed_host_returns_the_host_reason() {
+        let host = fake_host(host_removed);
+        let mut device = device_with(&*host as *const FakeReasonHost as *mut c_void);
+        assert_eq!(
+            get_device_removed_reason_with_probe(&mut device, false),
+            REMOVED
+        );
+    }
+
+    #[test]
+    fn the_probe_logging_does_not_change_the_answer() {
+        for (reason, expected) in [
+            (
+                host_healthy as unsafe extern "system" fn(*mut c_void) -> i32,
+                S_OK,
+            ),
+            (
+                host_removed as unsafe extern "system" fn(*mut c_void) -> i32,
+                REMOVED,
+            ),
+        ] {
+            let host = fake_host(reason);
+            let mut device = device_with(&*host as *const FakeReasonHost as *mut c_void);
+            assert_eq!(
+                get_device_removed_reason_with_probe(&mut device, false),
+                expected
+            );
+            assert_eq!(
+                get_device_removed_reason_with_probe(&mut device, true),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_host_device_keeps_the_default_failure() {
+        let mut device = device_with(std::ptr::null_mut());
+        assert_eq!(
+            get_device_removed_reason_with_probe(&mut device, false),
+            E_FAIL
+        );
+        assert_eq!(
+            get_device_removed_reason_with_probe(&mut device, true),
+            E_FAIL
+        );
+        assert_eq!(
+            get_device_removed_reason(std::ptr::null_mut()),
+            E_INVALIDARG
+        );
     }
 }
