@@ -167,6 +167,46 @@ extern "system" fn query_api_impl(
         unsafe { out.write(*object as *const Object as *mut c_void) };
         return S_OK;
     }
+    // The XUser provider is served only on request (`RIPTIDE_XUSER`), so the
+    // default boot path is unchanged.
+    if std::env::var_os("RIPTIDE_XUSER").is_some()
+        && let Some((_, _, object)) = super::xuser::INTERFACES
+            .iter()
+            .find(|(p, i, _)| *p == provider && *i == iid)
+    {
+        if out.is_null() {
+            return super::xasync::E_INVALIDARG;
+        }
+        // SAFETY: checked non-null; the object is a static with our table.
+        unsafe { out.write(*object as *const Object as *mut c_void) };
+        return S_OK;
+    }
+    // The XGameSave provider is served only on request (`RIPTIDE_XGAMESAVE`).
+    if std::env::var_os("RIPTIDE_XGAMESAVE").is_some()
+        && let Some((_, _, object)) = super::xgamesave::INTERFACES
+            .iter()
+            .find(|(p, i, _)| *p == provider && *i == iid)
+    {
+        if out.is_null() {
+            return super::xasync::E_INVALIDARG;
+        }
+        // SAFETY: checked non-null; the object is a static with our table.
+        unsafe { out.write(*object as *const Object as *mut c_void) };
+        return S_OK;
+    }
+    // The XNetworking provider is served only on request (`RIPTIDE_XNETWORKING`).
+    if std::env::var_os("RIPTIDE_XNETWORKING").is_some()
+        && let Some((_, _, object)) = super::xnetwork::INTERFACES
+            .iter()
+            .find(|(p, i, _)| *p == provider && *i == iid)
+    {
+        if out.is_null() {
+            return super::xasync::E_INVALIDARG;
+        }
+        // SAFETY: checked non-null; the object is a static with our table.
+        unsafe { out.write(*object as *const Object as *mut c_void) };
+        return S_OK;
+    }
     static QUERIED: OnceLock<Mutex<Vec<(Guid, Guid)>>> = OnceLock::new();
     let mut queried = QUERIED
         .get_or_init(|| Mutex::new(Vec::new()))
