@@ -33,35 +33,35 @@ starts from zero at N0.
 [good first issues](https://github.com/Nixitov/Riptide-Native/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 
 <!-- dashboard:start -->
-### Last 7 days (2026-11-27..2026-12-04)
+### Last 7 days (2026-11-28..2026-12-05)
 
-**Merged PRs: 284** · **Closed issues: 484**
+**Merged PRs: 293** · **Closed issues: 502**
 
 **Merged PRs**
+- [#883 docs(plans): retire README-progress Phase 1 note](https://github.com/Nixitov/Riptide-Native/pull/883)
+- [#880 ci: run the Python tool gate on the Windows runner (#869)](https://github.com/Nixitov/Riptide-Native/pull/880)
+- [#874 fix(tools): reject POSIX absolute paths on Windows (#870)](https://github.com/Nixitov/Riptide-Native/pull/874)
+- [#867 fix(tools): keep CLI output readable on legacy Windows code pages (#853, claim #866)](https://github.com/Nixitov/Riptide-Native/pull/867)
+- [#865 fix(tools): name an unknown -Changed base under Windows PowerShell 5.1](https://github.com/Nixitov/Riptide-Native/pull/865)
+- [#863 fix(tools): report dashboard items past the first page (#854)](https://github.com/Nixitov/Riptide-Native/pull/863)
+- [#861 test(verify): deterministic no-panic pass over arbitrary containers (#852)](https://github.com/Nixitov/Riptide-Native/pull/861)
+- [#859 fix(tools): fail cleanly on unreadable or malformed PE in pe_census](https://github.com/Nixitov/Riptide-Native/pull/859)
+- [#855 fix(evidence): index command metadata text blocks (#811)](https://github.com/Nixitov/Riptide-Native/pull/855)
 - [#848 fix(tools): require host and matching dates in strict evidence checks](https://github.com/Nixitov/Riptide-Native/pull/848)
-- [#846 test(tools): cover ordinal-only PE imports in the fixture](https://github.com/Nixitov/Riptide-Native/pull/846)
-- [#844 fix(progress): accept only an integer or "not measured" tests value](https://github.com/Nixitov/Riptide-Native/pull/844)
-- [#841 fix(verify): require named DXIL entry points to resolve](https://github.com/Nixitov/Riptide-Native/pull/841)
-- [#842 fix(tools): keep claims -Json output pure (#817)](https://github.com/Nixitov/Riptide-Native/pull/842)
-- [#838 fix(pack): reject a census with no pipelines (#835)](https://github.com/Nixitov/Riptide-Native/pull/838)
-- [#836 fix(tools): page the claim listing past 30 issues (#817)](https://github.com/Nixitov/Riptide-Native/pull/836)
-- [#829 fix(tools): summarize an empty XMem trace without crashing](https://github.com/Nixitov/Riptide-Native/pull/829)
-- [#827 fix(tools): name pe_exports no-export and bad-ordinal errors (#816)](https://github.com/Nixitov/Riptide-Native/pull/827)
-- [#823 fix(tools): fail closed on missing surface reference dirs (#813)](https://github.com/Nixitov/Riptide-Native/pull/823)
-- _... and 274 more._
+- _... and 283 more._
 
 **Closed issues**
-- [#847 \[claim\] strict evidence host and date match (#810)](https://github.com/Nixitov/Riptide-Native/issues/847)
-- [#810 fix(evidence): require host and a matching date in strict evidence checks](https://github.com/Nixitov/Riptide-Native/issues/810)
-- [#845 \[claim\] cover ordinal-only PE imports in the fixture (#834)](https://github.com/Nixitov/Riptide-Native/issues/845)
-- [#834 fix(tools): cover the ordinal-only import path in the synthetic PE fixture](https://github.com/Nixitov/Riptide-Native/issues/834)
-- [#843 \[claim\] restrict progress tests values (#833)](https://github.com/Nixitov/Riptide-Native/issues/843)
-- [#833 fix(progress): accept only an integer or the exact "not measured" tests value](https://github.com/Nixitov/Riptide-Native/issues/833)
-- [#839 \[claim\] require a named DXIL entry point to resolve (#832)](https://github.com/Nixitov/Riptide-Native/issues/839)
-- [#832 fix(verify): require a named DXIL entry point to resolve to a function](https://github.com/Nixitov/Riptide-Native/issues/832)
-- [#840 \[claim\] keep claims -Json output pure (#817 follow-up)](https://github.com/Nixitov/Riptide-Native/issues/840)
-- [#837 \[claim\] reject a census with no pipelines (#835)](https://github.com/Nixitov/Riptide-Native/issues/837)
-- _... and 474 more._
+- [#881 \[claim\] retire the README-progress Phase 1 note (#879)](https://github.com/Nixitov/Riptide-Native/issues/881)
+- [#879 docs(plans): retire the README-progress Phase 1 note](https://github.com/Nixitov/Riptide-Native/issues/879)
+- [#873 \[claim\] run the Python tool gate on the Windows runner (#869)](https://github.com/Nixitov/Riptide-Native/issues/873)
+- [#869 fix(ci): run the Python tool gate on the Windows runner](https://github.com/Nixitov/Riptide-Native/issues/869)
+- [#872 \[claim\] reject POSIX absolute paths on Windows (#870)](https://github.com/Nixitov/Riptide-Native/issues/872)
+- [#870 fix(tools): reject POSIX absolute paths on Windows in visual-regressions](https://github.com/Nixitov/Riptide-Native/issues/870)
+- [#866 \[claim\] CLI output survives legacy Windows code pages (#853)](https://github.com/Nixitov/Riptide-Native/issues/866)
+- [#853 fix(tools): make CLI output survive a legacy Windows code page](https://github.com/Nixitov/Riptide-Native/issues/853)
+- [#864 \[claim\] evidence-check unknown base on PowerShell 5.1 (#857)](https://github.com/Nixitov/Riptide-Native/issues/864)
+- [#857 fix(tools): name an unknown -Changed base under Windows PowerShell 5.1](https://github.com/Nixitov/Riptide-Native/issues/857)
+- _... and 492 more._
 <!-- dashboard:end -->
 
 ## The pipeline

@@ -47,6 +47,32 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Windows PowerShell 5.1 raises a terminating NativeCommandError when native stderr is
+# redirected while the preference is Stop. Capture it to a temp file under a local
+# Continue preference so the caller can still read $LASTEXITCODE and name the failure.
+function Invoke-GitCapture {
+    param(
+        [string]$Repository,
+        [string[]]$Arguments
+    )
+
+    $stderrPath = [System.IO.Path]::GetTempFileName()
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $stdout = @(& git -C $Repository @Arguments 2> $stderrPath)
+        $exitCode = $LASTEXITCODE
+        [pscustomobject]@{
+            Output = $stdout
+            Error = [System.IO.File]::ReadAllText($stderrPath)
+            ExitCode = $exitCode
+        }
+    } finally {
+        $ErrorActionPreference = $previousPreference
+        Remove-Item -LiteralPath $stderrPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($Path)) {
     $Path = Join-Path (Split-Path -Parent $PSScriptRoot) 'docs/evidence'
 }
@@ -66,16 +92,17 @@ $files = @(
 
 if ($Changed) {
     $repoRoot = $null
-    $resolved = & git -C $root rev-parse --show-toplevel 2>$null
-    if ($LASTEXITCODE -eq 0 -and $resolved) {
-        $repoRoot = ($resolved | Select-Object -First 1).Trim()
+    $resolved = Invoke-GitCapture -Repository $root -Arguments @('rev-parse', '--show-toplevel')
+    if ($resolved.ExitCode -eq 0 -and $resolved.Output) {
+        $repoRoot = ($resolved.Output | Select-Object -First 1).Trim()
     }
     if (-not $repoRoot) {
         Write-Output ("error: -Changed needs {0} inside a git repository" -f $root)
         exit 2
     }
-    $changedPaths = @(& git -C $repoRoot diff --name-only --diff-filter=AMR ("{0}...HEAD" -f $Changed) 2>$null)
-    if ($LASTEXITCODE -ne 0) {
+    $diff = Invoke-GitCapture -Repository $repoRoot -Arguments @('diff', '--name-only', '--diff-filter=AMR', ("{0}...HEAD" -f $Changed))
+    $changedPaths = @($diff.Output)
+    if ($diff.ExitCode -ne 0) {
         Write-Output ("error: git diff against {0} failed" -f $Changed)
         exit 2
     }

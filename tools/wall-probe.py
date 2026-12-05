@@ -27,6 +27,8 @@ import time
 
 import pefile
 
+import cli_utf8
+
 HOST_SHIM_FILES = {"files.rs", "kernel.rs"}
 LOADER_SPECIAL = {("gameinput.dll", "ordinal:1")}
 
@@ -226,6 +228,7 @@ def dynamic_names(pe, ref, ours, console_dlls):
 
 
 def main() -> int:
+    cli_utf8.configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, help="user-supplied title PE")
     parser.add_argument("--hle", default=os.path.join("crates", "riptide-loader", "src", "hle"))

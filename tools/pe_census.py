@@ -8,15 +8,27 @@ The default report is the memory/graphics-relevant surface plus counts. --full
 adds every imported name, grouped by DLL. Evidence files should use the default.
 """
 import sys
+
 import pefile
 
+import cli_utf8
+
+
 def main() -> int:
+    cli_utf8.configure_utf8_stdio()
     if len(sys.argv) < 2:
         print(__doc__.strip())
         return 2
     path = sys.argv[1]
     full = "--full" in sys.argv[2:]
-    pe = pefile.PE(path, fast_load=False)
+    try:
+        pe = pefile.PE(path, fast_load=False)
+    except OSError:
+        print(f"pe_census: cannot read {path}", file=sys.stderr)
+        return 2
+    except pefile.PEFormatError as exc:
+        print(f"pe_census: not a PE (PEFormatError): {path}: {exc}", file=sys.stderr)
+        return 2
     pe.parse_data_directories(
         directories=[
             pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],

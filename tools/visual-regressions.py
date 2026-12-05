@@ -19,6 +19,7 @@ On error:   print all named errors to stderr, exit 1.
 
 import argparse
 import json
+import ntpath
 import os
 import sys
 import tomllib
@@ -33,7 +34,8 @@ DEFAULT_RESOLUTION = "1440p"
 
 def _check_path(path, field, entry_id):
     """Return an error string if path is absolute or escapes root with '..'."""
-    if os.path.isabs(path):
+    drive, _tail = ntpath.splitdrive(path)
+    if drive or path.startswith(("/", "\\")) or os.path.isabs(path):
         return f"[{entry_id}] {field}: absolute path not allowed: {path!r}"
     parts = path.replace("\\", "/").split("/")
     if ".." in parts:

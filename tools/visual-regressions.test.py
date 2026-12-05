@@ -150,6 +150,29 @@ class PathSafetyTest(unittest.TestCase):
         self.assertIn("absolute path not allowed", errors[0])
         self.assertIn("actual", errors[0])
 
+    def test_windows_root_relative_expected_rejected(self):
+        entry = {**_good(), "expected": "\\abs\\path.png"}
+        errors = validate([entry])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("absolute path not allowed", errors[0])
+        self.assertIn("expected", errors[0])
+
+    def test_windows_drive_absolute_expected_rejected(self):
+        for path in ("C:\\abs\\path.png", "C:/abs/path.png", "C:relative.png"):
+            with self.subTest(path=path):
+                entry = {**_good(), "expected": path}
+                errors = validate([entry])
+                self.assertEqual(len(errors), 1, msg=f"path={path!r}")
+                self.assertIn("absolute path not allowed", errors[0])
+                self.assertIn("expected", errors[0])
+
+    def test_windows_drive_absolute_actual_rejected(self):
+        entry = {**_good(), "actual": "C:\\abs\\path.png"}
+        errors = validate([entry])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("absolute path not allowed", errors[0])
+        self.assertIn("actual", errors[0])
+
     def test_dotdot_expected_rejected(self):
         entry = {**_good(), "expected": "../outside/ref.png"}
         errors = validate([entry])
@@ -173,6 +196,12 @@ class PathSafetyTest(unittest.TestCase):
     def test_safe_subdirectory_ok(self):
         entry = {**_good(), "expected": "2026-12-02/subdir/ref.png"}
         self.assertEqual(validate([entry]), [])
+
+    def test_relative_subdirectories_ok(self):
+        for path in ("subdir/file.png", "subdir\\file.png"):
+            with self.subTest(path=path):
+                entry = {**_good(), "expected": path}
+                self.assertEqual(validate([entry]), [], msg=f"path={path!r}")
 
 
 class MultipleErrorsTest(unittest.TestCase):

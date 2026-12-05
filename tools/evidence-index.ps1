@@ -11,10 +11,14 @@ A `title:` field in the leading metadata block (key: value lines before the
 first ATX heading and outside any fence) is preferred over the first ATX heading,
 which is preferred over the file name.
 
-An explicit `command:` metadata line always wins. Otherwise use the first
-physical line of the first shell fence (sh, bash, pwsh, powershell, console, or
-unlabeled), with whitespace trimmed. A `text` fence is never a command. A blank
-or absent command is shown as "no command" and is not an error.
+A `command:` line outside a code fence, with an optional bullet prefix, always
+wins. Otherwise, when the first fence in the file is text or markdown, a
+`command:` line in it is used as metadata. Otherwise use the first physical line
+of the first shell fence (sh, bash, pwsh, powershell, console, or unlabeled),
+with whitespace trimmed. A text fence without `command:` is not a command. A
+value whose opening backtick is closed on a later line joins its continuation
+lines with spaces. One pair of surrounding backticks is stripped from the value.
+A blank or absent command is shown as "no command" and is not an error.
 An undated file goes in the Missing dates summary and causes exit 1 in either
 mode. Only the generated index is written, as UTF-8 without BOM with LF endings.
 
@@ -79,16 +83,53 @@ foreach ($relative in $paths) {
     $heading = ''
     $command = $null
     $commandHeader = ''
+    $metadataCommand = ''
+    $pendingCommand = ''
+    $pendingCommandKind = ''
     $closingFence = ''
+    $fenceOrdinal = 0
+    $metadataFence = $false
+    $takeCommand = $false
     $seenHeading = $false
     foreach ($line in [System.IO.File]::ReadLines($file)) {
+        if ($pendingCommand) {
+            if ($line -cmatch '^ {0,3}(`{3,}|~{3,})') {
+                # Leave an unterminated wrapper raw; do not swallow the fence.
+                $pendingCommand = ''
+                $pendingCommandKind = ''
+            } else {
+                $continuation = $line.Trim()
+                if ($continuation) { $pendingCommand = "$pendingCommand $continuation" }
+                if ($continuation.EndsWith('`')) {
+                    if ($pendingCommandKind -eq 'metadata') {
+                        $metadataCommand = $pendingCommand
+                    } else {
+                        $commandHeader = $pendingCommand
+                    }
+                    $pendingCommand = ''
+                    $pendingCommandKind = ''
+                }
+                continue
+            }
+        }
         if ($closingFence) {
             if ($line -cmatch $closingFence) {
                 $closingFence = ''
+                $metadataFence = $false
                 if ($takeCommand) { $command = '' }
-            } elseif ($takeCommand) {
-                $command = $line.Trim()
-                $takeCommand = $false
+            } else {
+                if ($takeCommand) {
+                    $command = $line.Trim()
+                    $takeCommand = $false
+                }
+                if ($metadataFence -and -not $metadataCommand -and
+                    $line -imatch '^[ \t]*(?:[-*][ \t]+)?command[ \t]*:[ \t]*(.+)$') {
+                    $metadataCommand = $Matches[1].Trim()
+                    if ($metadataCommand.StartsWith('`') -and -not $metadataCommand.EndsWith('`')) {
+                        $pendingCommand = $metadataCommand
+                        $pendingCommandKind = 'metadata'
+                    }
+                }
             }
         } elseif ($line -cmatch '^ {0,3}(`{3,}|~{3,})(.*)$') {
             $fence = $Matches[1]
@@ -96,20 +137,37 @@ foreach ($relative in $paths) {
             # A backtick fence cannot have backticks in its info string.
             if ($fence[0] -eq [char]0x60 -and $label.Contains('`')) { continue }
             $closingFence = '^ {0,3}' + $fence[0] + '{' + $fence.Length + ',}[ \t]*$'
-            $takeCommand = (-not $commandHeader -and $null -eq $command -and
+            $fenceOrdinal++
+            # Only the first fence can carry metadata, and only when it is text
+            # or markdown. A text fence without command: remains prose.
+            $metadataFence = ($fenceOrdinal -eq 1 -and $label -in @('text', 'markdown'))
+            $takeCommand = ($null -eq $command -and
                 $fence[0] -eq [char]0x60 -and
                 $label -in @('', 'sh', 'bash', 'pwsh', 'powershell', 'console'))
-        } elseif (-not $seenHeading -and $line -cmatch '^command:[ \t]+(.+)$') {
-            if (-not $commandHeader) { $commandHeader = $Matches[1].Trim() }
+        } elseif ($line -imatch '^[ \t]*(?:[-*][ \t]+)?command[ \t]*:[ \t]*(.+)$') {
+            if (-not $commandHeader) {
+                $commandHeader = $Matches[1].Trim()
+                if ($commandHeader.StartsWith('`') -and -not $commandHeader.EndsWith('`')) {
+                    $pendingCommand = $commandHeader
+                    $pendingCommandKind = 'explicit'
+                }
+            }
         } elseif (-not $seenHeading -and $line -cmatch '^title:[ \t]+(.+)$') {
             if (-not $metaTitle) { $metaTitle = $Matches[1].Trim() }
         } elseif (-not $heading -and $line -cmatch '^ {0,3}#{1,6}[ \t]+(.+)$') {
             $heading = ($Matches[1] -replace '[ \t]+#+[ \t]*$', '').Trim()
             $seenHeading = $true
         }
-        if ($heading -and $null -ne $command) { break }
     }
-    if ($commandHeader) { $command = $commandHeader }
+    if ($commandHeader) {
+        $command = $commandHeader
+    } elseif ($metadataCommand) {
+        $command = $metadataCommand
+    }
+    if ($command -and $command.Length -ge 2 -and
+        $command[0] -eq [char]0x60 -and $command[$command.Length - 1] -eq [char]0x60) {
+        $command = $command.Substring(1, $command.Length - 2).Trim()
+    }
 
     $date = [regex]::Match($relative, $datePattern).Value
     if (-not $date) { $date = [regex]::Match($heading, $datePattern).Value }

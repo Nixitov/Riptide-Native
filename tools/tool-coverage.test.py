@@ -71,13 +71,13 @@ KNOWN_WINDOWS_FAILURES = {
     "capture-reference.test.py": (
         "Asserts POSIX '/' paths in diagnostic messages; Windows renders '\\'."
     ),
+    "run-wall.test.py": (
+        "Its repeat test compares the child's cwd, which keeps the runner's 8.3 "
+        "temp alias, with Path.resolve(); resolve the child path in the test."
+    ),
     "tls-boundary-check.test.py": (
         "Its fixtures call objdump, which is not on this Windows host; Linux CI "
         "installs it."
-    ),
-    "visual-regressions.test.py": (
-        "Asserts POSIX absolute paths such as /absolute.png are rejected; "
-        "Windows path rules differ."
     ),
 }
 

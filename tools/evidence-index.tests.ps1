@@ -110,6 +110,73 @@ run-redact
 '@
     [System.IO.File]::WriteAllText($titleRedactFixture, $titleRedactText)
 
+    # A leading text metadata block contributes its command: optional bullet,
+    # surrounding backticks, and a leading H1 before the block.
+    $textMetadataFixture = Join-Path $root 'text-metadata-2026-12-04.md'
+    $textMetadataText = @'
+# Text metadata 2026-12-04
+
+```text
+- command: `cargo test -p riptide-index`
+date: 2026-12-04
+host: synthetic
+result: pass
+```
+
+```sh
+echo shell-fallback
+```
+'@
+    [System.IO.File]::WriteAllText($textMetadataFixture, $textMetadataText)
+
+    # The bullet prefix is optional in a text metadata block.
+    $textMetadataBareFixture = Join-Path $root 'text-metadata-bare-2026-12-04.md'
+    $textMetadataBareText = @'
+# Text metadata bare 2026-12-04
+
+```text
+command: cargo test -p riptide-bare
+date: 2026-12-04
+host: synthetic
+result: pass
+```
+'@
+    [System.IO.File]::WriteAllText($textMetadataBareFixture, $textMetadataBareText)
+
+    # Explicit command metadata wins over a leading text metadata block.
+    $explicitOverTextFixture = Join-Path $root 'explicit-over-text-2026-12-04.md'
+    $explicitOverText = @'
+command: cargo test -p riptide-explicit
+
+# Explicit over text 2026-12-04
+
+```text
+command: cargo test -p riptide-shadowed
+```
+'@
+    [System.IO.File]::WriteAllText($explicitOverTextFixture, $explicitOverText)
+
+    # A bulleted command outside a fence accepts the optional prefix, and its
+    # surrounding backticks are stripped.
+    $bulletCommandFixture = Join-Path $root 'bullet-command-2026-12-04.md'
+    $bulletCommandText = @'
+# Bullet command 2026-12-04
+
+- Command: `cargo test -p riptide-bullet`
+'@
+    [System.IO.File]::WriteAllText($bulletCommandFixture, $bulletCommandText)
+
+    # A wrapped command continues onto an indented line; the bullet can be '*'
+    # and the closing backtick is on the continuation line.
+    $wrappedCommandFixture = Join-Path $root 'wrapped-command-2026-12-04.md'
+    $wrappedCommandText = @'
+# Wrapped command 2026-12-04
+
+* Command: `cargo test -p riptide-wrapped
+  --all-targets`
+'@
+    [System.IO.File]::WriteAllText($wrappedCommandFixture, $wrappedCommandText)
+
     Assert-Run 1 'docs/evidence/INDEX.md is missing' -Check
     Assert-Run 0 'INDEX.md'
     $firstBytes = [System.IO.File]::ReadAllBytes($index)
@@ -200,6 +267,27 @@ echo fallback
     }
     if (-not $first.Contains('[Explicit title](title-present.md): `some-tool`')) {
         throw "title-present fixture: explicit command must win. Index: $first"
+    }
+    if (-not $first.Contains('[Text metadata 2026-12-04](text-metadata-2026-12-04.md): `cargo test -p riptide-index`')) {
+        throw "text-metadata fixture: leading text command with a bullet and backticks must be indexed. Index: $first"
+    }
+    if (-not $first.Contains('[Text metadata bare 2026-12-04](text-metadata-bare-2026-12-04.md): `cargo test -p riptide-bare`')) {
+        throw "text-metadata-bare fixture: the bullet prefix must be optional. Index: $first"
+    }
+    if (-not $first.Contains('[Explicit over text 2026-12-04](explicit-over-text-2026-12-04.md): `cargo test -p riptide-explicit`')) {
+        throw "explicit-over-text fixture: explicit command must win. Index: $first"
+    }
+    if ($first.Contains('riptide-shadowed')) {
+        throw "explicit-over-text fixture: the text command must not override an explicit command. Index: $first"
+    }
+    if (-not $first.Contains('[Bullet command 2026-12-04](bullet-command-2026-12-04.md): `cargo test -p riptide-bullet`')) {
+        throw "bullet-command fixture: an optional bullet prefix and surrounding backticks must be accepted. Index: $first"
+    }
+    if (-not $first.Contains('[Wrapped command 2026-12-04](wrapped-command-2026-12-04.md): `cargo test -p riptide-wrapped --all-targets`')) {
+        throw "wrapped-command fixture: a wrapped command must join its continuation line and strip the backtick pair. Index: $first"
+    }
+    if (-not $first.Contains('[Heading only 2026-12-04](heading-only.md): `run-heading-only`')) {
+        throw "heading-only fixture: the shell-only fallback must still work. Index: $first"
     }
     $firstBytes = [System.IO.File]::ReadAllBytes($index)
 

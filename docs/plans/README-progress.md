@@ -1,7 +1,13 @@
 # README progress: Phase 1 research
 
-Status: Phase 1 decision for #288. Phase 2 (generator, SVG, README block, workflow)
-is deliberately not in this change.
+Status: **Implemented.** The Phase 2 follow-up (generator, SVG, README block, workflow)
+shipped after this plan and supersedes its deferral: `tools/progress.py` generates
+`docs/status.svg` and the README block and provides `--check`, and
+`.github/workflows/dashboard.yml:33-36` runs it through `tools/dashboard-commit.sh:77-78`.
+The generated block is at `README.md:19-24`.
+
+The Phase 1 rationale below is kept as the historical record for #288. The Phase 2
+section records what shipped.
 
 ## Problem
 
@@ -129,15 +135,16 @@ second place to drift.
   image repeats the percentage and the three counters in plain text.
 - Color is not the only channel: each milestone bar has a text state.
 
-## Phase 2 implementation (next PR)
+## Phase 2 implementation (shipped)
 
 - `tools/progress.py` (stdlib): read the STATUS block, validate it, render SVG and the
-  README block; `--check` and `--update`.
-- Fixtures and tests: full state, empty state, missing counter -> `"not measured"`,
-  malformed state -> non-zero, stale SVG -> non-zero, 360 px legibility check (capture
-  or measured text size).
-- Add the SVG, the README markers/fallback, and extend `dashboard.yml`.
-- Remove every hand-edited headline number from README prose.
+  README block; the default mode writes them and `--check` fails when either is stale.
+- `tools/progress.test.py`: parsing and rendering tests for the full and empty states,
+  missing or malformed input, the detail table, the README block, the snapshot date,
+  and the phone-sized accessible SVG (22 tests).
+- The SVG, README markers/fallback, and `dashboard.yml` extension shipped; the workflow
+  passes the STATUS commit date and commits only regenerated files.
+- Every hand-edited headline number was removed from README prose.
 
 ## Recommendation
 

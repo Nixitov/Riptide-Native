@@ -78,6 +78,55 @@ class DashboardTest(unittest.TestCase):
             ],
         )
 
+    def test_render_reports_overflow_beyond_the_first_page(self):
+        page = [
+            item(number, f"Pull {number}", "2026-01-01T12:00:00Z", "pull")
+            for number in range(1, 101)
+        ]
+        with patch.object(dashboard, "search", side_effect=[(150, page), (0, [])]):
+            output = dashboard.render(REPO, TOKEN, days=7, limit=200)
+
+        self.assertEqual(output.count("- [#"), 100)
+        self.assertIn("- _... and 50 more._", output)
+
+    def test_cli_rejects_non_positive_days_and_limit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            readme = Path(temp) / "README.md"
+            readme.write_text(
+                f"{dashboard.START}\nold\n{dashboard.END}\n", encoding="utf-8"
+            )
+            original = readme.read_bytes()
+            for flag, value in (
+                ("--days", "0"),
+                ("--days", "-1"),
+                ("--limit", "0"),
+                ("--limit", "-1"),
+            ):
+                with self.subTest(flag=flag, value=value):
+                    args = [
+                        dashboard.__file__,
+                        "--repo",
+                        REPO,
+                        "--readme",
+                        str(readme),
+                        flag,
+                        value,
+                    ]
+                    stderr = io.StringIO()
+
+                    with (
+                        patch.dict("os.environ", {"GITHUB_TOKEN": TOKEN}, clear=True),
+                        patch.object(sys, "argv", args),
+                        redirect_stderr(stderr),
+                        self.assertRaises(SystemExit) as caught,
+                    ):
+                        runpy.run_path(dashboard.__file__, run_name="__main__")
+
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertIn(flag, stderr.getvalue())
+                    self.assertIn("positive", stderr.getvalue())
+                    self.assertEqual(readme.read_bytes(), original)
+
     def test_cli_leaves_markerless_readme_byte_identical(self):
         with tempfile.TemporaryDirectory() as temp:
             readme = Path(temp) / "README.md"

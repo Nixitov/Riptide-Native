@@ -13,8 +13,11 @@ import sys
 
 import pefile
 
+import cli_utf8
+
 
 def main() -> int:
+    cli_utf8.configure_utf8_stdio()
     if len(sys.argv) < 3:
         print(__doc__.strip())
         return 2

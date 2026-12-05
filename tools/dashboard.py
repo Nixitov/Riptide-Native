@@ -88,22 +88,31 @@ def render(repo: str, token_value: str, days: int, limit: int) -> str:
         ("Closed issues", closed_total, closed),
     ):
         lines.append(f"**{label}**")
-        for item in items[:limit]:
+        shown = items[:limit]
+        for item in shown:
             lines.append(f"- [#{item['number']} {title(item)}]({item['html_url']})")
-        if total > limit:
-            lines.append(f"- _... and {total - limit} more._")
+        remaining = max(total - len(shown), 0)
+        if remaining:
+            lines.append(f"- _... and {remaining} more._")
         if total == 0:
             lines.append("- _None._")
         lines.append("")
     return "\n".join(lines).rstrip()
 
 
+def positive(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"{value!r} must be a positive integer")
+    return number
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default="Nixitov/Riptide-Native")
     parser.add_argument("--readme", default="README.md")
-    parser.add_argument("--days", type=int, default=7)
-    parser.add_argument("--limit", type=int, default=10)
+    parser.add_argument("--days", type=positive, default=7)
+    parser.add_argument("--limit", type=positive, default=10)
     args = parser.parse_args()
 
     block = render(args.repo, token(), args.days, args.limit)

@@ -6,7 +6,7 @@ use riptide_dxbc::{
 };
 use riptide_dxil_writer::{Module, Target, Term};
 use riptide_verify::{
-    ArgumentShape, CallClass, CallSite, DiagnosticKind, calls, intrinsics, verify,
+    ArgumentShape, CallClass, CallSite, DiagnosticKind, calls, intrinsics, verify, verify_with_psv0,
 };
 
 const CS: &[u8] = include_bytes!("../../riptide-dxbc/tests/fixtures/cs_6_0.dxbc");
@@ -997,6 +997,52 @@ fn rejects_out_of_part_bitcode_and_bad_magic() {
     bytes[base + 24] = b'!';
     sign(&mut bytes);
     assert_eq!(kinds(&bytes), [DiagnosticKind::BitcodeMagic]);
+}
+
+#[test]
+fn random_bytes_never_panic() {
+    // The same small LCG the parser crates use for their arbitrary-byte tests.
+    // The seed is fixed, so every case is reproducible without a dependency.
+    let mut state = 0x0852_0860_1234_5678u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state
+    };
+
+    assert!(verify(CS).is_ok(), "the valid CS fixture must still verify");
+    assert!(
+        verify_with_psv0(CS).is_ok(),
+        "the valid CS fixture must still verify with PSV0 checks"
+    );
+
+    let mut errors = 0;
+    let mut checked_errors = 0;
+    for case in 0..1024 {
+        let len = 32 + (next() as usize) % 225;
+        let mut bytes = vec![0u8; len];
+        for byte in &mut bytes {
+            *byte = next() as u8;
+        }
+        if case % 2 == 0 {
+            bytes[..4].copy_from_slice(b"DXBC");
+        }
+        if case % 4 == 1 {
+            bytes[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+        }
+        let outcome = std::panic::catch_unwind(|| (verify(&bytes), verify_with_psv0(&bytes)));
+        let (default, checked) = outcome.unwrap_or_else(|_| {
+            panic!("a verify entry point panicked on case {case}: {bytes:02x?}")
+        });
+        errors += usize::from(default.is_err());
+        checked_errors += usize::from(checked.is_err());
+    }
+    assert!(errors > 0, "verify accepted every arbitrary slice");
+    assert!(
+        checked_errors > 0,
+        "verify_with_psv0 accepted every arbitrary slice"
+    );
 }
 
 #[test]

@@ -317,6 +317,10 @@ This note predates the metadata contract.
 
     $unknownBase = Invoke-Checker -ScanPath $changedEvidence -Changed 'does-not-exist' -Strict
     Assert-Code -Result $unknownBase -Expected 2 -Label 'changed/unknown-base'
+    Assert-Contains -Text $unknownBase.Output -Needle 'error: git diff against does-not-exist failed' -Label 'changed/unknown-base'
+    if ($unknownBase.Output -match 'NativeCommandError|CategoryInfo|FullyQualifiedErrorId') {
+        throw ("changed/unknown-base: traceback in output. Output:`n{0}" -f $unknownBase.Output)
+    }
 
     Write-Output 'PASS valid file in default and strict mode'
     Write-Output 'PASS inline command passes compatibility and fails strict'
@@ -330,7 +334,7 @@ This note predates the metadata contract.
     Write-Output 'PASS -Changed fails added and modified invalid entries'
     Write-Output 'PASS -Changed accepts an added or modified valid entry'
     Write-Output 'PASS -Changed checks renamed entries on their new path'
-    Write-Output 'PASS -Changed with an unknown base exits 2'
+    Write-Output 'PASS -Changed with an unknown base names the error and exits 2'
     Write-Output 'PASS evidence-check self-test'
     exit 0
 }

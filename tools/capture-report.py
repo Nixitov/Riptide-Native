@@ -27,6 +27,8 @@ import os
 import sys
 import tomllib
 
+import cli_utf8
+
 
 DEFAULT_LIST = os.path.join(
     os.path.dirname(__file__), "..", "docs", "visual-regressions.toml"
@@ -229,8 +231,7 @@ def format_summary(summary):
 
 
 def main():
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(newline="\n")
+    cli_utf8.configure_utf8_stdio(newline="\n")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--dir",

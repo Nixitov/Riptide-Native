@@ -1,13 +1,50 @@
 """Offline CLI test for pe_census.py."""
 
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from pe_test_fixture import run_tool, write_ordinal_pe_fixture, write_pe_fixture
 
+TOOL = Path(__file__).resolve().with_name("pe_census.py")
+
+
+def run_cli(*args: str | Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, TOOL, *args],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
 
 class PeCensusTest(unittest.TestCase):
+    def test_missing_path_is_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "missing.exe"
+            completed = run_cli(missing)
+
+        output = completed.stdout + completed.stderr
+        self.assertEqual(completed.returncode, 2)
+        self.assertEqual(completed.stdout, "")
+        self.assertIn(f"pe_census: cannot read {missing}", completed.stderr)
+        self.assertNotIn("Traceback", output)
+
+    def test_empty_file_is_named_not_a_pe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            empty = Path(directory) / "empty.bin"
+            empty.write_bytes(b"")
+            completed = run_cli(empty)
+
+        output = completed.stdout + completed.stderr
+        self.assertEqual(completed.returncode, 2)
+        self.assertEqual(completed.stdout, "")
+        self.assertIn(f"pe_census: not a PE (PEFormatError): {empty}", completed.stderr)
+        self.assertNotIn("Traceback", output)
+
     def test_full_census_reports_static_import_and_named_exports(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = write_pe_fixture(Path(directory))

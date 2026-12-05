@@ -50,6 +50,15 @@ jobs:
         shell: pwsh
         run: ./tools/evidence-check.ps1 -Changed origin/master -Strict
 
+      # The offline Python tools run on Windows too. The gate reports the known
+      # Windows-only failures without failing; any unlisted failure fails the
+      # job (#869).
+      - name: Install the Python test dependencies
+        run: python -m pip install -r tools/requirements-ci.txt
+
+      - name: Self-test the offline tools
+        run: python tools/tool-coverage.test.py
+
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
