@@ -528,11 +528,11 @@ pub struct ProviderData {
     pub context: *mut c_void,
 }
 
-const OP_BEGIN: u32 = 0;
-const OP_DO_WORK: u32 = 1;
-const OP_GET_RESULT: u32 = 2;
+pub const OP_BEGIN: u32 = 0;
+pub const OP_DO_WORK: u32 = 1;
+pub const OP_GET_RESULT: u32 = 2;
 const OP_CANCEL: u32 = 3;
-const OP_CLEANUP: u32 = 4;
+pub const OP_CLEANUP: u32 = 4;
 
 /// One call in flight, until its result is taken or it fails.
 struct Call {

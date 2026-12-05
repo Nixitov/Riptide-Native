@@ -163,6 +163,35 @@ pub fn query_page(address: u64) -> riptide_mem::PageState {
     space().query(address)
 }
 
+/// The backing and byte offset of the page containing `address`, when the page
+/// is committed or mapped; `None` for a free or reserved page.
+pub fn query_backing(address: u64) -> Option<(riptide_mem::Backing, u64)> {
+    // Hold one guard for both lookups: the Mapped arm used to call `space()`
+    // again while the match scrutinee's guard was still alive, which
+    // self-deadlocked a non-reentrant mutex on every mapped GPU VA.
+    let space = space();
+    match space.query(address) {
+        riptide_mem::PageState::Committed { backing, offset } => Some((backing, offset)),
+        riptide_mem::PageState::Mapped { physical } => space.physical_backing(physical),
+        riptide_mem::PageState::Free | riptide_mem::PageState::Reserved => None,
+    }
+}
+
+/// Copy `out.len()` bytes of title memory at `address` from the page table's
+/// backing. This reaches model-only pages that are not host-mapped at the
+/// console VA, which a direct pointer read cannot. Returns false when the range
+/// is not fully committed/mapped.
+pub fn read(address: u64, out: &mut [u8]) -> bool {
+    space().read(address, out).is_ok()
+}
+
+/// Write `bytes` into title memory through the page table's backing. The
+/// console `Map` shadow writes back here; a plain pointer store cannot reach a
+/// model-only page.
+pub fn write(address: u64, bytes: &[u8]) -> bool {
+    space().write(address, bytes).is_ok()
+}
+
 /// The host base of the 0x283 pool, once the title has allocated it.
 pub fn pool_283_base() -> usize {
     POOL_283_BASE.load(Ordering::Acquire)
@@ -1615,6 +1644,68 @@ mod tests {
             assert_eq!((at as *const u8).read(), 0x5A);
             VirtualFree(at, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn query_backing_on_a_mapped_page_returns_without_relocking() {
+        let _guard = setup();
+        let mut count = 1usize;
+        let mut frame = 0usize;
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, &mut frame), 1);
+        assert_ne!(frame, 0);
+        let at = xmem_virtual_alloc(
+            std::ptr::null_mut(),
+            PAGE,
+            PAGES_64K | MEM_RESERVE,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!at.is_null(), "a 64 KiB placeholder");
+        assert_eq!(xmem_map_physical_pages(at, 1, &frame), at);
+        let address = at as u64;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = query_backing(address);
+            let _ = sender.send(result);
+        });
+        // The Mapped arm asks `physical_backing` on the same address space. A
+        // regression that re-takes the lock while the first guard is alive
+        // deadlocks here; fail the run instead of hanging the harness.
+        match receiver.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(result) => assert!(result.is_some(), "the mapped page has a backing"),
+            Err(_) => {
+                eprintln!("query_backing deadlocked on a mapped page");
+                std::process::exit(101);
+            }
+        }
+        assert!(worker.join().is_ok());
+        // SAFETY: the placeholder above, released once.
+        unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn write_and_read_round_trip_through_the_page_table() {
+        let _guard = setup();
+        let mut count = 1usize;
+        let mut frame = 0usize;
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, &mut frame), 1);
+        assert_ne!(frame, 0);
+        let at = xmem_virtual_alloc(
+            std::ptr::null_mut(),
+            PAGE,
+            PAGES_64K | MEM_RESERVE,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!at.is_null(), "a 64 KiB placeholder");
+        assert_eq!(xmem_map_physical_pages(at, 1, &frame), at);
+        let data = [0x11u8, 0x22, 0x33, 0x44];
+        assert!(write(at as u64, &data));
+        let mut out = [0u8; 4];
+        assert!(read(at as u64, &mut out));
+        assert_eq!(out, data);
+        // SAFETY: the placeholder above, released once.
+        unsafe { VirtualFree(at, 0, MEM_RELEASE) };
     }
 
     #[test]

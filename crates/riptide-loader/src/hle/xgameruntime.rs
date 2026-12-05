@@ -138,6 +138,29 @@ extern "system" fn uninitialize_api_impl() {
     tracing::info!("UninitializeApiImpl");
 }
 
+/// A short name for the per-provider census (late-window QAPI share).
+type ProviderTable = &'static [(Guid, Guid, &'static Object)];
+
+fn provider_label(provider: &Guid) -> &'static str {
+    let tables: &[(&'static str, ProviderTable)] = &[
+        ("QAPI.XUser", super::xuser::INTERFACES),
+        ("QAPI.XGameSave", super::xgamesave::INTERFACES),
+        ("QAPI.XNetworking", super::xnetwork::INTERFACES),
+    ];
+    for (name, interfaces) in tables {
+        if interfaces.iter().any(|(p, _, _)| p == provider) {
+            return name;
+        }
+    }
+    if provider == &XSYSTEM_PROVIDER {
+        "QAPI.XSystem"
+    } else if provider == &ANALYTICS_PROVIDER {
+        "QAPI.Analytics"
+    } else {
+        "QAPI.Other"
+    }
+}
+
 /// A runtime area nobody implements yet. Logs the pair once, then fails with a
 /// non-success HRESULT; the object out pointer is cleared so a caller cannot
 /// mistake it for one.
@@ -146,6 +169,7 @@ extern "system" fn query_api_impl(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> i32 {
+    crate::hle::census::note("QAPI.Query");
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(std::ptr::null_mut()) };
@@ -155,10 +179,63 @@ extern "system" fn query_api_impl(
     else {
         return NOT_SUPPORTED;
     };
+    crate::hle::census::note(provider_label(&provider));
+    // Uncached per-query trace (`RIPTIDE_QAPI_TRACE`): every QueryApiImpl in
+    // order, including repeats, so the first query after a marker is visible.
+    if std::env::var_os("RIPTIDE_QAPI_TRACE").is_some() {
+        static QAPI_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = QAPI_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        eprintln!("QAPI n={n} provider={provider} iid={iid}");
+    }
     if let Some((_, _, object)) = super::xasync::INTERFACES
         .iter()
         .chain(IDENTITY_INTERFACES.iter())
         .find(|(p, i, _)| *p == provider && *i == iid)
+    {
+        if out.is_null() {
+            return super::xasync::E_INVALIDARG;
+        }
+        // SAFETY: checked non-null; the object is a static with our table.
+        unsafe { out.write(*object as *const Object as *mut c_void) };
+        return S_OK;
+    }
+    // The XUser provider is served only on request (`RIPTIDE_XUSER`), so the
+    // default boot path is unchanged.
+    if std::env::var_os("RIPTIDE_XUSER").is_some()
+        && let Some((_, _, object)) = super::xuser::INTERFACES
+            .iter()
+            .find(|(p, i, _)| *p == provider && *i == iid)
+    {
+        static QUERY_LOGGED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(true);
+        if QUERY_LOGGED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("XUSER query iid={iid}");
+        }
+        if out.is_null() {
+            return super::xasync::E_INVALIDARG;
+        }
+        // SAFETY: checked non-null; the object is a static with our table.
+        unsafe { out.write(*object as *const Object as *mut c_void) };
+        return S_OK;
+    }
+    // The XGameSave provider is served only on request (`RIPTIDE_XGAMESAVE`).
+    if std::env::var_os("RIPTIDE_XGAMESAVE").is_some()
+        && let Some((_, _, object)) = super::xgamesave::INTERFACES
+            .iter()
+            .find(|(p, i, _)| *p == provider && *i == iid)
+    {
+        if out.is_null() {
+            return super::xasync::E_INVALIDARG;
+        }
+        // SAFETY: checked non-null; the object is a static with our table.
+        unsafe { out.write(*object as *const Object as *mut c_void) };
+        return S_OK;
+    }
+    // The XNetworking provider is served only on request (`RIPTIDE_XNETWORKING`).
+    if std::env::var_os("RIPTIDE_XNETWORKING").is_some()
+        && let Some((_, _, object)) = super::xnetwork::INTERFACES
+            .iter()
+            .find(|(p, i, _)| *p == provider && *i == iid)
     {
         if out.is_null() {
             return super::xasync::E_INVALIDARG;

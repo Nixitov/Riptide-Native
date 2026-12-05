@@ -387,6 +387,13 @@ impl AddressSpace {
         self.backing.get(backing)?.as_deref()
     }
 
+    /// The backing and byte offset of a physical page number, when one exists.
+    pub fn physical_backing(&self, page: PageNumber) -> Option<(Backing, u64)> {
+        self.physical
+            .get(&page)
+            .map(|page| (page.backing, page.offset))
+    }
+
     /// Reads bytes, crossing pages. Mapped and committed pages are readable.
     pub fn read(&self, address: u64, out: &mut [u8]) -> Result<(), MemError> {
         let mut done = 0usize;
@@ -606,6 +613,18 @@ mod physical_limit_tests {
         let mut space = AddressSpace::new();
         let [page] = space.allocate_physical(1).unwrap().try_into().unwrap();
         assert_eq!(page.frame(), 0x10_0000);
+    }
+
+    #[test]
+    fn a_physical_page_reports_its_backing_and_offset() {
+        let mut space = AddressSpace::new();
+        let [physical] = space.allocate_physical(1).unwrap().try_into().unwrap();
+        let backing = space.physical_backing(physical).expect("physical backing");
+        assert_eq!(backing.1, 0);
+        space.reserve(0x1_0000..0x2_0000).unwrap();
+        space.map(0x1_0000, &[physical]).unwrap();
+        assert_eq!(space.query(0x1_0000), PageState::Mapped { physical });
+        assert_eq!(space.physical_backing(physical), Some(backing));
     }
 
     #[test]

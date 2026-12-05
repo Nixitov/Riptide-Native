@@ -192,6 +192,21 @@ impl ImportResolver for BootResolver {
             };
         }
 
+        // The title's CPU mirror uses large-page VirtualAlloc; a host process
+        // without the privilege or a size that is not a large-page multiple
+        // gets a null back and terminates. Retry normal pages.
+        if (lower == "kernel32.dll"
+            || lower == "kernelbase.dll"
+            || lower == "api-ms-win-core-memory-l1-1-0.dll")
+            && let ImportSymbol::Name { name, .. } = symbol
+            && name.eq_ignore_ascii_case("VirtualAlloc")
+        {
+            return Resolution::Found {
+                address: crate::hle::memory::virtual_alloc as *const () as usize,
+                provenance: Provenance::Hle,
+            };
+        }
+
         if let Some(address) = crate::hle::resolve(&lower, symbol) {
             return Resolution::Found {
                 address,
@@ -254,6 +269,34 @@ mod tests {
         ));
         assert!(!matches!(
             resolver.resolve("WINHTTP.dll", &name("WinHttpOpen")),
+            Resolution::Found {
+                provenance: Provenance::Hle,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn virtual_alloc_is_replaced_for_kernel32_kernelbase_and_the_api_set() {
+        let resolver = BootResolver::new(Vec::new());
+        for dll in [
+            "KERNEL32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-memory-l1-1-0.dll",
+        ] {
+            assert!(
+                matches!(
+                    resolver.resolve(dll, &name("VirtualAlloc")),
+                    Resolution::Found {
+                        provenance: Provenance::Hle,
+                        ..
+                    }
+                ),
+                "{dll}"
+            );
+        }
+        assert!(!matches!(
+            resolver.resolve("KERNEL32.dll", &name("VirtualFree")),
             Resolution::Found {
                 provenance: Provenance::Hle,
                 ..

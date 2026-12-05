@@ -11,6 +11,7 @@ pub mod function;
 pub mod lower;
 pub mod metadata;
 pub mod module;
+pub mod pass;
 pub mod patch;
 pub mod types;
 
@@ -20,5 +21,6 @@ pub use function::{BasicBlock, FunctionBody, Inst, Op, Term, ValueRef};
 pub use lower::{TypedLoadLowering, lower, lower_target, lower_with};
 pub use metadata::{MdDef, Metadata};
 pub use module::Module;
+pub use pass::{drop_calls, drop_calls_window};
 pub use patch::patch_typed_load;
 pub use types::{TyId, TypeDef, TypeTable};

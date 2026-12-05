@@ -222,6 +222,20 @@ fn create_from(
         let len = method::<BlobSize>(blob, 4)(blob);
         (pointer, len)
     };
+    if let Ok(dir) = std::env::var("RIPTIDE_ROOT_BLOB_DUMP") {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::create_dir_all(&dir);
+        let name = format!(
+            "root-{}-p{}-s{}-{len}-{seq}.bin",
+            std::process::id(),
+            parameters.len(),
+            samplers.len()
+        );
+        // SAFETY: the blob owns `len` bytes at `bytes`.
+        let blob = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), len) };
+        let _ = std::fs::write(std::path::Path::new(&dir).join(name), blob);
+    }
     let create = method::<CreateRoot>(host_device, 16);
     let mut root = std::ptr::null_mut();
     // SAFETY: the device and blob are live through the call.
@@ -313,10 +327,85 @@ pub fn create_root_signature_many(
 /// A translated PSO: the metadata and the root signature it was created with.
 #[derive(Debug)]
 pub struct TranslatedPipeline {
+    /// The pipeline's primary shader: the PS for a graphics PSO, the CS for a
+    /// compute PSO. `vs` or `ms` is the graphics first stage.
     pub host: HostShader,
+    pub vs: Option<HostShader>,
+    /// The mesh shader when the pipeline has no vertex stage.
+    pub ms: Option<HostShader>,
     /// The translated root signature, as a host pointer (kept as an address so
     /// the registry is `Send`).
     pub root: usize,
+    /// The graphics PSO's DSV format (0: no depth). A depth view may be bound
+    /// only when the PSO names one; binding it for a depth-less PSO is an
+    /// invalid call (the host removes the device).
+    pub dsv_format: u32,
+    /// The graphics PSO's first RTV format (0: none). The live RTV probe
+    /// compares it with the bound view's format and the resource's format.
+    pub rtv_format: u32,
+    /// The graphics PSO's first render-target blend enable.
+    pub blend_enable: bool,
+    /// The graphics PSO's first render-target write mask (0: no writes).
+    pub write_mask: u8,
+    pub src_blend: u32,
+    pub dest_blend: u32,
+    pub blend_op: u32,
+    pub src_blend_alpha: u32,
+    pub dest_blend_alpha: u32,
+    pub blend_op_alpha: u32,
+    pub alpha_to_coverage: bool,
+    /// The graphics PSO's depth enable.
+    pub depth_enable: bool,
+    /// The graphics PSO's depth write mask and compare function. They matter
+    /// only when `depth_enable` is set; the live probe reports them anyway.
+    pub depth_write_mask: u32,
+    pub depth_func: u32,
+    /// The graphics PSO's primitive topology type (0 undefined .. 4 patch).
+    pub primitive: u32,
+    /// The graphics PSO's rasterizer fill/cull/front-face and depth clip.
+    pub fill_mode: u32,
+    pub cull_mode: u32,
+    pub front_ccw: bool,
+    pub depth_clip: bool,
+    /// `(semantic, index, input slot, byte offset)` for each input element.
+    pub input_layout: Vec<(String, u32, u32, u32)>,
+    /// The title's first-stage container hash (VS or MS) the pack was hit for.
+    pub first_container: [u8; 32],
+}
+
+impl TranslatedPipeline {
+    fn stages(&self) -> impl Iterator<Item = &HostShader> {
+        // The combined root signature is built from `[&first, &ps]`, where the
+        // first stage is the mesh or the vertex shader.
+        self.ms
+            .iter()
+            .chain(self.vs.iter())
+            .chain(std::iter::once(&self.host))
+    }
+
+    /// The translated root signature has one b0 parameter (when any stage
+    /// declares user data), then the unique CBV/SRV/UAV root descriptors.
+    pub fn translated_root_descriptors(&self) -> usize {
+        let mut seen: Vec<(u8, u8, u8)> = Vec::new();
+        for stage in self.stages() {
+            for (kind, slots) in [
+                (0u8, &stage.root_cbvs),
+                (1, &stage.root_srvs),
+                (2, &stage.root_uavs),
+            ] {
+                for &slot in slots.iter() {
+                    if !seen.contains(&(kind, slot, 1)) {
+                        seen.push((kind, slot, 1));
+                    }
+                }
+            }
+        }
+        seen.len()
+    }
+
+    pub fn has_user_data(&self) -> bool {
+        self.stages().any(|stage| stage.user_data_dwords() > 0)
+    }
 }
 
 static PIPELINES: OnceLock<Mutex<HashMap<usize, Arc<TranslatedPipeline>>>> = OnceLock::new();
@@ -325,7 +414,35 @@ fn pipelines() -> &'static Mutex<HashMap<usize, Arc<TranslatedPipeline>>> {
     PIPELINES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn register_pso(pso: *mut c_void, host: HostShader, root: *mut c_void) {
+#[allow(clippy::too_many_arguments)] // the pipeline's state is one record
+pub fn register_pso(
+    pso: *mut c_void,
+    host: HostShader,
+    vs: Option<HostShader>,
+    ms: Option<HostShader>,
+    root: *mut c_void,
+    dsv_format: u32,
+    rtv_format: u32,
+    blend_enable: bool,
+    write_mask: u8,
+    src_blend: u32,
+    dest_blend: u32,
+    blend_op: u32,
+    src_blend_alpha: u32,
+    dest_blend_alpha: u32,
+    blend_op_alpha: u32,
+    alpha_to_coverage: bool,
+    depth_enable: bool,
+    depth_write_mask: u32,
+    depth_func: u32,
+    primitive: u32,
+    fill_mode: u32,
+    cull_mode: u32,
+    front_ccw: bool,
+    depth_clip: bool,
+    input_layout: Vec<(String, u32, u32, u32)>,
+    first_container: [u8; 32],
+) {
     pipelines()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -333,7 +450,30 @@ pub fn register_pso(pso: *mut c_void, host: HostShader, root: *mut c_void) {
             pso as usize,
             Arc::new(TranslatedPipeline {
                 host,
+                vs,
+                ms,
                 root: root as usize,
+                dsv_format,
+                rtv_format,
+                blend_enable,
+                write_mask,
+                src_blend,
+                dest_blend,
+                blend_op,
+                src_blend_alpha,
+                dest_blend_alpha,
+                blend_op_alpha,
+                alpha_to_coverage,
+                depth_enable,
+                depth_write_mask,
+                depth_func,
+                primitive,
+                fill_mode,
+                cull_mode,
+                front_ccw,
+                depth_clip,
+                input_layout,
+                first_container,
             }),
         );
 }
@@ -426,10 +566,47 @@ impl BindingState {
         constants[dest as usize..end].copy_from_slice(values);
     }
 
-    /// The `b0` dwords for the current bindings.
-    pub fn dwords(&self) -> Result<Vec<u32>, RootMapError> {
-        map_user_data(&self.pipeline.host, &self.roots)
+    /// The title root state recorded so far, for the live bind dump.
+    pub fn roots(&self) -> &[Option<TitleRoot>] {
+        &self.roots
     }
+
+    /// The `b0` dwords for the current bindings: the union of the VS and PS
+    /// declarations (the combined root signature has one b0 block).
+    pub fn dwords(&self) -> Result<Vec<u32>, RootMapError> {
+        let mut merged: Vec<u32> = Vec::new();
+        for stage in self.pipeline.stages() {
+            let values = map_user_data(stage, &self.roots)?;
+            if merged.len() < values.len() {
+                merged.resize(values.len(), 0);
+            }
+            merged[..values.len()].copy_from_slice(&values);
+        }
+        Ok(merged)
+    }
+
+    /// The `b0` upload decision for one bind.
+    ///
+    /// The title binds root parameters in separate calls (a descriptor table at
+    /// slot 0, then another at slot 1). A declaration may name a parameter that
+    /// a later call binds. `dwords` stays strict for callers that need a
+    /// complete set; the bind path waits for the call that completes it.
+    pub fn dwords_for_bind(&self) -> Result<BindDwords, RootMapError> {
+        match self.dwords() {
+            Ok(dwords) => Ok(BindDwords::Ready(dwords)),
+            Err(RootMapError::MissingTitle { .. }) => Ok(BindDwords::Deferred),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// What a bind can do with the current `b0` state.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BindDwords {
+    /// Every declaration resolves; upload these dwords.
+    Ready(Vec<u32>),
+    /// A declaration names a root parameter this call has not bound yet.
+    Deferred,
 }
 
 #[cfg(test)]
@@ -478,7 +655,30 @@ mod tests {
     fn binding_state() -> BindingState {
         BindingState::new(Arc::new(TranslatedPipeline {
             host: host(),
+            vs: None,
+            ms: None,
             root: 0,
+            dsv_format: 0,
+            rtv_format: 0,
+            blend_enable: false,
+            write_mask: 0,
+            src_blend: 0,
+            dest_blend: 0,
+            blend_op: 0,
+            src_blend_alpha: 0,
+            dest_blend_alpha: 0,
+            blend_op_alpha: 0,
+            alpha_to_coverage: false,
+            depth_enable: false,
+            depth_write_mask: 0,
+            depth_func: 0,
+            primitive: 0,
+            fill_mode: 0,
+            cull_mode: 0,
+            front_ccw: false,
+            depth_clip: false,
+            input_layout: Vec::new(),
+            first_container: [0; 32],
         }))
     }
 
@@ -518,6 +718,65 @@ mod tests {
         assert_eq!(samplers[0].shader_register, 0);
     }
 
+    fn state_for(host: HostShader) -> BindingState {
+        BindingState::new(Arc::new(TranslatedPipeline {
+            host,
+            vs: None,
+            ms: None,
+            root: 0,
+            dsv_format: 0,
+            rtv_format: 0,
+            blend_enable: false,
+            write_mask: 0,
+            src_blend: 0,
+            dest_blend: 0,
+            blend_op: 0,
+            src_blend_alpha: 0,
+            dest_blend_alpha: 0,
+            blend_op_alpha: 0,
+            alpha_to_coverage: false,
+            depth_enable: false,
+            depth_write_mask: 0,
+            depth_func: 0,
+            primitive: 0,
+            fill_mode: 0,
+            cull_mode: 0,
+            front_ccw: false,
+            depth_clip: false,
+            input_layout: Vec::new(),
+            first_container: [0; 32],
+        }))
+    }
+
+    #[test]
+    fn a_bind_before_a_declared_table_defers_until_the_table_is_bound() {
+        // The title binds root tables in separate calls (slot 0, then slot 1).
+        // The declaration at index 5 reads the slot 1 table; the first bind
+        // cannot build b0 yet and must not fail the bind.
+        let mut host = host();
+        host.user_data = vec![UserData {
+            index: 5,
+            slot: 1,
+            root: RootType::Table,
+            dword: 0,
+        }];
+        let mut state = state_for(host);
+        state.set_heap_start(0x1000);
+        state.record_table(0, 0x1000).unwrap();
+
+        assert_eq!(
+            state.dwords_for_bind(),
+            Ok(BindDwords::Deferred),
+            "the declared slot 1 table is not bound yet"
+        );
+
+        state.record_table(1, 0x1060).unwrap();
+        let BindDwords::Ready(dwords) = state.dwords_for_bind().unwrap() else {
+            panic!("slot 1 is bound, so b0 must be ready");
+        };
+        assert_eq!(dwords[5], 0x60, "the slot 1 table offset");
+    }
+
     #[test]
     fn a_graphics_table_maps_into_b0() {
         let mut host = host();
@@ -528,7 +787,33 @@ mod tests {
             root: RootType::Table,
             dword: 0,
         }];
-        let mut state = BindingState::new(Arc::new(TranslatedPipeline { host, root: 0 }));
+        let mut state = BindingState::new(Arc::new(TranslatedPipeline {
+            host,
+            vs: None,
+            ms: None,
+            root: 0,
+            dsv_format: 0,
+            rtv_format: 0,
+            blend_enable: false,
+            write_mask: 0,
+            src_blend: 0,
+            dest_blend: 0,
+            blend_op: 0,
+            src_blend_alpha: 0,
+            dest_blend_alpha: 0,
+            blend_op_alpha: 0,
+            alpha_to_coverage: false,
+            depth_enable: false,
+            depth_write_mask: 0,
+            depth_func: 0,
+            primitive: 0,
+            fill_mode: 0,
+            cull_mode: 0,
+            front_ccw: false,
+            depth_clip: false,
+            input_layout: Vec::new(),
+            first_container: [0; 32],
+        }));
         state.set_heap_start(0x1000);
         state.record_table(0, 0x1060).unwrap();
         let dwords = state.dwords().unwrap();
@@ -567,7 +852,33 @@ mod tests {
             root: RootType::Descriptor,
             dword: 0,
         }];
-        let mut state = BindingState::new(Arc::new(TranslatedPipeline { host, root: 0 }));
+        let mut state = BindingState::new(Arc::new(TranslatedPipeline {
+            host,
+            vs: None,
+            ms: None,
+            root: 0,
+            dsv_format: 0,
+            rtv_format: 0,
+            blend_enable: false,
+            write_mask: 0,
+            src_blend: 0,
+            dest_blend: 0,
+            blend_op: 0,
+            src_blend_alpha: 0,
+            dest_blend_alpha: 0,
+            blend_op_alpha: 0,
+            alpha_to_coverage: false,
+            depth_enable: false,
+            depth_write_mask: 0,
+            depth_func: 0,
+            primitive: 0,
+            fill_mode: 0,
+            cull_mode: 0,
+            front_ccw: false,
+            depth_clip: false,
+            input_layout: Vec::new(),
+            first_container: [0; 32],
+        }));
         state.set_heap_start(0);
         let error = state.dwords().unwrap_err();
         assert!(error.to_string().contains("cannot be expressed"));

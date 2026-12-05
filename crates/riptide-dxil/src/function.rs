@@ -39,6 +39,7 @@ const FUNC_VSELECT: u64 = 29;
 const FUNC_CALL: u64 = 34;
 const FUNC_GEP: u64 = 43;
 const FUNC_STORE: u64 = 44;
+const FUNC_CMPXCHG: u64 = 46;
 // New-style cast instructions: the record code is the cast opcode and the
 // operands are [value, to_type]. Code 34 collides with the existing FUNC_CALL
 // and is intentionally not handled here.
@@ -139,6 +140,18 @@ pub enum Op {
         aggregate: ValueRef,
         value: ValueRef,
         indices: Vec<u32>,
+    },
+    /// `atomicrmw`: the old value at `ptr` is the instruction's result.
+    AtomicRmw {
+        op: u8,
+        ptr: ValueRef,
+        value: ValueRef,
+    },
+    /// `cmpxchg`: the result is `{ old value, success }`.
+    CmpXchg {
+        ptr: ValueRef,
+        expected: ValueRef,
+        new: ValueRef,
     },
     /// The record was a terminator; see the block's `Term`.
     Terminator,
@@ -367,6 +380,28 @@ fn decode(
             let to = TyId(cursor.next()? as u32);
             let op = cursor.next()? as u8;
             Op::Cast { op, value, to }
+        }
+        // LLVM 3.7 uses code 38 for `atomicrmw`; the console's new-style cast
+        // encoding reuses 38 for `SIToFP`. The operand count tells them apart:
+        // a cast carries [value, to_type], an atomicrmw carries
+        // [ptr, value, op, volatile, ordering, singlethread].
+        FUNC_SITOFP if cursor.remaining() >= 6 => {
+            let ptr = cursor.value()?;
+            let value = cursor.value()?;
+            let op = cursor.next()? as u8;
+            let _volatile = cursor.next()?;
+            let _ordering = cursor.next()?;
+            let _singlethread = cursor.next()?;
+            Op::AtomicRmw { op, ptr, value }
+        }
+        FUNC_CMPXCHG => {
+            let ptr = cursor.value()?;
+            let expected = cursor.value()?;
+            let new = cursor.value()?;
+            while cursor.remaining() > 0 {
+                let _ = cursor.next()?;
+            }
+            Op::CmpXchg { ptr, expected, new }
         }
         FUNC_TRUNC | FUNC_ZEXT | FUNC_SEXT | FUNC_FPTRUNC | FUNC_FPTOUI | FUNC_FPTOSI
         | FUNC_UITOFP | FUNC_SITOFP => {
@@ -625,6 +660,19 @@ fn result_type(
                 let _ = index;
             }
             types.intern(TypeDef::Pointer(current, 0))
+        }
+        Op::AtomicRmw { ptr, .. } => {
+            let ptr_ty = value_type(ptr, body, module_values, inst_types, module_count)?;
+            pointee(types, ptr_ty).ok_or(Error::BadRecord)?
+        }
+        Op::CmpXchg { ptr, .. } => {
+            let ptr_ty = value_type(ptr, body, module_values, inst_types, module_count)?;
+            let value_ty = pointee(types, ptr_ty).ok_or(Error::BadRecord)?;
+            let i1 = types.integer(1).ok_or(Error::BadRecord)?;
+            types.intern(TypeDef::Struct {
+                name: None,
+                fields: vec![value_ty, i1],
+            })
         }
         Op::Load { ty, .. } => *ty,
         Op::Store { .. } | Op::Terminator => return Ok(None),

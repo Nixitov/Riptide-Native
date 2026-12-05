@@ -565,6 +565,135 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     })
 }
 
+/// Assemble the four console pipeline packets (kind 0 pipeline registers,
+/// kind 1 hash, kind 6 GFX10 code, kind 7 metadata) into the `FSPX` form
+/// [`fspx_program`] reads. The slot-67 `ConsolePipeline` description hands the
+/// packets separately; this is the inverse of that split and is offline-only.
+pub fn fspx_from_packets(packet: &[u8], hash: &[u8], code: &[u8], metadata: &[u8]) -> Vec<u8> {
+    let parts: [(u32, &[u8]); 4] = [
+        (FSPX_PACKET, packet),
+        (1, hash),
+        (FSPX_CODE, code),
+        (FSPX_METADATA, metadata),
+    ];
+    let base = FSPX_HEADER + 16 * parts.len();
+    let total = base + parts.iter().map(|(_, data)| data.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"FSPX");
+    out.extend_from_slice(&FSPX_VERSION.to_le_bytes());
+    out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    let mut offset = base;
+    for (kind, data) in parts {
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        offset += data.len();
+    }
+    for (_, data) in parts {
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+/// One resource record of the version-2 graphics metadata (slot-57 pair3/pair5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphicsResource {
+    pub kind: u8,
+    pub root: u8,
+    pub table_offset_dwords: u32,
+    pub register: u32,
+    pub dwords: u8,
+    pub user_data: u8,
+    pub slot: u8,
+}
+
+/// One view-declaration record of the version-2 graphics metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphicsView {
+    pub class: u8,
+    pub kind: u8,
+    pub register: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphicsMetadata {
+    pub resources: Vec<GraphicsResource>,
+    pub views: Vec<GraphicsView>,
+    pub hash: [u8; 16],
+}
+
+/// Decode the version-2 graphics metadata of a slot-57 pair3/pair5: a 16-byte
+/// header (version 2, `len - 0x0c`, `0x76`, `0x40 | first_user | count | 0`)
+/// and `count` 32-byte `0x41` (resource) / `0x42` (view) / `0x43` (hash)
+/// records from `+0x10`. The record fields match the FSPX metadata.
+pub fn graphics_metadata_v2(part: &[u8]) -> Result<GraphicsMetadata, ShaderError> {
+    if u32_at(part, 0)? != 2 {
+        return Err(Malformed("unknown graphics metadata version"));
+    }
+    if u32_at(part, 4)? as usize != part.len().saturating_sub(0x0c) {
+        return Err(Malformed("graphics metadata size disagrees"));
+    }
+    if u32_at(part, 8)? != 0x76 {
+        return Err(Malformed("unknown graphics metadata tag"));
+    }
+    let header = part
+        .get(0x0c..0x10)
+        .ok_or(Malformed("graphics metadata header"))?;
+    if header[0] != 0x40 {
+        return Err(Malformed("graphics metadata marker"));
+    }
+    let first_user = header[1];
+    let count = header[2] as usize;
+    if count > MAX_XDAT_ENTRIES {
+        return Err(Malformed("implausible graphics metadata count"));
+    }
+    let records = part
+        .len()
+        .saturating_sub(FSPX_HEADER)
+        .checked_div(FSPX_RECORD)
+        .ok_or(Malformed("graphics metadata size"))?;
+    let mut resources = Vec::new();
+    let mut views = Vec::new();
+    let mut hash = None;
+    for index in 0..records {
+        let at = FSPX_HEADER + FSPX_RECORD * index;
+        let e = part
+            .get(at..at + FSPX_RECORD)
+            .ok_or(Malformed("graphics metadata record"))?;
+        match e[0] {
+            0x41 => resources.push(GraphicsResource {
+                kind: e[4],
+                root: e[5],
+                table_offset_dwords: le32(e, 8),
+                register: le32(e, 12),
+                dwords: e[20],
+                user_data: e[21],
+                slot: e[22],
+            }),
+            0x42 => views.push(GraphicsView {
+                class: e[9],
+                kind: e[10],
+                register: le32(e, 12),
+            }),
+            0x43 => {
+                let mut bytes = [0u8; 16];
+                bytes.copy_from_slice(&e[4..20]);
+                hash = Some(bytes);
+                break;
+            }
+            _ => return Err(Malformed("unknown graphics metadata record")),
+        }
+    }
+    let _ = first_user;
+    Ok(GraphicsMetadata {
+        resources,
+        views,
+        hash: hash.ok_or(Malformed("graphics metadata hash missing"))?,
+    })
+}
+
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
     data.get(at..at + 2)
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
@@ -1250,5 +1379,113 @@ mod tests {
         let mut bad_adler = good.clone();
         *bad_adler.last_mut().unwrap() ^= 1;
         assert!(unpack(&bad_adler).is_err());
+    }
+
+    #[test]
+    fn an_fspx_assembled_from_packets_parses_back() {
+        let mut packet = [0u8; 0x1c];
+        packet[0x0c..0x0e].copy_from_slice(&8u16.to_le_bytes());
+        packet[0x0e..0x10].copy_from_slice(&8u16.to_le_bytes());
+        packet[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+        // Bit 4 clear: wave64.
+        packet[0x12..0x14].copy_from_slice(&0u16.to_le_bytes());
+        packet[0x14..0x18].copy_from_slice(&3u32.to_le_bytes());
+        packet[0x18..0x1c].copy_from_slice(&0x18a_u32.to_le_bytes());
+        let code: Vec<u8> = [0xBF81_0000u32]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let mut metadata = vec![0u8; FSPX_RECORDS + FSPX_RECORD];
+        let metadata_size = metadata.len() as u32;
+        metadata[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        metadata[4..8].copy_from_slice(&(metadata_size - 0x14).to_le_bytes());
+        metadata[8..12].copy_from_slice(&(code.len() as u32 / 4).to_le_bytes());
+        metadata[20] = 0x40;
+        metadata[FSPX_RECORDS] = 0x43;
+
+        let fspx = fspx_from_packets(&packet, &[0u8; 16], &code, &metadata);
+        assert_eq!(&fspx[..4], b"FSPX");
+        let program = fspx_program(&fspx).expect("assembled FSPX parses");
+        assert_eq!(program.stage, HwStage::Cs);
+        assert!(program.wave64);
+        assert_eq!(program.code, code);
+        let StageIo::Cs(io) = program.io else {
+            panic!("compute stage expected");
+        };
+        assert_eq!(io.rsrc2, 0x18a);
+        assert_eq!(io.threads, [8, 8, 1]);
+
+        let entry = |index: usize| {
+            let at = FSPX_HEADER + 16 * index;
+            (
+                u32::from_le_bytes(fspx[at..at + 4].try_into().expect("4 bytes")),
+                u32::from_le_bytes(fspx[at + 4..at + 8].try_into().expect("4 bytes")) as usize,
+                u32::from_le_bytes(fspx[at + 8..at + 12].try_into().expect("4 bytes")) as usize,
+            )
+        };
+        assert_eq!(entry(0), (FSPX_PACKET, FSPX_HEADER + 64, packet.len()));
+        assert_eq!(entry(1).0, 1);
+        assert_eq!(entry(2).0, FSPX_CODE);
+        assert_eq!(entry(3).0, FSPX_METADATA);
+        assert_eq!(entry(3).1 + metadata.len(), fspx.len());
+    }
+
+    #[test]
+    fn the_v2_graphics_metadata_records_decode() {
+        let mut part = vec![0u8; FSPX_HEADER + 6 * FSPX_RECORD];
+        part[0..4].copy_from_slice(&2u32.to_le_bytes());
+        let size = (part.len() - 0x0c) as u32;
+        part[4..8].copy_from_slice(&size.to_le_bytes());
+        part[8..12].copy_from_slice(&0x76u32.to_le_bytes());
+        part[12] = 0x40;
+        part[13] = 4;
+        part[14] = 3;
+        for (index, tag) in [0x41u8, 0x41, 0x41, 0x42, 0x42, 0x43].iter().enumerate() {
+            part[FSPX_HEADER + FSPX_RECORD * index] = *tag;
+        }
+        let at = FSPX_HEADER;
+        part[at + 4] = 1;
+        part[at + 5] = 4;
+        part[at + 12..at + 16].copy_from_slice(&14u32.to_le_bytes());
+        part[at + 20] = 4;
+        part[at + 21] = 0;
+        part[at + 22] = 2;
+        let at = FSPX_HEADER + FSPX_RECORD * 3;
+        part[at + 9] = 0;
+        part[at + 10] = 0x0c;
+        part[at + 12..at + 16].copy_from_slice(&13u32.to_le_bytes());
+        let at = FSPX_HEADER + FSPX_RECORD * 5;
+        for index in 0..16 {
+            part[at + 4 + index] = index as u8 + 1;
+        }
+
+        let meta = graphics_metadata_v2(&part).expect("metadata");
+        assert_eq!(meta.resources.len(), 3);
+        assert_eq!(meta.views.len(), 2);
+        assert_eq!(
+            meta.resources[0],
+            GraphicsResource {
+                kind: 1,
+                root: 4,
+                table_offset_dwords: 0,
+                register: 14,
+                dwords: 4,
+                user_data: 0,
+                slot: 2,
+            }
+        );
+        assert_eq!(
+            meta.views[0],
+            GraphicsView {
+                class: 0,
+                kind: 0x0c,
+                register: 13,
+            }
+        );
+        assert_eq!(meta.hash[0], 1);
+        assert_eq!(meta.hash[15], 16);
+
+        part[4] ^= 1;
+        assert!(graphics_metadata_v2(&part).is_err());
     }
 }

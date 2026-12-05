@@ -10,7 +10,7 @@ use std::io::Read as _;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use riptide_bcpack::{TABLES_SIZE, Tables};
@@ -30,6 +30,85 @@ const E_OUTOFMEMORY: i32 = 0x8007_000e_u32 as i32;
 const END_OF_FILE: i32 = 0x8007_0026_u32 as i32;
 const INVALID_DATA: i32 = 0x8007_000d_u32 as i32;
 const SLOTS: usize = 16;
+
+fn content_trace() -> bool {
+    std::env::var_os("RIPTIDE_CONTENT_TRACE").is_some()
+}
+
+fn compression_label(compression: &Compression) -> String {
+    match compression {
+        Compression::None => "none".to_owned(),
+        Compression::Zlib => "zlib".to_owned(),
+        Compression::BcPack {
+            format,
+            intermediate_size,
+        } => format!("bcpack{format}/intermediate={intermediate_size:?}"),
+    }
+}
+
+// Uncapped aggregates for the content-chain question (`RIPTIDE_CONTENT_TRACE`).
+static ENQ: AtomicU64 = AtomicU64::new(0);
+static ENQ_ERR: AtomicU64 = AtomicU64::new(0);
+static SRC_BYTES: AtomicU64 = AtomicU64::new(0);
+static DST_BYTES: AtomicU64 = AtomicU64::new(0);
+static LARGEST: AtomicU64 = AtomicU64::new(0);
+static SHADER_COUNT: AtomicU64 = AtomicU64::new(0);
+static SMALL_COUNT: AtomicU64 = AtomicU64::new(0);
+static MID_COUNT: AtomicU64 = AtomicU64::new(0);
+static OTHER_COUNT: AtomicU64 = AtomicU64::new(0);
+static SHADER_BYTES: AtomicU64 = AtomicU64::new(0);
+static SMALL_BYTES: AtomicU64 = AtomicU64::new(0);
+static MID_BYTES: AtomicU64 = AtomicU64::new(0);
+static OTHER_BYTES: AtomicU64 = AtomicU64::new(0);
+static SUBMITS: AtomicU64 = AtomicU64::new(0);
+static MAX_BATCH: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_OK: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_PENDING: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_ERR: AtomicU64 = AtomicU64::new(0);
+
+fn log_content_agg(tag: &str) {
+    if !content_trace() {
+        return;
+    }
+    eprintln!(
+        "CONTENT-AGG tag={tag} enqueues={} enqueue_err={} source_bytes={} dest_bytes={} largest={} \
+off=[shader={}/{}B small={}/{}B mid={}/{}B other={}/{}B] submits={} max_batch={} \
+complete=[ok={} pending={} err={}]",
+        ENQ.load(Ordering::Relaxed),
+        ENQ_ERR.load(Ordering::Relaxed),
+        SRC_BYTES.load(Ordering::Relaxed),
+        DST_BYTES.load(Ordering::Relaxed),
+        LARGEST.load(Ordering::Relaxed),
+        SHADER_COUNT.load(Ordering::Relaxed),
+        SHADER_BYTES.load(Ordering::Relaxed),
+        SMALL_COUNT.load(Ordering::Relaxed),
+        SMALL_BYTES.load(Ordering::Relaxed),
+        MID_COUNT.load(Ordering::Relaxed),
+        MID_BYTES.load(Ordering::Relaxed),
+        OTHER_COUNT.load(Ordering::Relaxed),
+        OTHER_BYTES.load(Ordering::Relaxed),
+        SUBMITS.load(Ordering::Relaxed),
+        MAX_BATCH.load(Ordering::Relaxed),
+        COMPLETE_OK.load(Ordering::Relaxed),
+        COMPLETE_PENDING.load(Ordering::Relaxed),
+        COMPLETE_ERR.load(Ordering::Relaxed)
+    );
+}
+
+fn content_agg_tick() {
+    static START: OnceLock<()> = OnceLock::new();
+    START.get_or_init(|| {
+        if !content_trace() {
+            return;
+        }
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                log_content_agg("tick");
+            }
+        });
+    });
+}
 
 /// The factory interface the title asks for.
 #[repr(C)]
@@ -485,7 +564,23 @@ fn status_entry(this: StatusRef, index: u32) -> i32 {
 
 extern "system" fn is_complete(this: StatusRef, index: u32) -> bool {
     note_slot("StatusArray.IsComplete", 3, None);
-    status_entry(this, index) != E_PENDING
+    let hr = status_entry(this, index);
+    let done = hr != E_PENDING;
+    if hr == S_OK {
+        COMPLETE_OK.fetch_add(1, Ordering::Relaxed);
+    } else if hr == E_PENDING {
+        COMPLETE_PENDING.fetch_add(1, Ordering::Relaxed);
+    } else {
+        COMPLETE_ERR.fetch_add(1, Ordering::Relaxed);
+    }
+    if content_trace() && done {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 256 {
+            eprintln!("CONTENT complete n={n} index={index} hr={hr:#010x}");
+        }
+    }
+    done
 }
 
 extern "system" fn get_hresult(this: StatusRef, index: u32) -> i32 {
@@ -939,6 +1034,8 @@ type QueueRef = *mut Instance<Queue>;
 /// Copies the request into the FIFO (`dstorage.rs:1503-1509`).
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     note_slot("Queue.EnqueueRequest", 3, None);
+    content_agg_tick();
+    crate::hle::census::note_last_read();
     // SAFETY: the caller holds a live queue and optionally passes a request.
     let queue = &unsafe { &*this }.state;
     let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -946,6 +1043,50 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         let read = unsafe { request.as_ref() }
             .ok_or(E_INVALIDARG)
             .and_then(Read::decode);
+        match &read {
+            Ok(read) => {
+                let source = read.source_size as u64;
+                ENQ.fetch_add(1, Ordering::Relaxed);
+                SRC_BYTES.fetch_add(source, Ordering::Relaxed);
+                DST_BYTES.fetch_add(read.destination_size as u64, Ordering::Relaxed);
+                LARGEST.fetch_max(source, Ordering::Relaxed);
+                let offset = read.offset;
+                if (274_000_000..277_000_000).contains(&offset) {
+                    SHADER_COUNT.fetch_add(1, Ordering::Relaxed);
+                    SHADER_BYTES.fetch_add(source, Ordering::Relaxed);
+                } else if offset < 16 * 1024 * 1024 {
+                    SMALL_COUNT.fetch_add(1, Ordering::Relaxed);
+                    SMALL_BYTES.fetch_add(source, Ordering::Relaxed);
+                } else if offset < 274_000_000 {
+                    MID_COUNT.fetch_add(1, Ordering::Relaxed);
+                    MID_BYTES.fetch_add(source, Ordering::Relaxed);
+                } else {
+                    OTHER_COUNT.fetch_add(1, Ordering::Relaxed);
+                    OTHER_BYTES.fetch_add(source, Ordering::Relaxed);
+                }
+            }
+            Err(_) => {
+                ENQ_ERR.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if content_trace() {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 256 {
+                match &read {
+                    Ok(read) => eprintln!(
+                        "CONTENT enqueue n={n} offset={} source_size={} dest_size={} compression={}",
+                        read.offset,
+                        read.source_size,
+                        read.destination_size,
+                        compression_label(&read.compression)
+                    ),
+                    Err(hr) => eprintln!("CONTENT enqueue n={n} error={hr:#010x}"),
+                }
+            } else if n == 257 {
+                eprintln!("CONTENT enqueue cap=256 (further requests not printed)");
+            }
+        }
         state.pending.push(Command::Read(read));
     }
 }
@@ -988,7 +1129,17 @@ extern "system" fn submit(this: QueueRef) {
     let queue = &unsafe { &*this }.state;
     let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
     if !state.closed && !state.pending.is_empty() {
+        let count = state.pending.len();
+        SUBMITS.fetch_add(1, Ordering::Relaxed);
+        MAX_BATCH.fetch_max(count as u64, Ordering::Relaxed);
         queue.send(std::mem::take(&mut state.pending), None);
+        if content_trace() {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 256 {
+                eprintln!("CONTENT submit n={n} commands={count}");
+            }
+        }
     }
 }
 

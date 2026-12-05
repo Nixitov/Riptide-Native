@@ -3,14 +3,14 @@
 The scoreboard. Every line has evidence: a commit hash, a log path with its command,
 or a primary source. If it has none, it is not done.
 
-Last updated: 2026-12-04.
+Last updated: 2026-12-05.
 
 <!-- progress:start -->
 ```toml
 [progress]
-psos = 60145
-draws = 223
-presents = 74
+psos = 60676
+draws = 370
+presents = 123
 tests = "not measured"
 
 [progress.milestones]
@@ -127,6 +127,37 @@ everything after this is the renderer.
 | #463: dead loader record/submit slice removed | The unreachable recorder slice is deleted with its 27 tests; live `d3d12_xs.rs` submit/present path untouched; unit tests 259 -> 232 | `docs/evidence/2026-12-04/2026-12-04-dead-recorder-removal.md` |
 
 ## In progress
+
+**Correction (2026-12-05):** the "interactive player-select loop" reported from
+runs 471-477 (and the 392M-call `GetNextReading`/`GetKeyCount` drain,
+`stage=Ms 0`) was caused by our own non-advancing reading stream —
+`GetNextReading` always returned `S_OK` with the same reading object and
+`GetSequenceNumber` always returned `0` — not by the title. Run 478 implemented
+the reference stream (distinct readings, advancing sequence, 64-reading history,
+`GAMEINPUT_E_READING_NOT_FOUND` at the newest); the drain disappeared and the
+title matched the no-input baseline (`presents=162`, `stage=Ms 2930`). The
+player-select-loop conclusion is withdrawn; the runs are kept.
+`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md`.
+
+**Run 480 (300 s, default env):** the mesh-PSO precompile is finite (`Ms`
+18 -> 2,930, graphics 50,608 -> 58,020 by ~90 s); after it the title holds a flat
+steady loop (1,837 presents / 19,499 draws / 1,764 dispatches) but
+**1,837/1,837 presents are black**, `MESH-BIND=0`, `Game State` absent, no device
+removal. Run 481's 90 s frame probe missed (present 154 < 160); the Run 480
+frame-180 chain shows a black clear **before** four translated graphics PSOs
+(first=3035/2619/5441 `dsv=20`, then first=4481 `dsv=0`) and a black present; no
+refused PSO, no clear-after, no degenerate count; the unmeasured candidates are
+viewport/scissor and a black sampled texture/vertex colour.
+`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md`.
+
+**Run 487/488 (content + late-window census):** the uncapped aggregates withdraw
+the "world read never issued" conclusion — **9,767 DStorage enqueues / 407.6 MB**,
+**24,267 plain `ReadFile`** reads, **7,305 resources (1,684 textures)**, largest
+request **18.4 MB**; content streaming is active. The late-window census hammers
+**`QAPI.Query`** (+2,773 in 70..110 s), while **`Bind.Ms`, `DrawMeshTasks` and
+`DispatchMesh` are 0**; the first call after the last content read is one
+**`Fence.GetCompletedValue`** returning **value 426** (no error).
+`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md`.
 
 | item | state | evidence |
 |---|---|---|
@@ -249,6 +280,7 @@ everything after this is the renderer.
 | N3: console slot 127 + resource wrapper | Translator `create_committed3` is a **committed** allocation (heap, no title address); host QI for `ID3D12Device10` and PC slot 76; two 3840x2160 back buffers created (`flags=0x300005`, format 28, layout 3), SRV/RTV/UAV views accepted, first back-buffer SRV `DESC-EQUALITY equal=true`; the raw host pointer is wrapped in the console `ResourceObject`. Next stop is the title span assert `+0x247af2d` (`span + global <= 0x1fffff`). Bind gated. | `docs/evidence/2026-12-02/2026-12-02-creation-av-determinism.md`; ADR 0020 |
 | N3: host slot audit + equality + slot 25 | `mod pc` names the PC `ID3D12Device` slots (SDK 10.0.26100.0); every `host_method` index is named and the fake test vtable uses the same names; run 65 placed SRV/UAV descriptor bytes are `equal=true` against a direct host call. Console slot 25 = `GetResourceAllocationInfo` (`f[25]`/`0xc8`); host is the same slot but `(this,out,...)` vs console `(out,this,...)`; real `size=33423360 alignment=65536` clears the `0x344196` assert. Next stop: console slot 127 `CreateCommittedResource3` at `+0x193e1ba`, breakpoint `+0xcc2834`. Bind gated. | `docs/evidence/2026-12-02/2026-12-02-creation-av-determinism.md`; ADR 0019 |
 | N3: false named + host view slots | Static CFG of `0x2478440..0x2479682`: the selected false is `0x247934c: je 0x24787a9` with `ESI=0` from `0x247932b`; the callee `0x161cef0` returns false because `CreateCommandAllocator` at `0x161d0a0` returned `0x887a0005` with reason `0x887a0001` (`DXGI_ERROR_INVALID_CALL`). Root cause: host view calls used slots 15-19 instead of the PC 17-21; the placed SRV called `CreateRootSignature` and removed the host device. Fixed to 17/18/19/20/21 (placed SRV 18, placed UAV 19); run 64 clears `0x19f4f58`, all allocators succeed, next stop is missing slot 25 `GetResourceAllocationInfo` at `+0x344196`. Bind still gated. | `docs/evidence/2026-12-02/2026-12-02-creation-av-determinism.md`; ADR 0019 |
+| N3: #499 the 2682 missing (Cs) containers: 2679 merged; 3 residual | `tools/missing-cs.py` enumerates 2689 missing lines / 2682 unique Cs, all `node_mask=1`, 2682 dumps. `native_pack --merge-manifest` (per-row key mode) merged=2679 failed=3 mismatch=0 duplicate=0; the residuals are 2 verifier `bad record` at code 46 and 1 GFX10 lane-mask translate. Run 33: 655 presents, translated=2448, `native_refused=241`, missing Cs=3, Dispatch refusals 0, `SetPipelineState=30`, `NATIVE-BIND pipeline graphics=false`, draws=0; the same `0x40` AV/Game Init crash remains. Slot 57 and #490 stay open. | `docs/evidence/2026-12-03/2026-12-03-native-cs-pack-additions.md` |
 | N2: ring heap placement | placement contract known from the trace; implementation waits on N0/N1; temporal ring question parked until N4/N5 or a read/write trace | `docs/decisions/0003-ring-heap-evidence-gate.md`; `docs/decisions/0004-no-copy-fallback.md` |
 
 ## Blocked

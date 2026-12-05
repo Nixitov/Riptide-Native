@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Storage::FileSystem::{
     DDD_RAW_TARGET_PATH, DDD_REMOVE_DEFINITION, DefineDosDeviceW, GetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES,
+    INVALID_FILE_ATTRIBUTES, QueryDosDeviceW,
 };
 
 fn wide(text: &str) -> Vec<u16> {
@@ -45,15 +45,37 @@ pub fn mount_at(letter: char, root: &Path) -> Result<()> {
     }
     let device_wide = wide(&device);
     let target_wide = wide(&target);
-    // SAFETY: both names are NUL-terminated and outlive the call.
-    let mapped = unsafe {
-        DefineDosDeviceW(
-            DDD_RAW_TARGET_PATH,
+    // A previous run can leave the same raw mapping in place. Re-defining an
+    // identical target fails with ERROR_INSUFFICIENT_BUFFER on some hosts;
+    // reuse the mapping when the device already names this exact root.
+    let mut current = vec![0u16; 32768];
+    // SAFETY: both buffers are sized and the device name is NUL-terminated.
+    let current_len = unsafe {
+        QueryDosDeviceW(
             device_wide.as_ptr(),
-            target_wide.as_ptr(),
+            current.as_mut_ptr(),
+            current.len() as u32,
         )
     };
-    if mapped == 0 {
+    let already = current_len > 0 && {
+        let current = String::from_utf16_lossy(&current[..current_len as usize]);
+        // The device can carry a stack of definitions (one per run); the
+        // first entry is the effective target.
+        let first = current.split('\0').next().unwrap_or("");
+        first
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(target.trim_end_matches('\\'))
+    };
+    // SAFETY: both names are NUL-terminated and outlive the call.
+    let mapped = already
+        || unsafe {
+            DefineDosDeviceW(
+                DDD_RAW_TARGET_PATH,
+                device_wide.as_ptr(),
+                target_wide.as_ptr(),
+            ) != 0
+        };
+    if !mapped {
         // SAFETY: reads this thread's last error.
         let error = unsafe { GetLastError() };
         bail!(
@@ -61,6 +83,9 @@ pub fn mount_at(letter: char, root: &Path) -> Result<()> {
             root.display(),
             std::io::Error::from_raw_os_error(error as i32)
         );
+    }
+    if already {
+        tracing::info!(drive = %device, root = %root.display(), "virtual drive already mounted");
     }
     let probe = format!("{device}\\");
     let probe_wide = wide(&probe);
@@ -150,6 +175,22 @@ mod tests {
         // SAFETY: a NUL-terminated path.
         let attributes = unsafe { GetFileAttributesW(probe.as_ptr()) };
         assert_ne!(attributes, INVALID_FILE_ATTRIBUTES);
+        unmount_at('Y').unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mounting_the_same_root_twice_is_idempotent() {
+        let root = std::env::temp_dir().join(format!("riptide-idempotent-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        if mount_at('Y', &root).is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        assert!(
+            mount_at('Y', &root).is_ok(),
+            "a repeat mount of the same raw target must reuse the mapping"
+        );
         unmount_at('Y').unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }

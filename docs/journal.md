@@ -3477,6 +3477,18 @@ depth UAV guard, zero-clear deviation, identity, pack/profile, slot pin,
 allocator fix, flag-1 deviation, #52, colour twin, placed contents, #344, #447
 and the debug-layer gap unchanged.
 
+## 2026-12-03 - #499: 2679 of 2682 missing (Cs) containers merged; the compute bind works
+
+`riptide-dxil` now decodes the new-style casts (code 38 `SIToFP`, plus 30-33
+and 35-37); the offline `native_pack --merge-manifest` re-run merges 2679 of
+2682, with 3 residuals: two verifier `bad record` at the 8-operand code-46
+record and one GFX10 lane-mask translate. The 278 MB pack
+`riptide-native-pso-release.hsh` drops the runtime misses to 3 and the dispatch
+refusals to 0. Run 33: 655 presents, `translated=2448`, `native_refused=241`,
+`SetPipelineState=30`, `NATIVE-BIND pipeline graphics=false`, draws=0, then the
+same `0x40` VCRUNTIME AV with the crash log at Game Init/Frame 0. The bind gap
+is confirmed as PSO creation; slot 57 is the draw gate; #490 stays draft.
+Depth-53 UAV skip, slot 25, identity, pack/profile and phase guard unchanged.
 ## 2026-12-04 - Backfill: runs 139-144 and the 2026-12-04 evidence
 
 This entry closes the journal gap left at 2026-12-03. Each source below is linked; a
@@ -3635,3 +3647,26 @@ native_refused=18`; the frame was black 103/103.
   the backfill's own record of the 26 pre-existing source files, the measured run
   entries (with runs 140-141 named as unmeasured), and the status-check and strict
   evidence-index commands.
+- **[Correction: the "interactive player-select" runs 471-477 were our non-advancing reading stream](evidence/2026-12-03/2026-12-03-present-target-instruments.md)**:
+  `GetNextReading` always returned `S_OK` with the same reading and
+  `GetSequenceNumber` was always 0, so the title's 392M-call drain never
+  terminated and the frame stayed in the apparent "interactive" loop
+  (`presents` ~700, `stage=Ms 0`). Run 478's fixed stream removed the drain and
+  the title matched the no-input baseline (`presents=162`, `stage=Ms 2930`); the
+  player-select-loop conclusion is withdrawn and the runs are kept.
+- **[Run 480 300 s default: finite PSO precompile then a flat black steady loop; Run 481 frame probe](evidence/2026-12-03/2026-12-03-present-target-instruments.md)**:
+  the `Ms` precompile is done by ~90 s (`Ms` 18 -> 2,930; graphics 50,608 ->
+  58,020) and the title then runs 1,837 presents / 19,499 draws / 1,764
+  dispatches with every present black, `MESH-BIND=0`, no `Game State`; the
+  90 s frame probe target (160) was not reached (154 presents) and the Run 480
+  frame-180 chain rules out refused PSO, degenerate counts, clear-after and the
+  general present-source mismatch, leaving viewport/scissor and a black sampled
+  texture/vertex colour as the next measurement.
+- **[Run 487/488: content streaming is active; the late window hammers QAPI.Query and never binds Ms](evidence/2026-12-03/2026-12-03-present-target-instruments.md)**:
+  the uncapped aggregates withdraw the "world read never issued" conclusion —
+  9,767 DStorage enqueues / 407.6 MB, 24,267 plain `ReadFile`, 7,305 resources
+  (1,684 textures), largest request 18.4 MB. The late-window census hammers
+  `QAPI.Query` (+2,773 in 70..110 s) while `Bind.Ms`, `DrawMeshTasks` and
+  `DispatchMesh` are 0; the first call after the last content read is one
+  `Fence.GetCompletedValue` returning value 426 (no error), and `Queue.Wait`
+  (E_NOTIMPL) is never called.

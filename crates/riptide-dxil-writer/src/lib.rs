@@ -218,8 +218,10 @@ enum Op {
     /// `getelementptr` over the pointee type, from a pointer.
     Gep(Ty, V, Vec<V>),
     Load(V),
+    VolatileLoad(V),
     /// Pointer, value.
     Store(V, V),
+    VolatileStore(V, V),
     /// Allocated type and element count.
     Alloca(Ty, V),
     AtomicRmw(Rmw, V, V),
@@ -595,6 +597,16 @@ impl Module {
     pub fn store(&mut self, block: usize, ptr: V, value: V) {
         let void = self.void();
         self.push(block, void, Op::Store(ptr, value));
+    }
+    pub fn volatile_load(&mut self, block: usize, ptr: V) -> V {
+        let TypeDef::Ptr(ty, _) = self.types[self.type_of(ptr).0 as usize] else {
+            panic!("load from a non-pointer")
+        };
+        self.push(block, ty, Op::VolatileLoad(ptr))
+    }
+    pub fn volatile_store(&mut self, block: usize, ptr: V, value: V) {
+        let void = self.void();
+        self.push(block, void, Op::VolatileStore(ptr, value));
     }
     pub fn atomic(&mut self, block: usize, op: Rmw, ptr: V, value: V) -> V {
         let ty = self.type_of(value);
@@ -1033,7 +1045,9 @@ impl Module {
                     }
                     // Alignment 4 (log2 + 1), not volatile.
                     Op::Load(p) => w.record(20, &[rel(*p)?, u64::from(inst.ty.0), 3, 0]),
+                    Op::VolatileLoad(p) => w.record(20, &[rel(*p)?, u64::from(inst.ty.0), 3, 1]),
                     Op::Store(p, v) => w.record(44, &[rel(*p)?, rel(*v)?, 3, 0]),
+                    Op::VolatileStore(p, v) => w.record(44, &[rel(*p)?, rel(*v)?, 3, 1]),
                     Op::Alloca(ty, size) => {
                         r.clear();
                         r.extend([
@@ -1106,12 +1120,17 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
         Op::Bin(_, a, b)
         | Op::Cmp(_, a, b)
         | Op::Store(a, b)
+        | Op::VolatileStore(a, b)
         | Op::AtomicRmw(_, a, b)
         | Op::InsertValue(a, b, _) => {
             f(*a);
             f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::Alloca(_, v) => f(*v),
+        Op::Cast(_, v)
+        | Op::Extract(v, _)
+        | Op::Load(v)
+        | Op::VolatileLoad(v)
+        | Op::Alloca(_, v) => f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             f(*a);
             f(*b);

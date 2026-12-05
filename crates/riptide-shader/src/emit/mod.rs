@@ -90,6 +90,7 @@ mod sampler;
 mod shader;
 mod threading;
 mod wave;
+mod workaround;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};

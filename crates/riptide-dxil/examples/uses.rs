@@ -37,6 +37,8 @@ fn operands(op: &Op) -> Vec<ValueRef> {
         Op::InsertValue {
             aggregate, value, ..
         } => vec![*aggregate, *value],
+        Op::AtomicRmw { ptr, value, .. } => vec![*ptr, *value],
+        Op::CmpXchg { ptr, expected, new } => vec![*ptr, *expected, *new],
         Op::Terminator => Vec::new(),
     }
 }

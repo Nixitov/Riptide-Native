@@ -7,15 +7,20 @@
 
 pub mod acphal;
 pub(crate) mod bind_cache;
+pub(crate) mod census;
+pub mod copy_size;
 pub mod d3d12_xs;
 pub mod dsp;
 pub mod dstorage;
 pub mod files;
 pub mod gameinput;
+pub mod image_patch;
 pub mod kernel;
+pub mod memory;
 pub(crate) mod native_bind;
 pub(crate) mod native_pack;
 pub mod page_pool;
+pub mod resource_container;
 pub mod resource_watch;
 pub mod shader;
 mod text;
@@ -24,7 +29,10 @@ pub mod xapu;
 pub mod xasync;
 pub mod xg;
 pub mod xgameruntime;
+pub mod xgamesave;
 pub mod xmem;
+pub mod xnetwork;
+pub mod xuser;
 
 pub use xmem::set_main_base;
 

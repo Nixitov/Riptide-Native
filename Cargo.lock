@@ -354,6 +354,7 @@ name = "riptide-shader"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "riptide-dxil",
  "thiserror",
  "zlib-rs",
 ]

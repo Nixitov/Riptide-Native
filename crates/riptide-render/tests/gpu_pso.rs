@@ -262,6 +262,34 @@ impl Drop for ComPtr {
 /// Test adapter for an empty root signature, compute, and graphics with no input layout.
 struct GpuDevice(ComPtr);
 
+impl GpuDevice {
+    fn create_root_from_blob(&mut self, blob: &[u8]) -> Result<ComPtr, ComError> {
+        type CreateRoot = unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *const c_void,
+            usize,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT;
+        // SAFETY: the serialized blob is live through the call and is a valid
+        // D3D12 root signature description.
+        unsafe {
+            let create = self.0.method::<CreateRoot>(16);
+            ComPtr::receive(|out| {
+                create(
+                    self.0.raw(),
+                    0,
+                    blob.as_ptr().cast(),
+                    blob.len(),
+                    &IID_ROOT_SIGNATURE,
+                    out,
+                )
+            })
+        }
+    }
+}
+
 impl PipelineDevice for GpuDevice {
     type RootSignature = ComPtr;
     type Pipeline = ComPtr;
@@ -473,6 +501,61 @@ fn real_device(test_name: &str) -> Option<GpuDevice> {
     Some(device)
 }
 
+/// Select an adapter by PCI vendor (0x10de NVIDIA, 0x1002 AMD) instead of the
+/// default adapter, so the same PSO can be tested on a second driver.
+fn real_device_vendor(test_name: &str, vendor: u32) -> Option<GpuDevice> {
+    type EnumAdapters1 = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT;
+    type GetDesc1 = unsafe extern "system" fn(*mut c_void, *mut AdapterDesc1) -> HRESULT;
+    let factory =
+        ComPtr::receive(|out| unsafe { CreateDXGIFactory2(0, &IID_FACTORY4, out) }).ok()?;
+    for index in 0..8u32 {
+        // SAFETY: the factory is live and the slot is IDXGIFactory1::EnumAdapters1.
+        let adapter = (unsafe {
+            let enumerate = factory.method::<EnumAdapters1>(12);
+            ComPtr::receive(|out| enumerate(factory.raw(), index, out))
+        })
+        .ok()?;
+        let mut desc = MaybeUninit::<AdapterDesc1>::uninit();
+        // SAFETY: a live adapter and the slot is IDXGIAdapter1::GetDesc1.
+        let hr = unsafe { adapter.method::<GetDesc1>(10)(adapter.raw(), desc.as_mut_ptr()) };
+        if hr < 0 {
+            continue;
+        }
+        // SAFETY: GetDesc1 succeeded and initialized the description.
+        let desc = unsafe { desc.assume_init() };
+        if desc.vendor_id != vendor || desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE != 0 {
+            continue;
+        }
+        // SAFETY: the adapter is live for the call and the device IID is valid.
+        let device = ComPtr::receive(|out| unsafe {
+            D3D12CreateDevice(adapter.raw(), D3D_FEATURE_LEVEL_12_0, &IID_DEVICE, out)
+        });
+        match device {
+            Ok(device) => {
+                let end = desc
+                    .description
+                    .iter()
+                    .position(|&ch| ch == 0)
+                    .unwrap_or(128);
+                let name = String::from_utf16_lossy(&desc.description[..end]);
+                println!(
+                    "adapter: {name} ({:04x}:{:04x}) [vendor {vendor:#06x}]",
+                    desc.vendor_id, desc.device_id
+                );
+                return Some(GpuDevice(device));
+            }
+            Err(error) => {
+                println!(
+                    "skip {test_name}: vendor {vendor:#06x} D3D12CreateDevice failed: {error}"
+                );
+                return None;
+            }
+        }
+    }
+    println!("skip {test_name}: no adapter with vendor {vendor:#06x}");
+    None
+}
+
 #[test]
 #[ignore = "requires a real D3D12 GPU"]
 fn gpu_compute_pso_from_pack() {
@@ -572,4 +655,100 @@ fn gpu_graphics_pso_from_pack() {
         panic!("expected CreateGraphicsPipelineState to reject the corrupt VS, got {error:?}");
     };
     println!("CreateGraphicsPipelineState rejected the corrupt VS: {error}");
+}
+
+/// #526: create the failing Game Init compute PSO on a fresh device, with a
+/// root signature matching the translated DXIL (one root CBV b0 + heap-direct
+/// indexing). Reads `RIPTIDE_PSO526_DXIL`; prints the HRESULT and the process
+/// commit before/after.
+#[test]
+#[ignore = "requires a real D3D12 GPU"]
+fn gpu_pso_526() {
+    let device = match std::env::var("RIPTIDE_PSO526_VENDOR").ok().as_deref() {
+        Some("amd") => real_device_vendor("gpu_pso_526", 0x1002),
+        Some("nvidia") => real_device_vendor("gpu_pso_526", 0x10de),
+        _ => real_device("gpu_pso_526"),
+    };
+    let Some(mut device) = device else {
+        return;
+    };
+    let path = std::env::var("RIPTIDE_PSO526_DXIL").expect("RIPTIDE_PSO526_DXIL");
+    let dxil = std::fs::read(&path).expect("read the translated DXIL");
+    let root_path = std::env::var("RIPTIDE_PSO526_ROOT").expect("RIPTIDE_PSO526_ROOT");
+    let root_blob = std::fs::read(&root_path).expect("read the translated root signature");
+    let digest = {
+        // A cheap identity for the blob so runs can be told apart.
+        let mut hash = 0x811c_9dc5u32;
+        for &byte in &root_blob {
+            hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+        }
+        hash
+    };
+    println!(
+        "gpu_pso_526: dxil={} bytes root={} bytes root_fnv={digest:#010x}",
+        dxil.len(),
+        root_blob.len()
+    );
+    let root = device
+        .create_root_from_blob(&root_blob)
+        .expect("create the root signature from the captured blob");
+    let before = commit();
+    let desc = ComputePipelineDesc {
+        root_signature: &root,
+        cs: &dxil,
+        node_mask: 1,
+        flags: 0,
+    };
+    match device.create_compute_pipeline(&desc) {
+        Ok(_) => println!(
+            "gpu_pso_526: OK bytes={} commit_before={} commit_after={}",
+            dxil.len(),
+            before,
+            commit()
+        ),
+        Err(error) => println!(
+            "gpu_pso_526: ERR {error} commit_before={} commit_after={}",
+            before,
+            commit()
+        ),
+    }
+}
+
+fn commit() -> u64 {
+    #[repr(C)]
+    struct Counters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, counters: *mut Counters, cb: u32) -> i32;
+    }
+    let mut counters = Counters {
+        cb: std::mem::size_of::<Counters>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    // SAFETY: a live process handle and a counters buffer of the declared size.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    if ok != 0 {
+        counters.pagefile_usage as u64
+    } else {
+        0
+    }
 }

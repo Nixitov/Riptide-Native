@@ -127,6 +127,15 @@ pub extern "system" fn XGCreateTextureComputer(
     S_OK
 }
 
+/// The console tiled allocation `(size, alignment)` for a console resource
+/// description, or `None` when the layout library does not know the format,
+/// dimension or layout word. This is the size the title reserves in its own
+/// console pool; it is not the host (PC-tiled) size.
+pub fn console_allocation(desc: &ResourceDesc) -> Option<(u64, u64)> {
+    let texture = texture(desc)?;
+    Some((texture.size, texture.alignment))
+}
+
 fn texture(desc: &ResourceDesc) -> Option<Texture> {
     let dimension = match desc.dimension {
         TEXTURE_1D => Dimension::Tex1d,
