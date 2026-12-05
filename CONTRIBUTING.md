@@ -71,7 +71,11 @@ They do not count as the gated run in [PROCESS.md](PROCESS.md).
    with its claim owner, the PR author and `OK` or `CONFLICT`; a PR with no
    `Closes #N` (also `Fixes` or `Resolves`) prints `NO-CLOSE`. `--check` audits
    the open PR set and exits 1 on either row; `--allow <pr>` keeps a row visible
-   as `allowed` for a maintainer hand-off. CI runs `--check` as an advisory step.
+   as `allowed` for a maintainer hand-off. Close the claim when its parent lands:
+   `python tools/stale-claims.py --check` prints every open claim with its
+   parent, the parent's state and `OK`, `STALE` or `UNKNOWN`, exits 1 on a
+   `STALE` parent, and never closes anything. CI runs both `--check` commands as
+   advisory steps.
 3. Pick an unclaimed, open issue labelled `good first issue` (bounded, offline,
    testable without the game) or the current milestone's next unchecked task in
    `docs/PLAN.md`.

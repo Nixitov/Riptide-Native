@@ -137,6 +137,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/claim-conflicts.py --check --repo "${{ github.repository }}"
 
+      # Advisory like the conflict check: a claim's parent can close in another
+      # lane, so the report is reviewed before anyone closes the claim (#962).
+      # The tool never closes anything; --check exits 1 only on a STALE row.
+      - name: Check stale claims
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/stale-claims.py --check --repo "${{ github.repository }}"
+
       - name: Check README progress
         run: python3 tools/progress.py --check --snapshot-date "$(date -u -d "@$(git log -1 --format=%ct -- docs/STATUS.md)" +%F)"
 
