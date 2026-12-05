@@ -1,8 +1,11 @@
 # N3 entry: the first real device and queue
 
-- Status: entry design, 2026-12-02; resource slice implemented, run 19 identified the
-  first resource as the translator's 174 MB constants/skinning span, write-heavy backing
-  in ADR 0016
+- Status: historical — original 2026-12-02 N3 entry design and run-by-run record through
+  run 19 (first resource identified as the translator's 174 MB constants/skinning span,
+  write-heavy backing in ADR 0016). For the current N3 frontier, see
+  [`docs/STATUS.md`](../STATUS.md) (native shader front end ported at line 163; queue
+  submit and present real at run 113 at line 169; present image copied into swapchain at
+  run 157 in [`docs/evidence/2026-12-03/2026-12-03-native-present-image-copy.md`](../evidence/2026-12-03/2026-12-03-native-present-image-copy.md)).
 - Trigger: live run 12 (`docs/evidence/2026-12-02/2026-12-02-loader-live-12.md`)
 - Predecessor: ADR 0012 boot device; decisions ADR 0013, ADR 0014, ADR 0015, ADR 0016
 
