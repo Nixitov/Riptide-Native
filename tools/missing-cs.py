@@ -108,7 +108,9 @@ def parse_graphics(lines) -> tuple[dict[str, dict], dict[str, dict]]:
 
 
 def build_graphics_manifest(
-    log_path: Path, dump_dir: Path | None
+    log_path: Path,
+    dump_dir: Path | None,
+    include_undumped_missing: bool = True,
 ) -> tuple[list[dict], dict]:
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     missing, dumps = parse_graphics(lines)
@@ -116,9 +118,16 @@ def build_graphics_manifest(
     # the stream stops at the first missing stage, so the pixel shader is
     # dumped but never reached by the error line. The pack can hold extra
     # entries; duplicates are skipped.
-    source = dumps.items() if dumps else missing.items()
+    source = missing
+    if dumps:
+        source = dict(dumps)
+        if include_undumped_missing:
+            # A named miss without a dump line is still known-missing. Keep it
+            # in the rows so the dump gate cannot drop it silently.
+            for key, row in missing.items():
+                source.setdefault(key, row)
     rows = []
-    for key, row in source:
+    for key, row in source.items():
         fallback = missing.get(key, {})
         stage = row.get("stage") or fallback.get("stage", "")
         blake3 = row.get("blake3", "")
@@ -227,22 +236,53 @@ def write_manifest(rows: list[dict], path: Path) -> None:
 def main(argv) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", required=True, help="loader stderr log")
-    parser.add_argument("--dump", help="RIPTIDE_SHADER_DUMP directory")
+    parser.add_argument(
+        "--dump", help="RIPTIDE_SHADER_DUMP directory (required with --manifest)"
+    )
     parser.add_argument("--manifest", help="write the offline pack manifest TSV")
     parser.add_argument("--json", help="write the report JSON")
+    parser.add_argument(
+        "--placeholder-containers",
+        action="store_true",
+        help="allow --manifest without --dump and write empty container fields; "
+        "historical reproduction only",
+    )
+    parser.add_argument(
+        "--require-dumps",
+        action="store_true",
+        help="exit 2 when any named container dump is missing",
+    )
     parser.add_argument(
         "--graphics",
         action="store_true",
         help="parse the graphics VS/PS misses instead of the compute misses",
     )
     args = parser.parse_args(argv)
+    if args.placeholder_containers:
+        if not args.manifest:
+            parser.error("--placeholder-containers requires --manifest")
+        if args.dump:
+            parser.error("--placeholder-containers cannot be combined with --dump")
+        if args.require_dumps:
+            parser.error("--placeholder-containers cannot be combined with --require-dumps")
+    if args.manifest and not args.dump and not args.placeholder_containers:
+        print(
+            "missing-cs: manifest requires --dump "
+            "(or --placeholder-containers for historical reproduction)",
+            file=sys.stderr,
+        )
+        return 2
     log_path = Path(args.log)
     dump_dir = Path(args.dump) if args.dump else None
     if not log_path.is_file():
         print(f"missing-cs: log not found: {log_path}", file=sys.stderr)
         return 2
     if args.graphics:
-        rows, summary = build_graphics_manifest(log_path, dump_dir)
+        rows, summary = build_graphics_manifest(
+            log_path,
+            dump_dir,
+            include_undumped_missing=not args.placeholder_containers,
+        )
     else:
         rows, summary = build_manifest(log_path, dump_dir)
     print(
@@ -250,6 +290,12 @@ def main(argv) -> int:
         "dumps={dumps_present}/{dumps_missing} inferred={inferred_keys} "
         "stages={stages} node_masks={node_masks}".format(**summary)
     )
+    missing_dumps = summary["dumps_missing"]
+    if missing_dumps and not args.placeholder_containers and (
+        args.require_dumps or args.manifest
+    ):
+        print(f"missing-cs: dumps_missing={missing_dumps}", file=sys.stderr)
+        return 2
     if args.manifest:
         write_manifest(rows, Path(args.manifest))
         print(f"missing-cs: manifest={args.manifest}")
