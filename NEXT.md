@@ -3,7 +3,11 @@
 Read this first. It answers "what do I do next" in under a minute. Rewritten at the
 end of every work session.
 
-**Updated:** 2026-12-04.
+**Updated:** 2026-12-05.
+
+## Current contributor slice
+
+- **Issue #909 / claim #921:** the completed writer route note is now marked historical and links merged PR #108, ADR 0026 and the current N3 status row; route history and measurements are preserved. [PR #929](https://github.com/Nixitov/Riptide-Native/pull/929) is ready for review; one workflow awaits maintainer approval. After it merges, resume the current N3 bind-remap slice.
 
 ## Process (non-negotiable)
 

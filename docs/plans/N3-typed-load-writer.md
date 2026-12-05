@@ -1,8 +1,10 @@
 # N3: typed-load lowering through a generic DXIL 3.7 writer (2026-12-02, #77)
 
+> **Status: historical (2026-12-05).** The writer port landed in [PR #108](https://github.com/Nixitov/Riptide-Native/pull/108), and the current native front-end status is recorded in [the N3 status row](../STATUS.md#L163). See [ADR 0026](../decisions/0026-native-shader-front-end-port.md) for the accepted port decision. The dated route analysis below is retained as a historical record, not current work direction.
+
 The 7.0.1 control proved no stock `llvm-as` emits the host's `BC C0 DE 21 0C`
-format. The translator's `emit/bitcode.rs` does. This plan numbers the two
-routes and picks one before any port.
+format. The translator's `emit/bitcode.rs` does. The original note compared two
+routes before a port.
 
 ## 1. Writer inventory (`victory-shader/src/emit/bitcode.rs`, 1,279 lines)
 
@@ -18,7 +20,7 @@ translation-specific and **not** needed for writing.
 
 The **input IR is the translator's own `Module`**, a generic DXIL SSA form (types,
 constants, functions, instructions, metadata), not the GFX10 front end. The
-writer needs two small additions for the console module:
+the original proposal called for two additions for the console module:
 
 - parameterize the hard-coded `dxil-ms-dx` triple/data layout at `write()` line
   609 (the console module is `dxil-ms-xb2`): **~10-20 lines**;
@@ -26,14 +28,14 @@ writer needs two small additions for the console module:
   `ResRet` aggregate with `insertvalue`; the writer's `Op` has no such op):
   **~30-50 lines**.
 
-So the writer is a **discrete, generic DXIL 3.7 writer**: ~1,046 logic lines
+The planned writer was a **discrete, generic DXIL 3.7 writer**: ~1,046 logic lines
 (+233 tests) plus ~40-70 lines of parameterization. It does not depend on
 `lower.rs`/GFX10; the metadata is the generic `mds`/`named` list.
 
-## 2. Converter: console DXIL 3.7 -> writer `Module` (mine)
+## 2. Historical converter proposal: console DXIL 3.7 -> writer `Module`
 
-The console module uses **abbreviated records**; the writer reads its own
-`Module`, not LLVM IR. Two ways:
+The console module uses **abbreviated records**; the proposed writer reads its own
+`Module`, not LLVM IR. Two routes were considered:
 
 - **LLVM 15/22 C API**: parse the console bitcode into an LLVM module and map
   types/values/instructions/metadata to the writer's `Module`. Mapping is
@@ -43,17 +45,17 @@ The console module uses **abbreviated records**; the writer reads its own
   into the writer's `Module`. Reader **~1,200-2,500 lines**; mapping
   **~600-1,200 lines**; no external dependency.
 
-Estimate the converter at **~1,200-2,500 lines** on the reader path (and it is
-the front-end-specific piece I own).
+The original estimate was **~1,200-2,500 lines** on the reader path; this was the
+front-end-specific part of the proposal.
 
-## 3. The two routes
+## 3. Historical route comparison
 
 ### (a) Writer + converter
 
 - Writer port: 1,279 lines (incl. 233 tests) + ~40-70 parameterization =
-  **~1,320 lines**, contributor-owned, runs in parallel.
-- Converter: **~1,200-2,500 lines**, mine.
-- Total: **~2,500-3,800 lines**; my critical path is the converter.
+  **~1,320 lines**, planned as contributor-owned and parallel.
+- Converter: **~1,200-2,500 lines**, in the original owner scope.
+- Total: **~2,500-3,800 lines**; the converter was the original critical path.
 
 ### (b) Targeted patcher of the original 3.7 module
 
@@ -61,27 +63,27 @@ the front-end-specific piece I own).
   **~600-1,200 lines**.
 - In-place editor (append `dx.op.bufferLoad.f32`, repoint the function name,
   change opcode 138 -> 68, keep/replace the fourth operand): **~300-600 lines**.
-- Total: **~900-1,800 lines**, mine, one-off; preserves the console
+- Total: **~900-1,800 lines**, originally scoped as a one-off; it would preserve the console
   `dxil-ms-xb2` triple and metadata; no front-end/converter.
 
-## 4. Decision
+## 4. Historical decision (2026-12-02; superseded by PR #108)
 
-**Take (a)**, because the writer is a discrete, generic DXIL 3.7 writer and its
-port can proceed in parallel with the converter; the converter is the
-front-end-specific piece this slice owns. The writer is not coupled to GFX10, so
-it is a legitimate contributor port.
+At the time, **route (a) was selected** because the writer was considered a
+discrete, generic DXIL 3.7 writer that could be ported in parallel with the
+converter. The converter was the front-end-specific part of that slice. The
+writer was not coupled to GFX10, so it was considered a suitable contributor port.
 
-- **Contributor claim**: port `emit/bitcode.rs` (Writer + IR + `write()` + tables
+- **Historical contributor scope**: port `emit/bitcode.rs` (Writer + IR + `write()` + tables
   + the 233 test lines), add the generic triple/data layout and `InsertValue`,
   with synthetic round-trip tests. No `opt.rs`/`census.rs`; no `lower.rs`/GFX10.
-- **Mine**: the DXIL -> writer-IR converter and the first integration (the two
+- **Original owner scope**: the DXIL -> writer-IR converter and the first integration (the two
   call sites), plus the host probe (49 PSOs target).
-- **(b) fallback**: if the writer port stalls or the converter exceeds ~2,500
+- **Historical fallback considered**: if the writer port stalled or the converter exceeded ~2,500
   lines, the targeted patcher (~900-1,800) is the smaller one-off; it preserves
   the console module and needs no writer.
 
-The pre-pass and allow list stay unchanged until a lowered blob is host-valid.
-#56/#52 remain blocked; #60/#79 are merged.
+At that point, the pre-pass and allow list stayed unchanged until a lowered blob
+was host-valid. #56/#52 were blocked; #60/#79 had merged.
 
 
 ## Converter started (2026-12-02)
