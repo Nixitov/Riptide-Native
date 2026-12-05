@@ -39,7 +39,6 @@ class ConvertTest(unittest.TestCase):
 
     def test_call_marker_is_fn_and_file_order_is_preserved(self):
         source = io.StringIO(
-            '{"kind":"call","seq":1}\n'
             '{"kind":"call","fn":"XMemVirtualAlloc","kind":"0x2000",'
             '"seq":5,"frame":0,"base":null,"at":"0x10000","size":65536,"flags":"0x0"}\n'
             '{"kind":"call","fn":"XMemAllocatePhysicalPages","seq":6,"frame":0,"pages":[80,96]}\n'
@@ -70,6 +69,54 @@ class ConvertTest(unittest.TestCase):
             "14 1 D3D12ConfigureVirtualMemoryX page_table_pages=2\n"
             "15 1 XMemGetWorkingSetStatistics\n",
         )
+
+    def test_record_without_fn_is_named_and_exits_1(self):
+        source = '{"seq":0,"frame":0}\n'
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.jsonl"
+            trace.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("xmem_trace_to_events.py")), str(trace)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "trace line 1: missing fn\n")
+
+    def test_record_without_fn_raises_from_convert(self):
+        with self.assertRaisesRegex(ValueError, r"^trace line 1: missing fn$"):
+            convert(io.StringIO('{"seq":0,"frame":0}\n'), io.StringIO())
+
+    def test_run_header_is_skipped_and_next_event_converts(self):
+        output = io.StringIO()
+        convert(
+            io.StringIO(
+                '{"schema":1,"layer":"x"}\n'
+                '{"fn":"XMemAlloc","seq":1,"frame":0}\n'
+            ),
+            output,
+        )
+        self.assertEqual(output.getvalue(), "1 0 XMemAlloc\n")
+
+    def test_run_header_needs_schema_and_layer(self):
+        for record in ('{"schema":1}', '{"layer":"x"}'):
+            with self.subTest(record=record):
+                with self.assertRaisesRegex(ValueError, r"^trace line 1: missing fn$"):
+                    convert(io.StringIO(record + "\n"), io.StringIO())
+
+    def test_unknown_fn_keeps_its_named_error(self):
+        with self.assertRaisesRegex(ValueError, r"^trace line 1: 'XMemBogus'$"):
+            convert(io.StringIO('{"fn":"XMemBogus","seq":0,"frame":0}\n'), io.StringIO())
+
+    def test_blank_lines_are_ignored(self):
+        output = io.StringIO()
+        convert(
+            io.StringIO('\n  \n{"fn":"XMemAlloc","seq":1,"frame":0}\n\n'),
+            output,
+        )
+        self.assertEqual(output.getvalue(), "1 0 XMemAlloc\n")
 
 
 if __name__ == "__main__":

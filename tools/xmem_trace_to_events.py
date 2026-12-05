@@ -88,6 +88,11 @@ def convert(source, output):
                 raise ValueError("expected a JSON object")
             if "fn" in record:
                 print(event(record), file=output)
+            elif "schema" in record and "layer" in record:
+                # Run header, as recognized by analyze_xmem_trace.py.
+                continue
+            else:
+                raise ValueError("missing fn")
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"trace line {line_number}: {error}") from error
 
