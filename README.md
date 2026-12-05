@@ -19,7 +19,7 @@ compiled ahead of time, instead of translating every D3D12 call per frame.
 <!-- progress:start -->
 ![Riptide Native progress](docs/status.svg)
 
-**1/7 milestones done** — 3 partial, 3 not started. PSOs: 60145; draws: 223; presents: 74; tests: not measured. Snapshot: 2026-12-04.
+**1/7 milestones done** — 3 partial, 3 not started. PSOs: 60676; draws: 370; presents: 123; tests: not measured. Snapshot: 2026-12-05.
 Details: N0: boot · real device and queues; N1: page model · budget conformance; N2: page-pool registration · overlap contract; N3: 53 PSOs · 3 containers rebuilt · storage read.
 <!-- progress:end -->
 
@@ -35,33 +35,33 @@ starts from zero at N0.
 <!-- dashboard:start -->
 ### Last 7 days (2026-11-27..2026-12-04)
 
-**Merged PRs: 242** · **Closed issues: 404**
+**Merged PRs: 261** · **Closed issues: 436**
 
 **Merged PRs**
-- [#705 fix(render): reject forced sampling with depth or stencil enabled](https://github.com/Nixitov/Riptide-Native/pull/705)
-- [#702 fix(tools): record run settings in repeated wall reports](https://github.com/Nixitov/Riptide-Native/pull/702)
-- [#692 docs(status): publish the run-142 counters (60145 PSOs, 223 draws, 74 presents)](https://github.com/Nixitov/Riptide-Native/pull/692)
-- [#699 fix(tools): require PSNR for non-exact capture reports](https://github.com/Nixitov/Riptide-Native/pull/699)
-- [#691 research(loader): specify CBV upload lifetime and refresh (#563)](https://github.com/Nixitov/Riptide-Native/pull/691)
-- [#689 feat(loader): select the XMem LowMemory profile and report usage (#578)](https://github.com/Nixitov/Riptide-Native/pull/689)
-- [#687 research(loader): table all console view-descriptor shapes (#558)](https://github.com/Nixitov/Riptide-Native/pull/687)
-- [#685 research(verify): census root-signature versions and kinds (#562)](https://github.com/Nixitov/Riptide-Native/pull/685)
-- [#683 fix(ci): retry the dashboard commit after concurrent merges (#681)](https://github.com/Nixitov/Riptide-Native/pull/683)
-- [#682 fix(tools): reject missing and duplicate memory-row options](https://github.com/Nixitov/Riptide-Native/pull/682)
-- _... and 232 more._
+- [#789 docs: backfill journal and NEXT for runs 139-144 (#751)](https://github.com/Nixitov/Riptide-Native/pull/789)
+- [#785 research(tools): scan every console slot call site (#750)](https://github.com/Nixitov/Riptide-Native/pull/785)
+- [#783 fix(tools): keep DEVICE runtime calls in CPP-THROW triage (#749)](https://github.com/Nixitov/Riptide-Native/pull/783)
+- [#782 test(verify): check graphics-stage PSV0 resources (#748)](https://github.com/Nixitov/Riptide-Native/pull/782)
+- [#781 fix(tools): skip the breakpoint dump in CPP-THROW triage (#749)](https://github.com/Nixitov/Riptide-Native/pull/781)
+- [#779 fix(tools): classify CPP-THROW and terminate separately (#749)](https://github.com/Nixitov/Riptide-Native/pull/779)
+- [#777 test(render): draw through a shader-visible descriptor table](https://github.com/Nixitov/Riptide-Native/pull/777)
+- [#733 test(render): bisect the run-224 depth-UAV rejection on a fresh device](https://github.com/Nixitov/Riptide-Native/pull/733)
+- [#731 research(render): probe DXBC version, size, and PSV0 mutations (#583)](https://github.com/Nixitov/Riptide-Native/pull/731)
+- [#728 fix(render): validate per-vertex PSO input step rates](https://github.com/Nixitov/Riptide-Native/pull/728)
+- _... and 251 more._
 
 **Closed issues**
-- [#697 fix(render): reject forced sampling with depth or stencil enabled](https://github.com/Nixitov/Riptide-Native/issues/697)
-- [#690 \[claim\] specify CBV upload lifetime and submit refresh (#563)](https://github.com/Nixitov/Riptide-Native/issues/690)
-- [#688 \[claim\] select and honour the XMem LowMemory profile (#578)](https://github.com/Nixitov/Riptide-Native/issues/688)
-- [#686 \[claim\] full console view-descriptor width/field table (#558)](https://github.com/Nixitov/Riptide-Native/issues/686)
-- [#701 \[claim\] Record repeat report working directory and timeout (#700)](https://github.com/Nixitov/Riptide-Native/issues/701)
-- [#700 fix(tools): record run settings in repeated wall reports](https://github.com/Nixitov/Riptide-Native/issues/700)
-- [#554 research: why the title's main returns at Game Init / Frame 0](https://github.com/Nixitov/Riptide-Native/issues/554)
-- [#696 \[claim\] Require PSNR for non-exact capture reports (#695)](https://github.com/Nixitov/Riptide-Native/issues/696)
-- [#695 fix(tools): require PSNR for non-exact capture reports](https://github.com/Nixitov/Riptide-Native/issues/695)
-- [#684 \[claim\] census pack root-signature versions (#562)](https://github.com/Nixitov/Riptide-Native/issues/684)
-- _... and 394 more._
+- [#784 \[claim\] console slot call-site scan (#750)](https://github.com/Nixitov/Riptide-Native/issues/784)
+- [#780 \[claim\] graphics-stage PSV0 resource checks (#748)](https://github.com/Nixitov/Riptide-Native/issues/780)
+- [#778 \[claim\] classify CPP-THROW separately in triage (#749)](https://github.com/Nixitov/Riptide-Native/issues/778)
+- [#749 fix(tools): classify title CPP-THROW/terminate separately from E_NOTIMPL](https://github.com/Nixitov/Riptide-Native/issues/749)
+- [#776 \[claim\] GPU draw through a shader-visible descriptor table (#757)](https://github.com/Nixitov/Riptide-Native/issues/776)
+- [#732 \[claim\] fresh-device bisect of the depth-UAV rejection (#448)](https://github.com/Nixitov/Riptide-Native/issues/732)
+- [#730 \[claim\] host DXBC/PSV0 mutation probe (#583)](https://github.com/Nixitov/Riptide-Native/issues/730)
+- [#575 chore(ci): gate rustdoc with cargo doc --workspace --no-deps](https://github.com/Nixitov/Riptide-Native/issues/575)
+- [#566 test(tools): enforce the evidence metadata contract on changed entries only](https://github.com/Nixitov/Riptide-Native/issues/566)
+- [#589 fix(loader): validate title array counts before HLE slicing](https://github.com/Nixitov/Riptide-Native/issues/589)
+- _... and 426 more._
 <!-- dashboard:end -->
 
 ## The pipeline

@@ -165,6 +165,18 @@ const IID_ID3D12_RESOURCE: Guid = Guid {
     data3: 0x4059,
     data4: [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
 };
+const IID_ID3D12_ROOT_SIGNATURE: Guid = Guid {
+    data1: 0xc54a_6b66,
+    data2: 0x72df,
+    data3: 0x4ee8,
+    data4: [0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14],
+};
+const IID_ID3D12_PIPELINE_STATE: Guid = Guid {
+    data1: 0x765a_30f3,
+    data2: 0xf624,
+    data3: 0x4c6f,
+    data4: [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45],
+};
 const IID_ID3D12_QUERY_HEAP: Guid = Guid {
     data1: 0x0d96_58ae,
     data2: 0xed45,
@@ -452,6 +464,18 @@ pub fn dump_behavior() {
     let (twins, missing, uavs, syncs) = depth_twin_counters();
     eprintln!(
         "BEHAVIOR depth_twins={twins} depth_twin_missing={missing} depth_twin_uavs={uavs} depth_twin_syncs={syncs}"
+    );
+    eprintln!(
+        "BEHAVIOR plane_passes={} plane_pass_skipped={}",
+        PLANE_PASSES.load(Ordering::Relaxed),
+        PLANE_PASS_SKIPPED.load(Ordering::Relaxed)
+    );
+    eprintln!(
+        "BEHAVIOR twin_views registered={} lookups={} hits={} zero_list={}",
+        TWIN_VIEWS_REGISTERED.load(Ordering::Relaxed),
+        TWIN_VIEW_LOOKUPS.load(Ordering::Relaxed),
+        TWIN_VIEW_HITS.load(Ordering::Relaxed),
+        TWIN_VIEW_ZERO_LIST.load(Ordering::Relaxed)
     );
     eprintln!(
         "BEHAVIOR vtable device={:p} heap={:p} resource={:p} list={:p} queue={:p} fence={:p} allocator={:p}",
@@ -1616,6 +1640,21 @@ extern "system" fn create_committed_resource(
         requested.flags,
         describe_caller()
     );
+    if std::env::var_os("RIPTIDE_CONTENT_TRACE").is_some() {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 256 {
+            eprintln!(
+                "CONTENT resource n={n} dim={} width={} height={} format={} flags={:#x} at_present={}",
+                requested.dimension,
+                requested.width,
+                requested.height,
+                requested.format,
+                requested.flags,
+                presents()
+            );
+        }
+    }
     oracle_after_call(device.host, "Device.CreateCommittedResource");
     if hr < 0 || host_resource.is_null() {
         eprintln!(
@@ -1784,7 +1823,8 @@ fn root_table_ranges() -> &'static Mutex<HashMap<usize, Vec<u32>>> {
 
 /// Sum the descriptor counts of each table parameter in a root signature, so
 /// the bind-time mirror knows the bound range. Indexed by root parameter.
-fn table_range_counts(desc: &HostRootSignatureDesc) -> Vec<u32> {
+fn table_range_counts(desc: &HostRootSignatureDesc, object: usize) -> Vec<u32> {
+    let dump = std::env::var_os("RIPTIDE_DUMP_ROOT_RANGES").is_some();
     let mut counts = Vec::with_capacity(desc.num_parameters as usize);
     for index in 0..desc.num_parameters as usize {
         // SAFETY: the deserializer's parameter array has num_parameters entries.
@@ -1799,12 +1839,28 @@ fn table_range_counts(desc: &HostRootSignatureDesc) -> Vec<u32> {
                 // SAFETY: the table points at `ranges` 20-byte ranges.
                 let entry = unsafe { std::slice::from_raw_parts(pointer.add(range * 5), 5) };
                 let count = entry[1];
+                if dump {
+                    eprintln!(
+                        "ROOT-RANGE param={index} kind={} ranges={ranges} range={range} type={} count={} base_register={} space={} table_offset={}",
+                        parameter.kind, entry[0], entry[1], entry[2], entry[3], entry[4]
+                    );
+                }
                 total = if count == u32::MAX {
                     u32::MAX
                 } else {
                     total.saturating_add(count)
                 };
             }
+            if dump && ranges == 0 {
+                eprintln!(
+                    "ROOT-RANGE object={object:#x} param={index} kind=0 ranges=0 (empty table)"
+                );
+            }
+        } else if dump {
+            eprintln!(
+                "ROOT-RANGE object={object:#x} param={index} kind={} (not a table) visibility={}",
+                parameter.kind, parameter.visibility
+            );
         }
         counts.push(total);
     }
@@ -1866,7 +1922,7 @@ fn record_root_table_ranges(blob: *const c_void, blob_size: usize, object: usize
             let desc = unsafe { get(deserializer) };
             if !desc.is_null() {
                 // SAFETY: the deserializer owns a live description.
-                counts = Some(table_range_counts(unsafe { &*desc }));
+                counts = Some(table_range_counts(unsafe { &*desc }, object));
             }
             // SAFETY: the deserializer we created.
             unsafe { host_release(deserializer) };
@@ -1894,9 +1950,10 @@ fn record_root_table_ranges(blob: *const c_void, blob_size: usize, object: usize
             let desc = unsafe { get(deserializer) };
             if !desc.is_null() {
                 // SAFETY: Version (u32) + padding, then the 1.0/1.1 description.
-                counts = Some(table_range_counts(unsafe {
-                    &*(desc.add(8) as *const HostRootSignatureDesc)
-                }));
+                counts = Some(table_range_counts(
+                    unsafe { &*(desc.add(8) as *const HostRootSignatureDesc) },
+                    object,
+                ));
             }
             // SAFETY: the deserializer we created.
             unsafe { host_release(deserializer) };
@@ -2451,6 +2508,34 @@ impl PipelineDevice for HostPipelineDevice {
             code: bytes.map_or(std::ptr::null(), |bytes| bytes.as_ptr().cast()),
             size: bytes.map_or(0, <[u8]>::len),
         };
+        if std::env::var_os("RIPTIDE_INPUT_FORMATS").is_some() {
+            type FormatKey = (String, u32, u32, u32, u32);
+            static SEEN: Mutex<Option<HashSet<FormatKey>>> = Mutex::new(None);
+            let mut seen = SEEN.lock().unwrap_or_else(|error| error.into_inner());
+            let seen = seen.get_or_insert_with(HashSet::new);
+            let vs_len = desc.vs.map_or(0, <[u8]>::len);
+            for element in desc.input_layout {
+                let key = (
+                    element.semantic_name.to_string_lossy().into_owned(),
+                    element.semantic_index,
+                    element.format.0,
+                    element.aligned_byte_offset,
+                    element.input_slot,
+                );
+                if seen.insert(key) {
+                    eprintln!(
+                        "INPUT-FORMAT vs={vs_len} sem={} idx={} fmt={} off={} slot={} class={} step={}",
+                        element.semantic_name.to_string_lossy(),
+                        element.semantic_index,
+                        element.format.0,
+                        element.aligned_byte_offset,
+                        element.input_slot,
+                        element.input_slot_class,
+                        element.instance_data_step_rate
+                    );
+                }
+            }
+        }
         if let Some(ms) = desc.ms {
             // A mesh pipeline has no VS slot; the host can only take it as a
             // pipeline-state stream (D3D12_GRAPHICS_PIPELINE_STATE_DESC has no
@@ -2537,7 +2622,11 @@ impl PipelineDevice for HostPipelineDevice {
                 instance_data_step_rate: element.instance_data_step_rate,
             })
             .collect();
-        let host_desc = HostGraphicsPipelineDesc {
+        let scene_opaque = std::env::var("RIPTIDE_SCENE_OPAQUE")
+            .ok()
+            .and_then(|want| want.parse::<usize>().ok())
+            .is_some_and(|want| desc.vs.map_or(0, <[u8]>::len) == want);
+        let mut host_desc = HostGraphicsPipelineDesc {
             root_signature: *desc.root_signature,
             vs: bytecode(desc.vs),
             ps: bytecode(desc.ps),
@@ -2577,6 +2666,20 @@ impl PipelineDevice for HostPipelineDevice {
             },
             flags: desc.flags,
         };
+        if scene_opaque {
+            // Diagnostic: replace the matching VS's blend with a plain write so
+            // the pass's colour is visible even when its PS alpha is zero.
+            host_desc.blend.alpha_to_coverage_enable = 0;
+            host_desc.blend.independent_blend_enable = 0;
+            for target in host_desc.blend.render_target.iter_mut() {
+                target.blend_enable = 0;
+            }
+            eprintln!(
+                "SCENE-OPAQUE vs={} ps={}",
+                desc.vs.map_or(0, <[u8]>::len),
+                desc.ps.map_or(0, <[u8]>::len)
+            );
+        }
         let call = unsafe {
             host_method::<HostCreateGraphicsPipelineState>(
                 self.host,
@@ -2668,7 +2771,185 @@ struct CachedGraphics {
 
 static LAST_GRAPHICS: OnceLock<Mutex<Option<CachedGraphics>>> = OnceLock::new();
 
+/// Diagnostic (env-gated by `RIPTIDE_PIPE_CENSUS`, off by default): one count
+/// per pipeline-creation call that returned `E_NOTIMPL`, keyed by method,
+/// stage, shader hash and subobject count. `tick` prints the totals per method
+/// and stage at the census snapshots, so the last tick before the kill is the
+/// run's census. Measurement only: no return value or code path changes.
+pub(crate) mod pipe_census {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+
+    use riptide_shader::HwStage;
+
+    pub fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("RIPTIDE_PIPE_CENSUS").is_some())
+    }
+
+    struct Record {
+        count: u64,
+        caller: String,
+    }
+
+    fn records() -> &'static Mutex<BTreeMap<String, Record>> {
+        static RECORDS: OnceLock<Mutex<BTreeMap<String, Record>>> = OnceLock::new();
+        RECORDS.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    /// The pipeline variant named by the call: method, stage, shader hashes and
+    /// the descriptor's subobject (pair) count. Same key = same refused
+    /// pipeline; the count is how often the title asks for it.
+    pub fn key(method: &str, stage: &str, shader: &str, pairs: usize) -> String {
+        format!("{method}|{stage}|{shader}|pairs={pairs}")
+    }
+
+    pub fn label(stage: HwStage) -> &'static str {
+        match stage {
+            HwStage::Vs => "Vs",
+            HwStage::Ps => "Ps",
+            HwStage::Cs => "Cs",
+            HwStage::Ms => "Ms",
+            HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs => "other",
+        }
+    }
+
+    /// Count one refused call. `caller` is only evaluated the first time the
+    /// key is seen, so a hot refusal does not resolve the title address twice.
+    pub fn note(key: String, caller: impl FnOnce() -> String) {
+        if !enabled() {
+            return;
+        }
+        let mut map = records().lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(record) = map.get_mut(&key) {
+            record.count += 1;
+            return;
+        }
+        let from = caller();
+        map.insert(
+            key.clone(),
+            Record {
+                count: 1,
+                caller: from.clone(),
+            },
+        );
+        if map.len() <= 64 {
+            eprintln!("PIPE-CENSUS new key={key} caller={from}");
+        }
+    }
+
+    pub fn tick(at: &str) {
+        if !enabled() {
+            return;
+        }
+        let map = records().lock().unwrap_or_else(|error| error.into_inner());
+        if map.is_empty() {
+            eprintln!("PIPE-CENSUS tick={at} calls=0");
+            return;
+        }
+        let mut per: BTreeMap<&str, (u64, usize, BTreeMap<&str, u64>)> = BTreeMap::new();
+        for (key, record) in map.iter() {
+            let mut parts = key.split('|');
+            let method = parts.next().unwrap_or("?");
+            let stage = parts.next().unwrap_or("?");
+            let entry = per.entry(method).or_insert_with(|| (0, 0, BTreeMap::new()));
+            entry.0 += record.count;
+            entry.1 += 1;
+            *entry.2.entry(stage).or_insert(0) += record.count;
+        }
+        let text: Vec<String> = per
+            .iter()
+            .map(|(method, (calls, variants, stages))| {
+                let stages: Vec<String> = stages
+                    .iter()
+                    .map(|(stage, count)| format!("{stage}={count}"))
+                    .collect();
+                format!(
+                    "{method} calls={calls} variants={variants} stages={{{}}}",
+                    stages.join(", ")
+                )
+            })
+            .collect();
+        let mut top: Vec<(&String, &Record)> = map.iter().collect();
+        top.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.0.cmp(b.0)));
+        for (key, record) in top.iter().take(12) {
+            eprintln!(
+                "PIPE-CENSUS variant {key} count={} caller={}",
+                record.count, record.caller
+            );
+        }
+        if let Some(path) = std::env::var_os("RIPTIDE_PIPE_CENSUS_OUT") {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::File::create(&path) {
+                for (key, record) in map.iter() {
+                    let _ = writeln!(file, "{key}\t{}\t{}", record.count, record.caller);
+                }
+            }
+        }
+        eprintln!("PIPE-CENSUS tick={at} {}", text.join(" "));
+    }
+}
+
+/// Characterise one refused `CreateGraphicsPipelineStateX` call: stage from
+/// which of the reference's VS/PS pairs is readable, the pair hashes and the
+/// descriptor's seven subobjects. Diagnostic only; never changes the return.
+fn note_graphics57_census(desc: *const c_void) {
+    if !pipe_census::enabled() {
+        return;
+    }
+    let pairs = 7usize;
+    let mut stage = "unknown";
+    let mut shader = "unreadable".to_string();
+    if desc_readable(desc as usize, 14 * 8) {
+        // SAFETY: checked readable; the description is the root signature word
+        // plus seven (address, length) pairs.
+        let words = unsafe { std::slice::from_raw_parts(desc as *const u64, 14) };
+        let pair = |index: usize| -> Option<&[u8]> {
+            let at = words[1 + 2 * index] as usize;
+            let len = words[2 + 2 * index] as usize;
+            if at > 0x10000 && len > 0 && len <= 1 << 20 && desc_readable(at, len) {
+                // SAFETY: checked readable inside the title's memory.
+                Some(unsafe { std::slice::from_raw_parts(at as *const u8, len) })
+            } else {
+                None
+            }
+        };
+        let hash = |bytes: &[u8]| blake3::hash(bytes).to_hex()[..16].to_string();
+        match (pair(2), pair(4)) {
+            (Some(vs), Some(ps)) => {
+                stage = "Vs+Ps";
+                shader = format!("vs={},ps={}", hash(vs), hash(ps));
+            }
+            (Some(vs), None) => {
+                stage = "Vs";
+                shader = format!("vs={}", hash(vs));
+            }
+            (None, Some(ps)) => {
+                stage = "Ps";
+                shader = format!("ps={}", hash(ps));
+            }
+            (None, None) => {}
+        }
+    }
+    let key = pipe_census::key("graphics57", stage, &shader, pairs);
+    pipe_census::note(key, describe_caller);
+}
+
 extern "system" fn create_graphics_pipeline_state_x(
+    this: *mut DeviceObject,
+    desc: *const c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> i32 {
+    let followed = note_slot67_followed("graphics57");
+    let hr = create_graphics_pipeline_state_x_inner(this, desc, iid, out);
+    if let Some(call) = followed {
+        eprintln!("D3D12-PSO FOLLOW-RESULT slot67={call} method=graphics57 hr={hr:#x}");
+    }
+    hr
+}
+
+fn create_graphics_pipeline_state_x_inner(
     this: *mut DeviceObject,
     desc: *const c_void,
     _iid: *const Guid,
@@ -2686,6 +2967,9 @@ extern "system" fn create_graphics_pipeline_state_x(
     let call = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if let Some(folder) = std::env::var_os("RIPTIDE_PSO57_DUMP") {
         dump_pso57(std::path::Path::new(&folder), call, desc);
+    }
+    if let Ok(folder) = std::env::var("RIPTIDE_PSO57_UNIQUE_DUMP") {
+        dump_pso57_unique(std::path::Path::new(&folder), desc);
     }
     let host = if this.is_null() {
         0
@@ -2708,6 +2992,9 @@ extern "system" fn create_graphics_pipeline_state_x(
             }
         };
         if let (Some(vs_code), Some(ps_code)) = (pair(2), pair(4)) {
+            if std::env::var_os("RIPTIDE_PSO57_DISTINCT").is_some() {
+                probe_pso57_distinct(vs_code, ps_code, call);
+            }
             let cache = LAST_GRAPHICS.get_or_init(|| Mutex::new(None));
             let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(cached) = guard.as_ref()
@@ -2735,6 +3022,25 @@ extern "system" fn create_graphics_pipeline_state_x(
                     );
                     return S_OK;
                 }
+                // Diagnostic only (env-gated, off by default): the cached host
+                // PSO is a real registered graphics pipeline on this device, but
+                // its shader code is not the slot-57 code. Returning it anyway
+                // tests whether the title issues these UI draws when the
+                // creation succeeds at all, without fabricating a PSO.
+                if std::env::var_os("RIPTIDE_PSO57_REUSE_ANY").is_some() {
+                    // SAFETY: the caller's out pointer is non-null and writable.
+                    unsafe { *out = cached.object as *mut c_void };
+                    static REUSE: AtomicU64 = AtomicU64::new(0);
+                    let count = REUSE.fetch_add(1, Ordering::Relaxed) + 1;
+                    eprintln!(
+                        "D3D12-PSO graphics slot57 reuse-any count={count} object={:#x} root={:#x} vs={} ps={}",
+                        cached.object,
+                        cached.root,
+                        vs_code.len(),
+                        ps_code.len()
+                    );
+                    return S_OK;
+                }
                 if call <= 8 {
                     eprintln!(
                         "D3D12-PSO graphics slot57 no match vs={vs_match} ps={ps_match} vs_code={} ps_code={}",
@@ -2747,12 +3053,129 @@ extern "system" fn create_graphics_pipeline_state_x(
             }
         }
     }
+    note_graphics57_census(desc);
     note_missing_hr("Device.CreateGraphicsPipelineStateX", E_NOTIMPL);
     E_NOTIMPL
 }
 
+/// Diagnostic: count the distinct (VS, PS) code pairs the title passes to
+/// `CreateGraphicsPipelineStateX`. If the set stays bounded the slot-57 corpus
+/// can be assembled offline; if it grows without bound that path is not
+/// feasible and the gate is elsewhere.
+fn probe_pso57_distinct(vs: &[u8], ps: &[u8], call: u64) {
+    use std::collections::HashSet;
+    static SEEN: OnceLock<Mutex<(HashSet<u64>, u64)>> = OnceLock::new();
+    let slot = SEEN.get_or_init(|| Mutex::new((HashSet::new(), 0)));
+    let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(vs);
+    hasher.update(ps);
+    let digest = hasher.finalize();
+    let key = u64::from_le_bytes(
+        digest.as_bytes()[0..8]
+            .try_into()
+            .expect("eight digest bytes"),
+    );
+    let (set, total) = &mut *guard;
+    *total += 1;
+    if set.insert(key) {
+        let unique = set.len();
+        if unique <= 8 || unique % 100 == 0 {
+            eprintln!(
+                "D3D12-PSO slot57 distinct unique={unique} total={total} call={call} vs={} ps={}",
+                vs.len(),
+                ps.len()
+            );
+        }
+    }
+}
+
+/// One slot-57 unique record: u32 pair count, one u64 length per pair, then
+/// the pair bytes. Offline-only framing for the captured six-packet form.
+fn slot57_record(pairs: &[&[u8]]) -> Vec<u8> {
+    let mut record =
+        Vec::with_capacity(4 + 8 * pairs.len() + pairs.iter().map(|p| p.len()).sum::<usize>());
+    record.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+    for pair in pairs {
+        record.extend_from_slice(&(pair.len() as u64).to_le_bytes());
+    }
+    for pair in pairs {
+        record.extend_from_slice(pair);
+    }
+    record
+}
+
+/// Bounded unique dump of the slot-57 six-packet records
+/// (`RIPTIDE_PSO57_UNIQUE_DUMP`, off by default): the first sight of a record
+/// writes it once as `<hash>.rec`, never one per pipeline.
+fn dump_pso57_unique(folder: &std::path::Path, desc: *const c_void) {
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicU64;
+
+    const MAX_RECORDS: usize = 50_000;
+    static SEEN: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+    if !desc_readable(desc as usize, 14 * 8) {
+        return;
+    }
+    // SAFETY: checked readable; the root word plus the six real pairs.
+    let words = unsafe { std::slice::from_raw_parts(desc as *const u64, 14) };
+    let mut pairs: Vec<&[u8]> = Vec::with_capacity(6);
+    for index in 0..6 {
+        let at = words[1 + 2 * index] as usize;
+        let len = words[2 + 2 * index] as usize;
+        if at > 0x10000 && len > 0 && len <= 1 << 20 && desc_readable(at, len) {
+            // SAFETY: checked readable inside the title's memory.
+            pairs.push(unsafe { std::slice::from_raw_parts(at as *const u8, len) });
+        } else {
+            pairs.push(&[]);
+        }
+    }
+    let mut hasher = blake3::Hasher::new();
+    for pair in &pairs {
+        hasher.update(&(pair.len() as u64).to_le_bytes());
+        hasher.update(pair);
+    }
+    let key = u64::from_le_bytes(
+        hasher.finalize().as_bytes()[0..8]
+            .try_into()
+            .expect("eight digest bytes"),
+    );
+    {
+        let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut seen = seen.lock().unwrap_or_else(|error| error.into_inner());
+        if !seen.insert(key) {
+            return;
+        }
+        if seen.len() > MAX_RECORDS {
+            if seen.len() == MAX_RECORDS + 1 {
+                eprintln!("PSO57-UNIQUE limit reached at {MAX_RECORDS} records");
+            }
+            return;
+        }
+    }
+    let _ = std::fs::create_dir_all(folder);
+    if std::fs::write(
+        folder.join(format!("{key:016x}.rec")),
+        slot57_record(&pairs),
+    )
+    .is_ok()
+    {
+        WRITTEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn dump_pso57(folder: &std::path::Path, call: u64, desc: *const c_void) {
-    if call > 48 || !desc_readable(desc as usize, 128) {
+    let from: u64 = std::env::var("RIPTIDE_PSO57_DUMP_FROM")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1);
+    let max: u64 = std::env::var("RIPTIDE_PSO57_DUMP_MAX")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(48);
+    if call < from || call > max || !desc_readable(desc as usize, 128) {
         return;
     }
     let _ = std::fs::create_dir_all(folder);
@@ -2782,6 +3205,319 @@ fn dump_pso57(folder: &std::path::Path, call: u64, desc: *const c_void) {
     }
 }
 
+/// Read a console pipeline description: the root signature word, then up to
+/// `max_pairs` `{address, length}` pairs. Every word is guarded, so a short or
+/// unreadable description ends the list instead of faulting.
+fn console_pipeline_pairs(desc: usize, max_pairs: usize) -> (u64, Vec<(usize, usize)>) {
+    let word = |index: usize| -> Option<u64> {
+        let at = desc.checked_add(index.checked_mul(8)?)?;
+        if !desc_readable(at, 8) {
+            return None;
+        }
+        // SAFETY: desc_readable checked the word.
+        Some(unsafe { *(at as *const u64) })
+    };
+    let root = word(0).unwrap_or(0);
+    let mut pairs = Vec::new();
+    for index in 0..max_pairs {
+        let (Some(address), Some(length)) = (word(1 + 2 * index), word(2 + 2 * index)) else {
+            break;
+        };
+        let address = address as usize;
+        let length = length as usize;
+        if address <= 0x10000 || length == 0 || length > 1 << 20 {
+            break;
+        }
+        pairs.push((address, length));
+    }
+    (root, pairs)
+}
+
+/// Rebuild the `FSPX`/`ACCC` container the offline `riptide-shader-fspx` tool
+/// writes from the same four slot-67 packets. The bytes must match the offline
+/// pack entry exactly: the pack key hashes the container.
+fn slot67_container(pairs: &[(usize, usize)]) -> Option<Vec<u8>> {
+    if pairs.len() < 4 {
+        return None;
+    }
+    let mut slices: Vec<Vec<u8>> = Vec::with_capacity(4);
+    for &(at, len) in pairs.iter().take(4) {
+        if len == 0 || !desc_readable(at, len) {
+            return None;
+        }
+        // SAFETY: desc_readable checked the title's packet bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec();
+        slices.push(bytes);
+    }
+    let kinds = [0u32, 1, 6, 7];
+    let base = 0x10 + 16 * slices.len();
+    let total = base + slices.iter().map(Vec::len).sum::<usize>();
+    let mut fspx = Vec::with_capacity(total);
+    fspx.extend_from_slice(b"FSPX");
+    fspx.extend_from_slice(&1u32.to_le_bytes());
+    fspx.extend_from_slice(&(slices.len() as u32).to_le_bytes());
+    fspx.extend_from_slice(&(total as u32).to_le_bytes());
+    let mut offset = base;
+    for (kind, slice) in kinds.iter().zip(&slices) {
+        fspx.extend_from_slice(&kind.to_le_bytes());
+        fspx.extend_from_slice(&(offset as u32).to_le_bytes());
+        fspx.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+        fspx.extend_from_slice(&0u32.to_le_bytes());
+        offset += slice.len();
+    }
+    for slice in &slices {
+        fspx.extend_from_slice(slice);
+    }
+    // One `ACCC` part, the same layout the offline tool writes (a zero digest
+    // is accepted by the pack builder and the runtime decoder).
+    let table = 0x20 + 4;
+    let total = table + 8 + fspx.len();
+    let mut container = Vec::with_capacity(total);
+    container.extend_from_slice(b"DXBC");
+    container.extend_from_slice(&[0; 16]);
+    container.extend_from_slice(&1u16.to_le_bytes());
+    container.extend_from_slice(&0u16.to_le_bytes());
+    container.extend_from_slice(&(total as u32).to_le_bytes());
+    container.extend_from_slice(&1u32.to_le_bytes());
+    container.extend_from_slice(&(table as u32).to_le_bytes());
+    container.extend_from_slice(b"ACCC");
+    container.extend_from_slice(&(fspx.len() as u32).to_le_bytes());
+    container.extend_from_slice(&fspx);
+    Some(container)
+}
+
+thread_local! {
+    /// `RIPTIDE_FOLLOW_SLOT67` diagnostic: the last slot-67 creation this
+    /// thread refused, for the reference's "followed by a written method" shape.
+    static SLOT67_REFUSED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn slot67_follow_enabled() -> bool {
+    std::env::var_os("RIPTIDE_FOLLOW_SLOT67").is_some()
+}
+
+fn note_slot67_refused(call: u64) {
+    if !slot67_follow_enabled() {
+        return;
+    }
+    SLOT67_REFUSED.with(|slot| {
+        if let Some(previous) = slot.replace(Some(call)) {
+            eprintln!(
+                "D3D12-PSO FOLLOW none slot67={previous} next_slot67={call} thread={:?}",
+                std::thread::current().id()
+            );
+        }
+    });
+}
+
+fn note_slot67_followed(method: &'static str) -> Option<u64> {
+    if !slot67_follow_enabled() {
+        return None;
+    }
+    SLOT67_REFUSED.with(|slot| {
+        let call = slot.replace(None);
+        if let Some(call) = call {
+            eprintln!(
+                "D3D12-PSO FOLLOW slot67={call} method={method} thread={:?}",
+                std::thread::current().id()
+            );
+        }
+        call
+    })
+}
+
+/// Console device slot 67 (`0x218`): a console pipeline description of the
+/// same class as slot 57: the root signature word, then `{address, length}`
+/// pairs. The title's payload is the console GPU register state plus shader
+/// machine code and metadata, not the subobject stream slot 86 takes. The pack
+/// is keyed by DXBC containers, so console machine code has no pack key; name
+/// the refusal instead of reading the root signature as a stream size.
+extern "system" fn create_console_pipeline(
+    this: *mut DeviceObject,
+    desc: *const c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: checked non-null.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    if desc.is_null() || out.is_null() || !desc_readable(desc as usize, 8) {
+        note_missing_hr("Device.ConsolePipeline", E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let (root, pairs) = console_pipeline_pairs(desc as usize, 4);
+    // `RIPTIDE_PSO67_DUMP=<folder>`: the first eight records as the title
+    // gave them (outside the repository: the title's bytes). The root
+    // signature blob is written when `RIPTIDE_ROOT_SIG_DUMP` kept it.
+    if let Ok(folder) = std::env::var("RIPTIDE_PSO67_DUMP")
+        && call <= 8
+    {
+        let dir = std::path::Path::new(&folder);
+        let _ = std::fs::create_dir_all(dir);
+        if desc_readable(desc as usize, 0x60) {
+            // SAFETY: checked readable.
+            let bytes = unsafe { std::slice::from_raw_parts(desc as *const u8, 0x60) };
+            let _ = std::fs::write(dir.join(format!("{call:02}-desc.bin")), bytes);
+        }
+        let word = |index: usize| -> u64 {
+            let at = (desc as usize).wrapping_add(index * 8);
+            if desc_readable(at, 8) {
+                // SAFETY: checked readable.
+                unsafe { *(at as *const u64) }
+            } else {
+                0
+            }
+        };
+        let words: Vec<u64> = (0..12).map(word).collect();
+        let _ = std::fs::write(
+            dir.join(format!("{call:02}-words.txt")),
+            format!("{words:016x?}\nroot={root:#x}\n"),
+        );
+        for (index, &(at, len)) in pairs.iter().enumerate() {
+            if desc_readable(at, len) {
+                // SAFETY: checked readable.
+                let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+                let _ = std::fs::write(dir.join(format!("{call:02}-pair{index}.bin")), bytes);
+            }
+        }
+        if let Some(blob) = root_signature_blobs()
+            .lock()
+            .ok()
+            .and_then(|blobs| blobs.get(&(root as usize)).cloned())
+        {
+            let _ = std::fs::write(dir.join(format!("{call:02}-root.bin")), blob);
+        }
+    }
+    let mut shader = String::new();
+    let mut shader_hash = "unreadable".to_string();
+    let mut dxbc = false;
+    if let Some(&(address, length)) = pairs.get(2)
+        && length >= 4
+        && desc_readable(address, 4)
+    {
+        // SAFETY: checked readable.
+        let magic = unsafe { std::ptr::read_unaligned(address as *const [u8; 4]) };
+        dxbc = &magic == b"DXBC";
+        let hash = if desc_readable(address, length) {
+            // SAFETY: checked readable.
+            let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, length) };
+            blake3::hash(bytes).to_hex()[..16].to_string()
+        } else {
+            "unreadable".to_string()
+        };
+        shader_hash = hash.clone();
+        shader = format!(
+            " shader={address:#x} bytes={length} magic={:02x?} dxbc={dxbc} blake3={hash}",
+            magic
+        );
+    }
+    if call <= 8 || std::env::var_os("RIPTIDE_PSO67_LOG").is_some() {
+        let sizes: Vec<usize> = pairs.iter().map(|(_, length)| *length).collect();
+        eprintln!(
+            "D3D12-PSO slot67 call #{call} root={root:#x} pairs={} sizes={sizes:?}{shader} from={}",
+            pairs.len(),
+            describe_caller()
+        );
+    }
+    let container = slot67_container(&pairs);
+    if !dxbc && let Some(container) = container.as_deref() {
+        match crate::hle::native_pack::translated(container, 1, 0) {
+            Ok(host_shader) => {
+                let host = if this.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    // SAFETY: checked non-null; the device lives for the call.
+                    unsafe { (*this).host }
+                };
+                if !host.is_null() {
+                    match crate::hle::native_bind::create_root_signature(host, &host_shader) {
+                        Some(translated_root) => {
+                            let mut device = HostPipelineDevice { host, iid };
+                            let pipeline = ComputePipelineDesc {
+                                root_signature: &translated_root,
+                                cs: &host_shader.dxil,
+                                node_mask: 1,
+                                flags: 0,
+                            };
+                            match device.create_compute_pipeline(&pipeline) {
+                                Ok(object) => {
+                                    // SAFETY: the caller's out pointer is writable.
+                                    unsafe { *out = object };
+                                    let dxil = host_shader.dxil.len();
+                                    crate::hle::native_bind::register_pso(
+                                        object,
+                                        host_shader,
+                                        None,
+                                        None,
+                                        translated_root,
+                                        0,
+                                        0,
+                                        false,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        false,
+                                        false,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        false,
+                                        false,
+                                        Vec::new(),
+                                        [0; 32],
+                                    );
+                                    eprintln!(
+                                        "NATIVE-PSO registered slot67={call} pso={object:p} root={translated_root:p} dxil={dxil}"
+                                    );
+                                    return S_OK;
+                                }
+                                Err(error) => eprintln!(
+                                    "D3D12-PSO slot67 host create failed slot67={call} hr={:#x}",
+                                    error.0 as u32
+                                ),
+                            }
+                        }
+                        None => eprintln!("D3D12-PSO slot67 root signature failed slot67={call}"),
+                    }
+                }
+            }
+            Err(error) => eprintln!("D3D12-PSO slot67 is not in the pack: {error}"),
+        }
+    }
+    if pipe_census::enabled() {
+        let stage = container
+            .as_deref()
+            .and_then(crate::hle::native_pack::stage_of)
+            .map(pipe_census::label)
+            .unwrap_or(if dxbc { "Dxbc" } else { "unknown" });
+        let shader = format!("blake3:{shader_hash}");
+        let key = pipe_census::key("console67", stage, &shader, pairs.len());
+        pipe_census::note(key, describe_caller);
+    }
+    if dxbc {
+        note_missing_hr(
+            "Device.ConsolePipeline DXBC shader but the console state is not decoded",
+            E_NOTIMPL,
+        );
+    } else {
+        note_missing_hr(
+            "Device.ConsolePipeline console machine code (native translator required)",
+            E_NOTIMPL,
+        );
+    }
+    note_slot67_refused(call);
+    E_NOTIMPL
+}
+
 /// Console device slot 86 (`0x2b0`): the written pipeline stream. The title
 /// passes `StreamDesc { size, stream }`; the stream is the reference's
 /// subobject format (kinds 8/10/11/12/15 ...). Build the host graphics PSO
@@ -2789,6 +3525,20 @@ fn dump_pso57(folder: &std::path::Path, call: u64, desc: *const c_void) {
 /// name instead of returning a placeholder pipeline. Dump the stream under
 /// `RIPTIDE_PSO86_DUMP`.
 extern "system" fn create_stream(
+    this: *mut DeviceObject,
+    desc: *const c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> i32 {
+    let followed = note_slot67_followed("stream86");
+    let hr = create_stream_inner(this, desc, iid, out);
+    if let Some(call) = followed {
+        eprintln!("D3D12-PSO FOLLOW-RESULT slot67={call} method=stream86 hr={hr:#x}");
+    }
+    hr
+}
+
+fn create_stream_inner(
     this: *mut DeviceObject,
     desc: *const c_void,
     iid: *const Guid,
@@ -3185,6 +3935,29 @@ fn stream_pipeline(
             );
         }
     }
+    // A targeted dump of the scene VS (host DXIL 5441): its console container
+    // and translated DXIL, so the console's input component can be read offline.
+    if let Ok(dir) = std::env::var("RIPTIDE_SCENE_VS_CONTAINER")
+        && first.dxil.len() == 5441
+    {
+        static SCENE_DUMPED: AtomicBool = AtomicBool::new(false);
+        if !SCENE_DUMPED.swap(true, Ordering::Relaxed) {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(
+                std::path::Path::new(&dir).join("scene-vs-container.bin"),
+                first_container,
+            );
+            let _ = std::fs::write(
+                std::path::Path::new(&dir).join("scene-vs.dxil"),
+                &first.dxil,
+            );
+            eprintln!(
+                "SCENE-VS-CONTAINER container={} dxil={}",
+                first_container.len(),
+                first.dxil.len()
+            );
+        }
+    }
     // A depth-only pass (shadow/depth prepass) has no pixel shader.
     let ps = match ps_container {
         Some(bytes) => match crate::hle::shader::prepare_with_state(bytes, 0, 0) {
@@ -3274,6 +4047,8 @@ fn stream_pipeline(
                 blend.render_target[0].blend_op_alpha,
                 blend.alpha_to_coverage_enable,
                 depth.depth_enable,
+                depth.depth_write_mask,
+                depth.depth_func,
                 topology as u32,
                 rasterizer.fill_mode,
                 rasterizer.cull_mode,
@@ -3591,6 +4366,22 @@ extern "system" fn create_compute_pipeline_state_x(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> i32 {
+    let followed = note_slot67_followed("compute62");
+    let hr = create_compute_pipeline_state_x_inner(this, desc, extensions, extended, iid, out);
+    if let Some(call) = followed {
+        eprintln!("D3D12-PSO FOLLOW-RESULT slot67={call} method=compute62 hr={hr:#x}");
+    }
+    hr
+}
+
+fn create_compute_pipeline_state_x_inner(
+    this: *mut DeviceObject,
+    desc: *const c_void,
+    extensions: u32,
+    extended: *const c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> i32 {
     // SAFETY: the title passes its live device object.
     let host = unsafe { (*this).host };
     if host.is_null() || desc.is_null() || out.is_null() {
@@ -3731,11 +4522,12 @@ extern "system" fn create_compute_pipeline_state_x(
             }
             Err(error) => {
                 eprintln!(
-                    "SHADER-PREPARE {error} root={:#x} cs={:#x} from={from} bytes={} magic={magic} blake3={} -> E_FAIL",
+                    "SHADER-PREPARE {error} root={:#x} cs={:#x} from={from} bytes={} magic={magic} blake3={} caller={} -> E_FAIL",
                     head.root_signature,
                     head.cs,
                     head.cs_len,
-                    &hash.to_hex()[..16]
+                    &hash.to_hex()[..16],
+                    describe_caller()
                 );
                 return E_FAIL;
             }
@@ -3809,6 +4601,8 @@ extern "system" fn create_compute_pipeline_state_x(
                     0,
                     false,
                     false,
+                    0,
+                    0,
                     0,
                     0,
                     0,
@@ -4085,6 +4879,24 @@ fn ia_upload_states() -> &'static Mutex<Vec<IaUploadState>> {
     IA_UPLOAD_STATES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// A committed title range bound directly as an IA buffer (console UMA memory
+/// with no registered D3D12 resource). `staging` is a host UPLOAD buffer that
+/// is kept for the process, `cpu` its persistent mapping, `gpu` its VA.
+struct CommittedIa {
+    address: u64,
+    size: u32,
+    /// Kept alive for the draws that reference it.
+    _staging: usize,
+    cpu: usize,
+    gpu: u64,
+}
+
+static COMMITTED_IA: OnceLock<Mutex<Vec<CommittedIa>>> = OnceLock::new();
+
+fn committed_ia() -> &'static Mutex<Vec<CommittedIa>> {
+    COMMITTED_IA.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 fn root_range_count(this: *mut ListObject, slot: usize, label: &'static str) -> u64 {
     // SAFETY: the caller checked the list is non-null and live.
     let root = unsafe {
@@ -4138,7 +4950,102 @@ fn mirror_bound_table(
     // bound shaders read adjacent heap cells (+32 the PS texture, +64 the VS
     // CBV); mirror the shader window and name the declared count.
     let declared = root_range_count(this, slot, label);
+    if std::env::var_os("RIPTIDE_DUMP_ROOT_RANGES").is_some() {
+        // SAFETY: the caller checked the list is non-null and live.
+        let root = unsafe {
+            if label == "compute table" {
+                (*this).title_compute_root
+            } else {
+                (*this).title_graphics_root
+            }
+        };
+        static DUMPED_ROOTS: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+        let mut seen = DUMPED_ROOTS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !seen.contains(&(root as usize)) {
+            seen.push(root as usize);
+            drop(seen);
+            dump_root_signature(root as usize);
+        }
+        eprintln!(
+            "ROOT-TABLE-BIND {label} slot={slot} root={:#x} declared={declared}",
+            root as usize
+        );
+    }
     let range = declared.clamp(4, 32);
+    // Queue the depth-plane pass for any twin UAV this table binds. The
+    // reference's `twin_use` sees the bind; the loader maps the host
+    // descriptor handle recorded when the UAV was made.
+    let list = CURRENT_LIST.with(|cell| cell.get());
+    if list != 0 {
+        // One-shot diagnostic: does the bound heap hold twin views, and where?
+        static BIND_DIAG: AtomicU64 = AtomicU64::new(0);
+        if BIND_DIAG.load(Ordering::Relaxed) < 6 {
+            let views = twin_views()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if !views.is_empty() {
+                let stride = u64::from(record.stride.max(1));
+                let span = u64::from(record.logical_count).saturating_mul(stride);
+                let mut count = 0;
+                let mut min_handle = u64::MAX;
+                for &handle in views.keys() {
+                    if handle >= record.start && handle < record.start.saturating_add(span) {
+                        count += 1;
+                        min_handle = min_handle.min(handle);
+                    }
+                }
+                if count > 0 {
+                    BIND_DIAG.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "D3D12-TWIN bind diag {label} slot={slot} start={:#x} host_start={:#x} offset={:#x} range={range} stride={stride} span={span:#x} twin_in_heap={count} min_twin={min_handle:#x} cell_of_min={:#x}",
+                        record.start,
+                        record.host_start,
+                        *offset,
+                        (min_handle.saturating_sub(record.start)).saturating_sub(*offset) / stride
+                    );
+                }
+            }
+        }
+        let stride = u64::from(record.stride.max(1));
+        for cell in 0..range {
+            let title_handle = record
+                .start
+                .saturating_add(*offset)
+                .saturating_add(cell.saturating_mul(stride));
+            let host_handle = record
+                .host_start
+                .saturating_add(*offset)
+                .saturating_add(cell.saturating_mul(stride));
+            let request = {
+                let views = twin_views()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                views
+                    .get(&title_handle)
+                    .or_else(|| views.get(&host_handle))
+                    .copied()
+            };
+            TWIN_VIEW_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+            if let Some(request) = request {
+                TWIN_VIEW_HITS.fetch_add(1, Ordering::Relaxed);
+                if queue_plane_request(list, request, label) {
+                    eprintln!(
+                        "D3D12-TWIN plane queued {label} slot={slot} cell={cell} title_handle={title_handle:#x} host_handle={host_handle:#x} depth={:#x}",
+                        request.depth
+                    );
+                }
+            }
+        }
+    } else if !twin_views()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_empty()
+    {
+        TWIN_VIEW_ZERO_LIST.fetch_add(1, Ordering::Relaxed);
+    }
     let cached = mirrored_this_frame(record, *offset, range);
     let (mirrored, skipped) = if cached {
         (0, Vec::new())
@@ -4977,6 +5884,163 @@ fn upload_ia_buffer(
         });
 }
 
+/// Create or refresh a host UPLOAD buffer over a committed title range that has
+/// no registered D3D12 resource. The console is UMA, so the title binds its own
+/// committed pages as vertex/index buffers; the PC host needs a GPU buffer with
+/// a VA. The buffer is retained for the process and refreshed from the title
+/// bytes on every bind. Returns the buffer's GPU VA, or `None` when the range is
+/// empty, unreadable, over the upload limit, or there is no device.
+fn upload_committed_ia(
+    this: *mut ListObject,
+    label: &'static str,
+    address: u64,
+    size: u32,
+) -> Option<u64> {
+    // IA buffers bound from title memory are whole ranges (the console's index
+    // and vertex buffers are hundreds of KB to a few MB), not the small
+    // one-time copy `ia_upload_eligible` gates. Cap at 16 MiB.
+    const COMMITTED_IA_LIMIT: u64 = 16 << 20;
+    let len = size as usize;
+    if address == 0 || size == 0 || u64::from(size) > COMMITTED_IA_LIMIT {
+        static FAILS: AtomicU64 = AtomicU64::new(0);
+        if FAILS.fetch_add(1, Ordering::Relaxed) < 8 {
+            eprintln!(
+                "IA-COMMITTED {label} address={address:#x} size={size} ineligible (size or address)"
+            );
+        }
+        return None;
+    }
+    // The page table is the source of truth: a committed console range can be
+    // model-only and not host-mapped at its numeric address.
+    let mut bytes = vec![0u8; len];
+    if !crate::hle::xmem::read(address, &mut bytes) {
+        static FAILS: AtomicU64 = AtomicU64::new(0);
+        if FAILS.fetch_add(1, Ordering::Relaxed) < 8 {
+            eprintln!(
+                "IA-COMMITTED {label} address={address:#x} size={size} model read failed (page={:?})",
+                crate::hle::xmem::query_page(address)
+            );
+        }
+        return None;
+    }
+    {
+        let states = committed_ia()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(state) = states
+            .iter()
+            .find(|state| state.address == address && state.size == size)
+        {
+            // SAFETY: the persistent mapping holds `len` bytes; the GPU may
+            // read while we refresh, which is the console's own UMA behaviour.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), state.cpu as *mut u8, len) };
+            return Some(state.gpu);
+        }
+        if states.len() >= 4096 {
+            eprintln!(
+                "IA-COMMITTED {label} address={address:#x} size={size} over the retained-buffer cap"
+            );
+            return None;
+        }
+    }
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the caller checked the list is non-null and live.
+    let device = unsafe { (*this).device };
+    if device.is_null() {
+        return None;
+    }
+    // SAFETY: the device is live.
+    let host_device = unsafe { (*device).host };
+    if host_device.is_null() {
+        return None;
+    }
+    let heap = HeapProperties {
+        heap_type: D3D12_HEAP_TYPE_UPLOAD,
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 0,
+        visible_node_mask: 0,
+    };
+    let staging_desc = ResourceDesc {
+        dimension: 1,
+        width: (len as u64).max(1).next_multiple_of(256),
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 1,
+        flags: 0,
+        ..ResourceDesc::default()
+    };
+    let create = unsafe {
+        host_method::<HostCreateCommittedResource>(
+            host_device,
+            pc::device::CREATE_COMMITTED_RESOURCE,
+        )
+    };
+    let mut staging: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a host device, an UPLOAD heap and buffer description, the
+    // GENERIC_READ initial state and the resource IID.
+    let hr = unsafe {
+        create(
+            host_device,
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &staging_desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            std::ptr::null(),
+            &IID_ID3D12_RESOURCE,
+            &mut staging,
+        )
+    };
+    if hr < 0 || staging.is_null() {
+        eprintln!("IA-COMMITTED {label} address={address:#x} create failed hr={hr:#x}");
+        return None;
+    }
+    let map = unsafe { host_method::<HostResourceMap>(staging, pc::resource::MAP) };
+    let mut cpu: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a live upload resource and subresource 0.
+    let map_hr = unsafe { map(staging, 0, std::ptr::null(), &mut cpu) };
+    if map_hr < 0 || cpu.is_null() {
+        eprintln!("IA-COMMITTED {label} address={address:#x} map failed hr={map_hr:#x}");
+        // SAFETY: the resource we just created.
+        unsafe { host_release(staging) };
+        return None;
+    }
+    // SAFETY: the mapping holds `len` bytes and the title range is committed.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), cpu as *mut u8, len) };
+    let gpu = unsafe {
+        host_method::<HostResourceGpuAddress>(staging, pc::resource::GET_GPU_VIRTUAL_ADDRESS)(
+            staging,
+        )
+    };
+    if gpu == 0 {
+        eprintln!("IA-COMMITTED {label} address={address:#x} has no host GPU address");
+        // SAFETY: the resource we just created.
+        unsafe { host_release(staging) };
+        return None;
+    }
+    let total = {
+        let mut states = committed_ia()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        states.push(CommittedIa {
+            address,
+            size,
+            _staging: staging as usize,
+            cpu: cpu as usize,
+            gpu,
+        });
+        states.len()
+    };
+    eprintln!("IA-COMMITTED {label} address={address:#x} gpu={gpu:#x} size={size} total={total}");
+    Some(gpu)
+}
+
 /// Title descriptor handles whose console view had no host-compatible
 /// description and were written as a null descriptor (the named depth-53
 /// deviation). `OMSetRenderTargets` must pass a null *pointer* for those, not
@@ -5216,8 +6280,40 @@ fn refresh_constant_uploads() {
     let uploads = constant_uploads()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    let log = std::env::var_os("RIPTIDE_CBV_SUBMIT").is_some();
+    let scale = std::env::var_os("RIPTIDE_SCENE_SCALE").is_some();
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
     for upload in uploads.iter() {
         refresh_constant_upload(upload);
+        if scale && upload.size == 1536 {
+            // Diagnostic: give the per-vertex transform block a 1/32768 scale
+            // and no offset, so the fixed-point positions span clip space.
+            let cpu = upload.cpu as *mut u8;
+            for (offset, value) in [(32usize, 0x3800_0000u32), (36, 0), (44, 0)] {
+                // SAFETY: the persistent mapping covers host_bytes >= 48.
+                unsafe {
+                    std::ptr::write_unaligned(cpu.add(offset) as *mut u32, value.to_le());
+                }
+            }
+        }
+        if log && upload.size == 1536 {
+            let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+            if n < 120 {
+                let len = usize::try_from(upload.host_bytes.min(64)).unwrap_or(0);
+                let mut bytes = vec![0u8; len];
+                // SAFETY: the persistent mapping covers host_bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(upload.cpu as *const u8, bytes.as_mut_ptr(), len)
+                };
+                eprintln!(
+                    "CBV-SUBMIT n={n} title={:#x} size={} gpu={:#x} dwords={:?}",
+                    upload.title,
+                    upload.size,
+                    upload.gpu,
+                    dwords(&bytes)
+                );
+            }
+        }
     }
 }
 
@@ -5950,6 +7046,26 @@ extern "system" fn create_unordered_access_view(
             "D3D12-TWIN uav count={count} title_va={title_va:#x} twin={host_resource:p} twin_fmt={resource_host_format:#x} view_fmt={view_format:#x}"
         );
         twin_use(resource, true, true);
+        // A UAV of the depth-plane twin is what the plane pass reads. Record
+        // the descriptor handle so a bound table can name it.
+        if let Some(t) = twin
+            && !resource.is_null()
+            && host_resource as usize == t.depth
+        {
+            // SAFETY: `host_view_resource` accepted the wrapper above.
+            let depth = unsafe { (*resource).host } as usize;
+            // SAFETY: as above.
+            let desc = unsafe { (*resource).desc };
+            register_twin_view_both(
+                host_handle,
+                handle,
+                PlaneRequest {
+                    depth,
+                    plane: t.depth,
+                    desc,
+                },
+            );
+        }
     }
     if !has_twin
         && !resource.is_null()
@@ -6334,7 +7450,7 @@ extern "system" fn copy_descriptors_simple(
     else {
         return E_INVALIDARG as u32 as u64;
     };
-    let Some((src_host, _src_record)) =
+    let Some((src_host, src_record)) =
         descriptor_copy_handle("CopyDescriptorsSimple src", src as u64)
     else {
         return E_INVALIDARG as u32 as u64;
@@ -6345,6 +7461,15 @@ extern "system" fn copy_descriptors_simple(
     // SAFETY: the host device and the mapped CPU handles; the host copies the
     // `count` descriptors of `kind`.
     unsafe { call(host, count, dst_host, src_host, kind as u32) };
+    propagate_twin_views(
+        src as u64,
+        dst as u64,
+        src_host,
+        dst_host,
+        u64::from(count),
+        u64::from(src_record.stride.max(1)),
+        u64::from(dst_record.stride.max(1)),
+    );
     watch_descriptor_write(
         "CopyDescriptorsSimple",
         dst as u64,
@@ -7771,7 +8896,13 @@ extern "system" fn queue_signal(this: *mut QueueObject, fence: *mut c_void, valu
 /// Waits stay named until there is a host command list to submit: a queue wait
 /// whose fence/timeline has no real submission behind it would hang later, not
 /// here.
-extern "system" fn queue_wait(_this: *mut QueueObject, fence: *mut c_void, _value: u64) -> i32 {
+extern "system" fn queue_wait(_this: *mut QueueObject, fence: *mut c_void, value: u64) -> i32 {
+    crate::hle::census::note("Queue.Wait");
+    crate::hle::census::first_after_read(
+        "Queue.Wait",
+        &format!("fence={fence:p} value={value}"),
+        "E_NOTIMPL",
+    );
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -8011,6 +9142,77 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// An 8x8 RGBA sample of a `width`x`height` image (row-major, 4 bytes/pixel).
+fn sample_grid(pixels: &[u8], width: usize, height: usize) -> Vec<[u8; 4]> {
+    let mut grid = Vec::with_capacity(64);
+    for row in 0..8 {
+        for col in 0..8 {
+            let x = width.saturating_sub(1) * col / 7;
+            let y = height.saturating_sub(1) * row / 7;
+            let at = (y.saturating_mul(width) + x).saturating_mul(4);
+            grid.push(if at + 4 <= pixels.len() {
+                [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+            } else {
+                [0; 4]
+            });
+        }
+    }
+    grid
+}
+
+/// Objects whose class-matched destructor was deferred by the erase
+/// trampoline. The copy that still references them runs before the next
+/// present; the queue is drained there, after the copy, so the owner is
+/// destroyed and freed once and only once.
+static DEFERRED_DESTROY: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+
+/// Queue a title object for the post-copy destructor. Called from the erase
+/// trampoline in place of the immediate scalar deleting destructor.
+pub extern "system" fn defer_destroy(object: usize) {
+    if object == 0 {
+        return;
+    }
+    let queue = DEFERRED_DESTROY.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut queue) = queue.lock()
+        && queue.len() < 256
+    {
+        queue.push(object);
+    }
+}
+
+/// Run the queued class slot-0 scalar deleting destructors. The copy that
+/// needed the object has completed by the time the present path calls this.
+fn flush_deferred_destroy() {
+    let Some(queue) = DEFERRED_DESTROY.get() else {
+        return;
+    };
+    let Ok(mut queue) = queue.lock() else {
+        return;
+    };
+    for object in queue.drain(..) {
+        if object < 0x1000 {
+            continue;
+        }
+        // SAFETY: the queued object is a live title resource-class object.
+        let vtable = unsafe { *(object as *const usize) };
+        if vtable < 0x1000 {
+            continue;
+        }
+        // SAFETY: the class vtable is live and its slot 0 is the scalar
+        // deleting destructor.
+        let destructor = unsafe { *(vtable as *const usize) };
+        if destructor < 0x1000 {
+            continue;
+        }
+        type Destructor = unsafe extern "system" fn(*mut c_void, u32) -> *mut c_void;
+        // SAFETY: the title's slot-0 scalar deleting destructor, called once
+        // after the copy completed.
+        let destroy: Destructor = unsafe { std::mem::transmute(destructor) };
+        unsafe { destroy(object as *mut c_void, 1) };
+        eprintln!("DEFER-DESTROY object={object:#x} vtable={vtable:#x} destructor={destructor:#x}");
+    }
+}
+
 /// Copies the title's presented plane into the swapchain's current back buffer,
 /// reads both back and logs the byte equality and PSNR. Returns an error by
 /// name; the caller still presents so a copy failure does not fake a frame.
@@ -8022,6 +9224,9 @@ fn present_copy_and_readback(
     plane_desc: &ResourceDesc,
 ) -> Result<(), String> {
     unsafe {
+        // The previous frame's class-erase deferred its destructors here: the
+        // copy that referenced those owners has completed by now.
+        flush_deferred_destroy();
         let width = u32::try_from(plane_desc.width).map_err(|_| "plane width too large")?;
         let height = plane_desc.height;
         let bytes = (width as usize)
@@ -8281,6 +9486,33 @@ fn present_copy_and_readback(
             read_region(pipeline.offscreen_readback, offscreen);
             transition(offscreen, D3D12_RESOURCE_STATE_COPY_SOURCE, before);
         }
+        // `RIPTIDE_READBACK_VA` (a title VA, hex or decimal): read one named
+        // resource at present, independent of the last offscreen target.
+        let probe_host = std::env::var("RIPTIDE_READBACK_VA")
+            .ok()
+            .and_then(|text| {
+                let text = text.trim();
+                let digits = text
+                    .strip_prefix("0x")
+                    .or_else(|| text.strip_prefix("0X"))
+                    .unwrap_or(text);
+                u64::from_str_radix(digits, 16)
+                    .ok()
+                    .or_else(|| text.parse().ok())
+            })
+            .and_then(resource_at)
+            .map(|pointer| (*pointer).host)
+            .filter(|host| !host.is_null());
+        if let Some(host) = probe_host {
+            let before = *rtv_states()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&(host as usize))
+                .unwrap_or(&D3D12_RESOURCE_STATE_RENDER_TARGET);
+            transition(host, before, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            read_region(pipeline.offscreen_readback, host);
+            transition(host, D3D12_RESOURCE_STATE_COPY_SOURCE, before);
+        }
         transition(
             back,
             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -8330,6 +9562,7 @@ fn present_copy_and_readback(
             std::thread::sleep(Duration::from_micros(200));
             completed = get(pipeline.fence);
         }
+        log_plane_probe();
         let read = |resource: *mut c_void| -> Result<Vec<u8>, String> {
             let map = host_method::<HostResourceMap>(resource, pc::resource::MAP);
             let range = ReadRange {
@@ -8396,6 +9629,18 @@ fn present_copy_and_readback(
                 match read(resource) {
                     Ok(pixels) => {
                         let nonzero = pixels.iter().filter(|&&byte| byte != 0).count();
+                        let rgb_nonzero = pixels
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .filter(|pixel| pixel[0] | pixel[1] | pixel[2] != 0)
+                            .count();
+                        let (mut max_r, mut max_g, mut max_b) = (0u8, 0u8, 0u8);
+                        for pixel in pixels.as_chunks::<4>().0 {
+                            max_r = max_r.max(pixel[0]);
+                            max_g = max_g.max(pixel[1]);
+                            max_b = max_b.max(pixel[2]);
+                        }
                         let first_rgba = pixels.iter().position(|&byte| byte != 0).map(|index| {
                             let start = index & !3;
                             [
@@ -8406,9 +9651,11 @@ fn present_copy_and_readback(
                             ]
                         });
                         eprintln!(
-                            "D3D12-POST-DRAW resource={resource:p} bytes={} nonzero={nonzero} first_rgba={first_rgba:?} hash={:#x}",
+                            "D3D12-POST-DRAW probe={} resource={resource:p} bytes={} nonzero={nonzero} rgb_nonzero={rgb_nonzero} max_rgb=[{max_r},{max_g},{max_b}] first_rgba={first_rgba:?} hash={:#x} grid={:?}",
+                            frame_probe_active(),
                             pixels.len(),
-                            fnv1a(&pixels)
+                            fnv1a(&pixels),
+                            sample_grid(&pixels, width as usize, height as usize)
                         );
                     }
                     Err(error) => eprintln!("D3D12-POST-DRAW map failed: {error}"),
@@ -8461,7 +9708,55 @@ fn present_copy_and_readback(
                 fnv1a(&pixels)
             );
         }
+        if let Some(host) = probe_host {
+            let pixels = read(pipeline.offscreen_readback)?;
+            let nonzero = pixels.iter().filter(|&&byte| byte != 0).count();
+            let first_rgba = pixels.iter().position(|&byte| byte != 0).map(|index| {
+                let start = index & !3;
+                [
+                    pixels[start],
+                    pixels[start + 1],
+                    pixels[start + 2],
+                    pixels[start + 3],
+                ]
+            });
+            eprintln!(
+                "D3D12-READBACK-VA resource={host:p} bytes={} nonzero={nonzero} first_rgba={first_rgba:?} hash={:#x}",
+                pixels.len(),
+                fnv1a(&pixels)
+            );
+        }
         let nonzero = presented.iter().filter(|&&byte| byte != 0).count();
+        if let Some(path) = std::env::var_os("RIPTIDE_PRESENT_DUMP") {
+            static DUMPED: AtomicU64 = AtomicU64::new(0);
+            let rgb_nonzero = presented
+                .chunks_exact(4)
+                .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0);
+            // Keep the first frame and the first frames that carry RGB colour.
+            if (DUMPED.load(Ordering::Relaxed) == 0 || rgb_nonzero)
+                && DUMPED.fetch_add(1, Ordering::Relaxed) < 6
+            {
+                match std::fs::write(&path, &presented) {
+                    Ok(()) => eprintln!(
+                        "D3D12-PRESENT dump path={path:?} bytes={} width={width} height={height} rgb_nonzero={rgb_nonzero}",
+                        presented.len()
+                    ),
+                    Err(error) => eprintln!("D3D12-PRESENT dump failed: {error}"),
+                }
+            }
+        }
+        if frame_probe_active() {
+            let plane_nonzero = plane_pixels.iter().filter(|&&byte| byte != 0).count();
+            eprintln!(
+                "FRAME-PROBE present frame={} presents={} width={width} height={height} nonzero={nonzero} plane_nonzero={plane_nonzero} grid={:?} plane_grid={:?} hash={:#x} plane_hash={:#x}",
+                frame_count(),
+                PRESENTS.load(Ordering::Relaxed) + 1,
+                sample_grid(&presented, width as usize, height as usize),
+                sample_grid(&plane_pixels, width as usize, height as usize),
+                fnv1a(&presented),
+                fnv1a(&plane_pixels)
+            );
+        }
         let equal = presented == plane_pixels;
         let mut squared = 0.0f64;
         for (&a, &b) in presented.iter().zip(plane_pixels.iter()) {
@@ -8489,6 +9784,13 @@ thread_local! {
 }
 
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of presents accepted by the HLE. Used by off-by-default diagnostics
+/// that must target the present path rather than early loading.
+#[must_use]
+pub fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
 
 fn create_hidden_window() -> HWND {
     let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
@@ -8692,8 +9994,22 @@ extern "system" fn queue_present_x(
                     });
                 } else {
                     // SAFETY: the host device/queue and the title's plane outlive the call.
+                    let source = if std::env::var_os("RIPTIDE_PRESENT_OFFSCREEN").is_some()
+                    {
+                        let offscreen =
+                            LAST_OFFSCREEN_TARGET.load(Ordering::Relaxed) as *mut c_void;
+                        if offscreen.is_null() { plane } else { offscreen }
+                    } else {
+                        plane
+                    };
+                    if std::env::var_os("RIPTIDE_PRESENT_OFFSCREEN").is_some() {
+                        eprintln!(
+                            "PRESENT-SOURCE frame={frame} plane={plane:p} offscreen={:#x} source={source:p}",
+                            LAST_OFFSCREEN_TARGET.load(Ordering::Relaxed)
+                        );
+                    }
                     if let Err(error) =
-                        present_copy_and_readback(device, host, state, plane, &desc)
+                        present_copy_and_readback(device, host, state, source, &desc)
                     {
                         eprintln!(
                             "D3D12-PRESENT image copy failed: {error} (named; present continues)"
@@ -8733,6 +10049,7 @@ extern "system" fn queue_present_x(
         }
     });
     let presents = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::hle::census::note("Present");
     if status >= 0 {
         eprintln!(
             "D3D12-PRESENT accepted presents={presents} (see the image line above; 0 draws is still not a frame)"
@@ -8930,6 +10247,12 @@ extern "system" fn fence_completed(this: *mut FenceObject) -> u64 {
     let value = unsafe { get(host) };
     // SAFETY: checked non-null; mirror the host value for direct reads.
     unsafe { (*this).value.store(value, Ordering::Release) };
+    crate::hle::census::note("Fence.GetCompletedValue");
+    crate::hle::census::first_after_read(
+        "Fence.GetCompletedValue",
+        "fence",
+        &format!("value={value}"),
+    );
     value
 }
 
@@ -8947,7 +10270,14 @@ extern "system" fn fence_set_event(this: *mut FenceObject, value: u64, event: *m
         host_method::<HostSetEventOnCompletion>(host, pc::fence::SET_EVENT_ON_COMPLETION)
     };
     // SAFETY: a host fence; the event belongs to the title.
-    unsafe { set(host, value, event) }
+    let hr = unsafe { set(host, value, event) };
+    crate::hle::census::note("Fence.SetEventOnCompletion");
+    crate::hle::census::first_after_read(
+        "Fence.SetEventOnCompletion",
+        &format!("value={value}"),
+        &format!("hr={hr:#x}"),
+    );
+    hr
 }
 
 extern "system" fn fence_signal(this: *mut FenceObject, value: u64) -> i32 {
@@ -10225,6 +11555,73 @@ static LAST_DRAW_TARGET: AtomicU64 = AtomicU64::new(0);
 static LAST_OFFSCREEN_TARGET: AtomicU64 = AtomicU64::new(0);
 static LAST_VIEWPORT: Mutex<[f32; 6]> = Mutex::new([0.0; 6]);
 static LAST_SCISSOR: Mutex<[i32; 4]> = Mutex::new([0; 4]);
+/// `RIPTIDE_FRAME_PROBE=<present index>`: log one frame's draw chain, clear
+/// order and present readback. Off by default.
+fn frame_probe_target() -> Option<u64> {
+    static TARGET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TARGET.get_or_init(|| {
+        std::env::var("RIPTIDE_FRAME_PROBE")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+    })
+}
+fn frame_probe_active() -> bool {
+    frame_probe_target().is_some_and(|target| PRESENTS.load(Ordering::Relaxed) + 1 == target)
+}
+static PROBE_DRAWS: AtomicU64 = AtomicU64::new(0);
+static PROBE_PRESENT: AtomicU64 = AtomicU64::new(u64::MAX);
+fn probe_draw() -> u64 {
+    let presents = PRESENTS.load(Ordering::Relaxed);
+    if PROBE_PRESENT.swap(presents, Ordering::Relaxed) != presents {
+        PROBE_DRAWS.store(0, Ordering::Relaxed);
+    }
+    PROBE_DRAWS.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// `RIPTIDE_STATE_TRACE=1` (diagnostic, off by default): change-detected
+/// bound-PSO and root-constant logging over the whole run.
+fn state_trace() -> bool {
+    std::env::var_os("RIPTIDE_STATE_TRACE").is_some()
+}
+
+fn note_bound_pso(pso: usize, stage: &str, vs_len: usize, ps_len: usize) {
+    if !state_trace() {
+        return;
+    }
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if seen.insert(pso) {
+        eprintln!(
+            "BOUND-PSO new pso={pso:#x} stage={stage} vs={vs_len} ps={ps_len} distinct={}",
+            seen.len()
+        );
+    }
+}
+
+fn note_root_constants(slot: usize, dest: usize, values: &[u32]) {
+    if !state_trace() {
+        return;
+    }
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let text: Vec<String> = values.iter().map(|value| format!("{value:08x}")).collect();
+    let key = format!("slot={slot} dest={dest} values={text:?}");
+    if seen.insert(key) {
+        let all_zero = values.iter().all(|&value| value == 0);
+        eprintln!(
+            "ROOT-CONST new slot={slot} dest={dest} values={text:?} all_zero={all_zero} distinct={}",
+            seen.len()
+        );
+    }
+}
 static LAST_TOPOLOGY: AtomicU32 = AtomicU32::new(0);
 static POST_DRAW_READBACK: AtomicU64 = AtomicU64::new(0);
 static POST_DRAW_PENDING: AtomicBool = AtomicBool::new(false);
@@ -10233,6 +11630,8 @@ static FIRST_UI_TARGET_GPU: AtomicU64 = AtomicU64::new(0);
 static FIRST_UI_TARGET_TITLE: AtomicU64 = AtomicU64::new(0);
 static LAST_UI_TARGET: AtomicU64 = AtomicU64::new(0);
 static IA_VIEWS: Mutex<Vec<(u64, u32, u32, u64)>> = Mutex::new(Vec::new());
+/// The last `IASetIndexBuffer` view: (title address, host location, size, format).
+static SCENE_INDEX_VIEW: Mutex<Option<(u64, u64, u32, u32)>> = Mutex::new(None);
 static OFFSCREEN_TITLE: AtomicU64 = AtomicU64::new(0);
 static OFFSCREEN_RTV_DRAWS: AtomicU64 = AtomicU64::new(0);
 static OFFSCREEN_CLEARS: AtomicU64 = AtomicU64::new(0);
@@ -10240,6 +11639,7 @@ static OFFSCREEN_FIRST_LOGGED: AtomicBool = AtomicBool::new(false);
 static LAST_DRAW_VERTICES: AtomicU32 = AtomicU32::new(0);
 static LAST_DRAW_FIRST: AtomicU32 = AtomicU32::new(0);
 static UI_DRAW_LOGGED: AtomicU64 = AtomicU64::new(0);
+static UI_STATE_ONCE: AtomicU64 = AtomicU64::new(0);
 static ROOT_SRV_UPLOADED: Mutex<Option<HashSet<(usize, u64)>>> = Mutex::new(None);
 static ROOT_SRV_STAGING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 type MirrorCache = HashMap<(u64, u64, u64), u64>;
@@ -10258,6 +11658,7 @@ fn mirrored_this_frame(record: HeapRecord, offset: u64, range: u64) -> bool {
 }
 static DISPATCH_CALLS: AtomicU64 = AtomicU64::new(0);
 static COPY_CALLS: AtomicU64 = AtomicU64::new(0);
+static COPY_TEXTURE_REGION_X_CALLS: AtomicU64 = AtomicU64::new(0);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static FIRST_LIST: AtomicUsize = AtomicUsize::new(0);
 static LIST_OBJECTS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
@@ -10353,6 +11754,7 @@ fn list_trace_enabled() -> bool {
 }
 
 fn list_call(this: *mut ListObject, name: &'static str) {
+    crate::hle::census::note(name);
     if this.is_null() {
         return;
     }
@@ -10469,6 +11871,15 @@ extern "system" fn list_close(this: *mut ListObject) -> i32 {
         note_missing("List.Close");
         return E_NOTIMPL;
     }
+    // The reference records the twin->depth pass when the list closes, before
+    // the host list is closed (`twins_to_depth`/`pass_plane`). Do the same.
+    queue_written_plane_passes(this);
+    run_plane_passes_at_close(this);
+    CURRENT_LIST.with(|cell| {
+        if cell.get() == this as usize {
+            cell.set(0);
+        }
+    });
     let close = unsafe { host_method::<HostListClose>(host, pc::list::CLOSE) };
     // SAFETY: a host command list.
     let hr = unsafe { close(host) };
@@ -10606,6 +12017,18 @@ extern "system" fn list_reset(
         eprintln!("D3D12-LIST reset allocator failed kind={list_kind} hr={allocator_hr:#x}");
         return allocator_hr;
     }
+    // The title can reset a list it left open (the observed failure is a
+    // reset with `closed=0` and 79 calls since the last reset). The host
+    // refuses to reset an open list with E_INVALIDARG, so close it first; the
+    // close also records the pending plane passes.
+    if unsafe { (*this).closed } == 0 {
+        let close_hr = list_close(this);
+        if close_hr < 0 {
+            eprintln!("D3D12-LIST reset close-open failed hr={close_hr:#x}");
+            return close_hr;
+        }
+        eprintln!("D3D12-LIST reset close-open ptr={this:p} calls={calls}");
+    }
     let reset = unsafe { host_method::<HostListReset>(host, pc::list::RESET) };
     let hr = bracket_call(list_device_host, "List.Reset", || {
         // SAFETY: a host command list, the reset host allocator and a null pipeline.
@@ -10616,6 +12039,7 @@ extern "system" fn list_reset(
         eprintln!("D3D12-LIST reset failed kind={list_kind} hr={hr:#x}");
     } else {
         clear_native(this);
+        note_current_list(this);
         list_trace()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -10724,8 +12148,50 @@ fn host_buffer_address(label: &'static str, address: u64) -> Option<u64> {
             return Some(address);
         }
     }
+    // The console GPU VA aliases the resource's backing. The page table is the
+    // source of truth: the page's backing and offset name the bytes, and the
+    // resource whose title page has the same backing owns the host buffer.
+    let state = crate::hle::xmem::query_page(address);
+    let Some((backing, offset)) = crate::hle::xmem::query_backing(address) else {
+        eprintln!(
+            "D3D12-LIST {label} address={address:#x} page={state:?} is not mapped or committed -> E_INVALIDARG"
+        );
+        return None;
+    };
+    for &entry in registry.iter() {
+        let pointer = entry as *mut ResourceObject;
+        if pointer.is_null() {
+            continue;
+        }
+        // SAFETY: the registry only holds live resource objects.
+        let object = unsafe { &*pointer };
+        if object.title_address == 0 || object.gpu_address == 0 {
+            continue;
+        }
+        let Some((resource_backing, resource_offset)) =
+            crate::hle::xmem::query_backing(object.title_address)
+        else {
+            continue;
+        };
+        if resource_backing != backing || offset < resource_offset {
+            continue;
+        }
+        let within = address & ((riptide_mem::PAGE_SIZE as u64) - 1);
+        let resource_bytes = (offset - resource_offset) + within;
+        if object.desc.dimension == 1
+            && object.desc.width != 0
+            && resource_bytes >= u64::from(object.desc.width)
+        {
+            continue;
+        }
+        eprintln!(
+            "D3D12-LIST {label} address={address:#x} page={state:?} backing={backing} offset={offset:#x} -> resource title={:#x} gpu={:#x} bytes={resource_bytes:#x}",
+            object.title_address, object.gpu_address
+        );
+        return Some(object.gpu_address + resource_bytes);
+    }
     eprintln!(
-        "D3D12-LIST {label} address={address:#x} is not a registered title range or a host buffer -> E_INVALIDARG"
+        "D3D12-LIST {label} address={address:#x} page={state:?} backing={backing} offset={offset:#x} has no registered resource -> E_INVALIDARG"
     );
     None
 }
@@ -10782,6 +12248,9 @@ extern "system" fn list_index_buffer(
     }
     let call = unsafe { host_method::<HostIASetIndexBuffer>(host, pc::list::IA_SET_INDEX_BUFFER) };
     if view == 0 {
+        *SCENE_INDEX_VIEW
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
         // SAFETY: a live host list and the host's null view pointer.
         unsafe { call(host, std::ptr::null()) };
         return S_OK as u32 as u64;
@@ -10797,7 +12266,9 @@ extern "system" fn list_index_buffer(
         unsafe { call(host, std::ptr::null()) };
         return S_OK as u32 as u64;
     }
-    let Some(location) = host_buffer_address("IASetIndexBuffer", console.address) else {
+    let Some(location) = host_buffer_address("IASetIndexBuffer", console.address)
+        .or_else(|| upload_committed_ia(this, "IASetIndexBuffer", console.address, console.size))
+    else {
         return E_INVALIDARG as u32 as u64;
     };
     let converted = HostIndexBufferView {
@@ -10819,6 +12290,10 @@ extern "system" fn list_index_buffer(
         console.size,
         location,
     );
+    *SCENE_INDEX_VIEW
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) =
+        Some((console.address, location, console.size, console.format));
     // SAFETY: a live host list and the translated view.
     unsafe { call(host, &converted) };
     S_OK as u32 as u64
@@ -10866,7 +12341,9 @@ extern "system" fn list_vertex_buffers(
         let view = unsafe {
             std::ptr::read_unaligned((views as *const ConsoleVertexBufferView).add(index))
         };
-        let Some(location) = host_buffer_address("IASetVertexBuffers", view.address) else {
+        let Some(location) = host_buffer_address("IASetVertexBuffers", view.address)
+            .or_else(|| upload_committed_ia(this, "IASetVertexBuffers", view.address, view.size))
+        else {
             return E_INVALIDARG as u32 as u64;
         };
         dump_ia_buffer(
@@ -11198,7 +12675,8 @@ fn dump_draw_binding(
 }
 
 fn maybe_dump_draw_binding(this: *mut ListObject, native: &crate::hle::native_bind::ListNative) {
-    if std::env::var_os("RIPTIDE_DRAW_BIND_DUMP").is_none() {
+    let probe = frame_probe_active();
+    if std::env::var_os("RIPTIDE_DRAW_BIND_DUMP").is_none() && !probe {
         return;
     }
     let dsv = native.binding.pipeline.dsv_format;
@@ -11207,15 +12685,28 @@ fn maybe_dump_draw_binding(this: *mut ListObject, native: &crate::hle::native_bi
     } else {
         (&DRAW_BIND_WORLD_DUMPED, "WORLD")
     };
-    if counter.fetch_add(1, Ordering::Relaxed) == 0 {
-        dump_draw_binding(this, native, kind);
+    if probe {
+        let n = counter.fetch_add(1, Ordering::Relaxed);
+        if n >= 8 {
+            return;
+        }
+        if n == 0 {
+            eprintln!(
+                "FRAME-PROBE draw-bind cap=8 kind={kind} frame={} draws only",
+                frame_count()
+            );
+        }
+    } else if counter.fetch_add(1, Ordering::Relaxed) != 0 {
+        return;
     }
+    dump_draw_binding(this, native, kind);
 }
 
 /// Dump every distinct depth-enabled (offscreen) pipeline's VS/PS DXIL once,
 /// with its bound target, so the pass that rewrites the offscreen is visible.
 fn maybe_dump_offscreen_pso(this: *mut ListObject, native: &crate::hle::native_bind::ListNative) {
-    if native.binding.pipeline.dsv_format == 0 {
+    if native.binding.pipeline.dsv_format == 0 && std::env::var_os("RIPTIDE_UI_PSO_DUMP").is_none()
+    {
         return;
     }
     let Ok(dir) = std::env::var("RIPTIDE_OFFSCREEN_PSO_DUMP") else {
@@ -11269,6 +12760,36 @@ fn maybe_dump_offscreen_pso(this: *mut ListObject, native: &crate::hle::native_b
             .map(|vs| vs.root_srvs.clone()),
         native.binding.pipeline.host.root_srvs
     );
+    let viewport = *LAST_VIEWPORT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let scissor = *LAST_SCISSOR
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let pipeline = &native.binding.pipeline;
+    eprintln!(
+        "OFFSCREEN-PSO-STATE vs={vs_len} ps={ps_len} target={target:#x} title={title:#x} rtv={} dsv={} viewport={viewport:?} scissor={scissor:?} topology={} blend={} src={} dst={} op={} src_a={} dst_a={} op_a={} a2c={} write_mask={} depth={} depth_write={} depth_func={} fill={} cull={} front_ccw={} depth_clip={} layout={:?}",
+        pipeline.rtv_format,
+        pipeline.dsv_format,
+        LAST_TOPOLOGY.load(Ordering::Relaxed),
+        pipeline.blend_enable,
+        pipeline.src_blend,
+        pipeline.dest_blend,
+        pipeline.blend_op,
+        pipeline.src_blend_alpha,
+        pipeline.dest_blend_alpha,
+        pipeline.blend_op_alpha,
+        pipeline.alpha_to_coverage,
+        pipeline.write_mask,
+        pipeline.depth_enable,
+        pipeline.depth_write_mask,
+        pipeline.depth_func,
+        pipeline.fill_mode,
+        pipeline.cull_mode,
+        pipeline.front_ccw,
+        pipeline.depth_clip,
+        pipeline.input_layout
+    );
 }
 
 /// Log the first draws of the run: depth format, shader lengths, target
@@ -11278,31 +12799,62 @@ fn trace_draw(
     target: usize,
     vertices: usize,
     first: usize,
+    indexed: bool,
 ) {
-    if std::env::var_os("RIPTIDE_DRAW_TRACE").is_none() {
+    let probe = frame_probe_active();
+    if std::env::var_os("RIPTIDE_DRAW_TRACE").is_none() && !probe {
         return;
     }
     static TRACED: AtomicU64 = AtomicU64::new(0);
     let n = TRACED.fetch_add(1, Ordering::Relaxed);
-    if n >= 40 {
-        return;
+    if !probe {
+        let from = std::env::var("RIPTIDE_DRAW_TRACE_FROM")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        if n < from || n >= from.saturating_add(40) {
+            return;
+        }
     }
+    let draw_in_frame = if probe { probe_draw() } else { 0 };
     let (title, dimension, width, height, format) = resource_by_host(target)
         .map(|(title, _gpu, desc)| (title, desc.dimension, desc.width, desc.height, desc.format))
         .unwrap_or((0, 0, 0, 0, 0));
-    let vs_len = native
-        .binding
-        .pipeline
-        .vs
-        .as_ref()
-        .map(|vs| vs.dxil.len())
-        .unwrap_or(0);
     let pipeline = &native.binding.pipeline;
+    let vs = pipeline.vs.as_ref();
+    let vs_len = vs.map(|vs| vs.dxil.len()).unwrap_or(0);
+    let vs_hash = vs
+        .map(|vs| u64::from_le_bytes(blake3::hash(&vs.dxil).as_bytes()[..8].try_into().unwrap()))
+        .unwrap_or(0);
+    let ps_hash = u64::from_le_bytes(
+        blake3::hash(&pipeline.host.dxil).as_bytes()[..8]
+            .try_into()
+            .unwrap(),
+    );
+    let container: String = pipeline.first_container[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let pipe = std::sync::Arc::as_ptr(&native.binding.pipeline);
+    let viewport = *LAST_VIEWPORT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let scissor = *LAST_SCISSOR
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let b0: Vec<String> = native
+        .binding
+        .dwords()
+        .unwrap_or_default()
+        .iter()
+        .map(|value| format!("{value:08x}"))
+        .collect();
+    let ps_srvs = pipeline.host.root_srvs.clone();
+    let vs_srvs = vs.map(|vs| vs.root_srvs.clone()).unwrap_or_default();
     eprintln!(
-        "DRAW-TRACE #{n} dsv={} rtv={} vs={} ps={} vertices={vertices} first={first} target={target:#x} title={title:#x} dim={dimension} {width}x{height} fmt={format} layout={:?} blend={} src={} dst={} src_a={} dst_a={} mask={} depth={} cull={}",
+        "DRAW-TRACE #{n} probe={probe} draw_in_frame={draw_in_frame} indexed={indexed} pipe={pipe:p} container={container} vs_hash={vs_hash:#x} ps_hash={ps_hash:#x} dsv={} rtv={} vs={vs_len} ps={} vertices={vertices} first={first} target={target:#x} title={title:#x} dim={dimension} {width}x{height} fmt={format} viewport={viewport:?} scissor={scissor:?} layout={:?} blend={} src={} dst={} src_a={} dst_a={} mask={} depth={} cull={} b0={b0:?} ps_srvs={ps_srvs:?} vs_srvs={vs_srvs:?} ps_user_data={:?}",
         pipeline.dsv_format,
         pipeline.rtv_format,
-        vs_len,
         pipeline.host.dxil.len(),
         pipeline.input_layout,
         pipeline.blend_enable,
@@ -11312,7 +12864,8 @@ fn trace_draw(
         pipeline.dest_blend_alpha,
         pipeline.write_mask,
         pipeline.depth_enable,
-        pipeline.cull_mode
+        pipeline.cull_mode,
+        pipeline.host.user_data
     );
     if vs_len == 2619 {
         dump_ia_reality(vertices as u32, first as u32);
@@ -11432,6 +12985,32 @@ fn resolve_tint_descriptor(this: *mut ListObject, native: &crate::hle::native_bi
                         dwords(&title_bytes)
                     );
                 }
+                if std::env::var_os("RIPTIDE_TINT_FORCE").is_some() && upload.host_bytes >= 48 {
+                    // Force a red tint in the CBV the offscreen pass reads.
+                    let color: [u32; 4] = [0x3f80_0000, 0, 0, 0x3f80_0000];
+                    // SAFETY: the persistent mapping covers host_bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            color.as_ptr() as *const u8,
+                            (upload.cpu as *mut u8).add(0x20),
+                            16,
+                        );
+                    }
+                    if desc_readable(upload.title as usize + 0x20, 16) {
+                        // SAFETY: desc_readable checked the title range.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                color.as_ptr() as *const u8,
+                                (upload.title as *mut u8).add(0x20),
+                                16,
+                            );
+                        }
+                    }
+                    eprintln!(
+                        "TINT-FORCE color=red title={:#x} at=+0x20 size={}",
+                        upload.title, upload.host_bytes
+                    );
+                }
                 if let Some((resource, resource_offset, resource_gpu, resource_size)) =
                     resource_containing(upload.title)
                 {
@@ -11480,6 +13059,481 @@ fn resolve_tint_descriptor(this: *mut ListObject, native: &crate::hle::native_bi
                 dwords(&tint_bytes)
             ),
             None => eprintln!("TINT-RESOLVE tint gpu={gpu:#x} unreadable/not registered"),
+        }
+    }
+}
+
+/// `RIPTIDE_SCENE_RESOLVE=<vs dxil length>`: once per run, dump the first draw
+/// of that VS — its transform root CBV, the heap cell and CBV it indexes, the
+/// IA vertex/index data, and the PSO/blend state. Read-only, off by default.
+fn maybe_scene_probe(
+    this: *mut ListObject,
+    native: &crate::hle::native_bind::ListNative,
+    count: u32,
+    first: u32,
+    indexed: bool,
+) {
+    let Ok(spec) = std::env::var("RIPTIDE_SCENE_RESOLVE") else {
+        return;
+    };
+    // `<vs>[:<minimum draw count>[:<matching draws to skip>]]`: the skip
+    // samples a later frame, e.g. `5441:3000:4000`.
+    let fields: Vec<&str> = spec.split(':').collect();
+    let Some(want) = fields.first().and_then(|value| value.parse::<usize>().ok()) else {
+        return;
+    };
+    let minimum = fields
+        .get(1)
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(0);
+    let skip = fields
+        .get(2)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    if count < minimum {
+        return;
+    }
+    let vs_len = native
+        .binding
+        .pipeline
+        .vs
+        .as_ref()
+        .map(|vs| vs.dxil.len())
+        .unwrap_or(0);
+    if vs_len != want {
+        return;
+    }
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, Ordering::Relaxed);
+    if seen >= skip && seen < skip.saturating_add(4) {
+        resolve_scene(this, native, count, first, indexed);
+    }
+}
+
+fn resolve_scene(
+    this: *mut ListObject,
+    native: &crate::hle::native_bind::ListNative,
+    count: u32,
+    first: u32,
+    indexed: bool,
+) {
+    let pipeline = &native.binding.pipeline;
+    let vs_len = pipeline.vs.as_ref().map(|vs| vs.dxil.len()).unwrap_or(0);
+    eprintln!(
+        "SCENE-RESOLVE indexed={indexed} count={count} first={first} vs={vs_len} ps={} stage={:?} rtv={} dsv={} blend={} src={} dst={} src_a={} dst_a={} mask={} depth={} cull={} layout={:?}",
+        pipeline.host.dxil.len(),
+        pipeline.host.stage,
+        pipeline.rtv_format,
+        pipeline.dsv_format,
+        pipeline.blend_enable,
+        pipeline.src_blend,
+        pipeline.dest_blend,
+        pipeline.src_blend_alpha,
+        pipeline.dest_blend_alpha,
+        pipeline.write_mask,
+        pipeline.depth_enable,
+        pipeline.cull_mode,
+        pipeline.input_layout
+    );
+    let viewport = *LAST_VIEWPORT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let scissor = *LAST_SCISSOR
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    eprintln!(
+        "SCENE-RESOLVE viewport={viewport:?} scissor={scissor:?} topology={}",
+        LAST_TOPOLOGY.load(Ordering::Relaxed)
+    );
+    if let Some(vs) = pipeline.vs.as_ref() {
+        eprintln!(
+            "SCENE-RESOLVE vs_decl user_data={:?} dwords={} cbvs={:?} srvs={:?} uavs={:?} indexed={:?}",
+            vs.user_data,
+            vs.user_data_dwords(),
+            vs.root_cbvs,
+            vs.root_srvs,
+            vs.root_uavs,
+            vs.root_indexed_views
+        );
+    }
+    eprintln!(
+        "SCENE-RESOLVE ps_decl cbvs={:?} srvs={:?} uavs={:?}",
+        pipeline.host.root_cbvs, pipeline.host.root_srvs, pipeline.host.root_uavs
+    );
+    let roots = native.binding.roots();
+    let b0 = native.binding.dwords().unwrap_or_default();
+    // SAFETY: the caller checked the list is non-null and live.
+    let (heap_start, record, root_views) =
+        unsafe { ((*this).heap_start, (*this).heap_record, (*this).root_views) };
+    eprintln!(
+        "SCENE-RESOLVE roots={roots:?} b0={:?} heap_start={heap_start:#x} record_start={:#x} host_start={:#x} stride={} host_count={} shadow_count={} root_views={root_views:x?}",
+        b0.iter()
+            .map(|value| format!("{value:08x}"))
+            .collect::<Vec<_>>(),
+        record.start,
+        record.host_start,
+        record.stride,
+        record.host_count,
+        record.shadow_count
+    );
+    let table = roots.iter().flatten().find_map(|root| match root {
+        riptide_render::roots::TitleRoot::Table { offset } => Some(*offset),
+        _ => None,
+    });
+    let view = roots
+        .iter()
+        .flatten()
+        .find_map(|root| match root {
+            riptide_render::roots::TitleRoot::View { address } => Some(*address),
+            _ => None,
+        })
+        .or_else(|| root_views.iter().copied().find(|&address| address != 0));
+    let mut candidates: Vec<(String, u64, u32)> = Vec::new();
+    if let Some(offset) = table {
+        for (label, base) in [
+            ("table_host", record.host_start),
+            ("table_title", record.start),
+        ] {
+            let cell = base.saturating_add(offset);
+            if base == 0 || !desc_readable(cell as usize, 64) {
+                eprintln!("SCENE-RESOLVE {label} offset={offset:#x} at={cell:#x} unreadable");
+                continue;
+            }
+            // SAFETY: desc_readable checked 64 bytes.
+            let words = unsafe { std::ptr::read_unaligned(cell as *const [u32; 16]) };
+            eprintln!("SCENE-RESOLVE {label} offset={offset:#x} at={cell:#x} words={words:08x?}");
+            for slot in 0..2 {
+                let entry = &words[slot * 8..slot * 8 + 8];
+                let gpu = u64::from(entry[0]) | (u64::from(entry[1]) << 32);
+                if gpu != 0 {
+                    candidates.push((format!("{label}[{slot}]"), gpu, entry[2]));
+                }
+            }
+        }
+    }
+    if let Some(address) = view {
+        eprintln!("SCENE-RESOLVE root_view host={address:#x}");
+        match read_title_range(address, 48) {
+            Some((at, bytes)) => {
+                eprintln!(
+                    "SCENE-RESOLVE root_view title={at:#x} dwords={:?}",
+                    dwords(&bytes)
+                )
+            }
+            None => eprintln!("SCENE-RESOLVE root_view host={address:#x} unreadable"),
+        }
+    }
+    let stride = u64::from(record.stride.max(32));
+    let mut scene_cbv_bytes: Option<Vec<u8>> = None;
+    for (label, gpu, size) in candidates {
+        eprintln!("SCENE-RESOLVE cbv {label} gpu={gpu:#x} size={size}");
+        let upload_text = constant_uploads()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find(|upload| upload.gpu == gpu)
+            .map(|upload| {
+                let full = usize::try_from(upload.host_bytes).unwrap_or(0);
+                let mut all = vec![0u8; full];
+                // SAFETY: the persistent mapping covers host_bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(upload.cpu as *const u8, all.as_mut_ptr(), full)
+                };
+                let len = full.min(64);
+                let text = dwords(&all[..len]);
+                eprintln!(
+                    "SCENE-RESOLVE cbv {label} upload title={:#x} size={} host_bytes={}",
+                    upload.title, upload.size, upload.host_bytes
+                );
+                if label.contains("[0]") && scene_cbv_bytes.is_none() {
+                    scene_cbv_bytes = Some(all);
+                }
+                text
+            });
+        let title_text = read_title_range(gpu, 48).map(|(at, bytes)| {
+            let text = dwords(&bytes);
+            eprintln!("SCENE-RESOLVE cbv {label} title={at:#x} dwords={text:?}");
+            text
+        });
+        let Some(text) = upload_text.or(title_text) else {
+            eprintln!("SCENE-RESOLVE cbv {label} gpu={gpu:#x} unreadable or not registered");
+            continue;
+        };
+        eprintln!("SCENE-RESOLVE cbv {label} bytes={text:?}");
+        let word = text
+            .get(8)
+            .and_then(|value| u32::from_str_radix(value, 16).ok())
+            .unwrap_or(0);
+        let index = u64::from(word >> 5);
+        eprintln!("SCENE-RESOLVE cbv {label} dword8={word:#x} heap_index={index}");
+        for (where_, base) in [("host", record.host_start), ("title", record.start)] {
+            let cell = base.saturating_add(index.saturating_mul(stride));
+            if base == 0 || !desc_readable(cell as usize, 32) {
+                eprintln!(
+                    "SCENE-RESOLVE index_cell {where_} base={base:#x} at={cell:#x} unreadable"
+                );
+                continue;
+            }
+            // SAFETY: desc_readable checked 32 bytes.
+            let words = unsafe { std::ptr::read_unaligned(cell as *const [u32; 8]) };
+            let gpu = u64::from(words[0]) | (u64::from(words[1]) << 32);
+            eprintln!(
+                "SCENE-RESOLVE index_cell {where_} at={cell:#x} words={words:08x?} gpu={gpu:#x} size={}",
+                words[2]
+            );
+            if where_ == "title" && gpu != 0 {
+                match read_title_range(gpu, 64) {
+                    Some((at, bytes)) => eprintln!(
+                        "SCENE-RESOLVE transform title={at:#x} dwords={:?}",
+                        dwords(&bytes)
+                    ),
+                    None => eprintln!("SCENE-RESOLVE transform gpu={gpu:#x} unreadable"),
+                }
+            }
+        }
+    }
+    let views = IA_VIEWS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    for (index, (address, size, stride, location)) in views.iter().enumerate() {
+        if *stride == 0 {
+            continue;
+        }
+        let want = (*size).min(stride.saturating_mul(8));
+        if !desc_readable(*address as usize, want as usize) {
+            eprintln!(
+                "SCENE-RESOLVE ia view={index} address={address:#x} size={size} stride={stride} unreadable"
+            );
+            continue;
+        }
+        let mut bytes = vec![0u8; want as usize];
+        // SAFETY: desc_readable checked the range.
+        unsafe {
+            std::ptr::copy_nonoverlapping(*address as *const u8, bytes.as_mut_ptr(), bytes.len())
+        };
+        let dword_count = (*stride as usize / 4).min(16);
+        let mut text = String::new();
+        for vertex in 0..8usize {
+            let base = vertex * *stride as usize;
+            if base + dword_count * 4 > bytes.len() {
+                break;
+            }
+            let mut values = Vec::with_capacity(dword_count);
+            for word in 0..dword_count {
+                let at = base + word * 4;
+                values.push(format!(
+                    "{:08x}",
+                    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+                ));
+            }
+            text.push_str(&format!("v{vertex}=[{values:?}] "));
+        }
+        eprintln!(
+            "SCENE-RESOLVE ia view={index} address={address:#x} location={location:#x} size={size} stride={stride} first8=[{text}]"
+        );
+    }
+    if indexed {
+        let index_view = *SCENE_INDEX_VIEW
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match index_view {
+            Some((title, location, size, format)) => {
+                let width = if format == 1 { 4 } else { 2 };
+                let want = (size as usize).min(width * 12);
+                if title != 0 && desc_readable(title as usize, want) {
+                    let mut bytes = vec![0u8; want];
+                    // SAFETY: desc_readable checked the range.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(title as *const u8, bytes.as_mut_ptr(), want)
+                    };
+                    let indices: Vec<u32> = if width == 4 {
+                        let (chunks, _) = bytes.as_chunks::<4>();
+                        chunks
+                            .iter()
+                            .map(|chunk| u32::from_le_bytes(*chunk))
+                            .collect()
+                    } else {
+                        let (chunks, _) = bytes.as_chunks::<2>();
+                        chunks
+                            .iter()
+                            .map(|chunk| u32::from(u16::from_le_bytes(*chunk)))
+                            .collect()
+                    };
+                    eprintln!(
+                        "SCENE-RESOLVE index title={title:#x} location={location:#x} size={size} format={format} first12={indices:?}"
+                    );
+                    if let Some(cbv) = scene_cbv_bytes.as_deref()
+                        && let Some((vaddr, _vsize, vstride, _)) = views.first().copied()
+                    {
+                        let vstride = vstride as usize;
+                        let at = title as usize + (first as usize) * width;
+                        let want_idx = (width * 6).min(size as usize);
+                        if vstride >= 12 && want_idx >= width && desc_readable(at, want_idx) {
+                            let mut index_bytes = vec![0u8; want_idx];
+                            // SAFETY: desc_readable checked the range.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    at as *const u8,
+                                    index_bytes.as_mut_ptr(),
+                                    want_idx,
+                                )
+                            };
+                            for n in 0..(want_idx / width).min(6) {
+                                let index = if width == 4 {
+                                    u32::from_le_bytes(
+                                        index_bytes[n * 4..n * 4 + 4].try_into().expect("4 bytes"),
+                                    )
+                                } else {
+                                    u32::from(u16::from_le_bytes(
+                                        index_bytes[n * 2..n * 2 + 2].try_into().expect("2 bytes"),
+                                    ))
+                                };
+                                let vertex =
+                                    vaddr.saturating_add(u64::from(index) * vstride as u64);
+                                if !desc_readable(vertex as usize, vstride) {
+                                    continue;
+                                }
+                                let mut vb = vec![0u8; vstride];
+                                // SAFETY: desc_readable checked the range.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        vertex as *const u8,
+                                        vb.as_mut_ptr(),
+                                        vstride,
+                                    )
+                                };
+                                let word = |slot: usize| {
+                                    u32::from_le_bytes(
+                                        vb[slot * 4..slot * 4 + 4].try_into().expect("4 bytes"),
+                                    )
+                                };
+                                let (color0, color1) = (word(0), word(1));
+                                let (px, py) = (f32::from_bits(word(2)), f32::from_bits(word(3)));
+                                let z = ((color1 >> 16) & 0xff) as f32 / 255.0;
+                                let r13 = (z * 2047.009 + 2.1) as i32;
+                                let r14 = (z * 2047.009 + 3.1) as i32;
+                                let component = |reg: i32, comp: usize| -> f32 {
+                                    let off = (reg as usize) * 16 + comp * 4;
+                                    if reg >= 0 && off + 4 <= cbv.len() {
+                                        f32::from_le_bytes(
+                                            cbv[off..off + 4].try_into().expect("4 bytes"),
+                                        )
+                                    } else {
+                                        f32::NAN
+                                    }
+                                };
+                                let m13 = [component(r13, 0), component(r13, 1), component(r13, 3)];
+                                let m14 = [component(r14, 0), component(r14, 1), component(r14, 3)];
+                                let x = px * m13[0] + py * m13[1] + m13[2];
+                                let y = px * m14[0] + py * m14[1] + m14[2];
+                                let inside = (-1.0..=1.0).contains(&x) && (-1.0..=1.0).contains(&y);
+                                eprintln!(
+                                    "SCENE-VERT n={n} idx={index} color0={color0:08x} color1={color1:08x} z={z} r13={r13} r14={r14} pos=[{px},{py}] blk13={m13:?} blk14={m14:?} clip=[{x},{y}] inside={inside}"
+                                );
+                            }
+                            if std::env::var_os("RIPTIDE_SCENE_SPREAD").is_some() {
+                                let want = (width * 512).min(size as usize);
+                                if want >= width && desc_readable(at, want) {
+                                    let mut more = vec![0u8; want];
+                                    // SAFETY: desc_readable checked the range.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            at as *const u8,
+                                            more.as_mut_ptr(),
+                                            want,
+                                        )
+                                    };
+                                    let mut zs = std::collections::BTreeSet::new();
+                                    let mut pairs = std::collections::BTreeSet::new();
+                                    let (mut pxmin, mut pxmax) = (f32::INFINITY, f32::NEG_INFINITY);
+                                    let (mut pymin, mut pymax) = (f32::INFINITY, f32::NEG_INFINITY);
+                                    let (mut cxmin, mut cxmax) = (f32::INFINITY, f32::NEG_INFINITY);
+                                    let (mut cymin, mut cymax) = (f32::INFINITY, f32::NEG_INFINITY);
+                                    let mut read = 0u32;
+                                    for n in 0..want / width {
+                                        let index = if width == 4 {
+                                            u32::from_le_bytes(
+                                                more[n * 4..n * 4 + 4].try_into().expect("4 bytes"),
+                                            )
+                                        } else {
+                                            u32::from(u16::from_le_bytes(
+                                                more[n * 2..n * 2 + 2].try_into().expect("2 bytes"),
+                                            ))
+                                        };
+                                        let vertex =
+                                            vaddr.saturating_add(u64::from(index) * vstride as u64);
+                                        if !desc_readable(vertex as usize, vstride) {
+                                            continue;
+                                        }
+                                        let mut vb = vec![0u8; vstride];
+                                        // SAFETY: desc_readable checked the range.
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                vertex as *const u8,
+                                                vb.as_mut_ptr(),
+                                                vstride,
+                                            )
+                                        };
+                                        let word = |slot: usize| {
+                                            u32::from_le_bytes(
+                                                vb[slot * 4..slot * 4 + 4]
+                                                    .try_into()
+                                                    .expect("4 bytes"),
+                                            )
+                                        };
+                                        let color1 = word(1);
+                                        let zb = u16::from(((color1 >> 16) & 0xff) as u8);
+                                        zs.insert(zb);
+                                        let z = f32::from(zb) / 255.0;
+                                        let r13 = (z * 2047.009 + 2.1) as i32;
+                                        let r14 = (z * 2047.009 + 3.1) as i32;
+                                        pairs.insert((r13, r14));
+                                        let px = f32::from_bits(word(2));
+                                        let py = f32::from_bits(word(3));
+                                        pxmin = pxmin.min(px);
+                                        pxmax = pxmax.max(px);
+                                        pymin = pymin.min(py);
+                                        pymax = pymax.max(py);
+                                        let component = |reg: i32, comp: usize| -> f32 {
+                                            let off = (reg as usize) * 16 + comp * 4;
+                                            if reg >= 0 && off + 4 <= cbv.len() {
+                                                f32::from_le_bytes(
+                                                    cbv[off..off + 4].try_into().expect("4 bytes"),
+                                                )
+                                            } else {
+                                                f32::NAN
+                                            }
+                                        };
+                                        let cx = px * component(r13, 0)
+                                            + py * component(r13, 1)
+                                            + component(r13, 3);
+                                        cxmin = cxmin.min(cx);
+                                        cxmax = cxmax.max(cx);
+                                        let cy = px * component(r14, 0)
+                                            + py * component(r14, 1)
+                                            + component(r14, 3);
+                                        cymin = cymin.min(cy);
+                                        cymax = cymax.max(cy);
+                                        read += 1;
+                                    }
+                                    eprintln!(
+                                        "SCENE-SPREAD indices={} read={read} z_unique={} z=[{},{}] r13r14_unique={} pos_x=[{pxmin},{pxmax}] pos_y=[{pymin},{pymax}] clip_x=[{cxmin},{cxmax}] clip_y=[{cymin},{cymax}]",
+                                        want / width,
+                                        zs.len(),
+                                        zs.iter().next().copied().unwrap_or(0),
+                                        zs.iter().next_back().copied().unwrap_or(0),
+                                        pairs.len()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    eprintln!("SCENE-RESOLVE index title={title:#x} unreadable");
+                }
+            }
+            None => eprintln!("SCENE-RESOLVE index none recorded"),
         }
     }
 }
@@ -11801,19 +13855,39 @@ fn dump_ia_reality(vertices: u32, first: u32) {
 /// copy). The map/log happens in the next present, after the queue completes.
 fn arm_post_draw_readback(this: *mut ListObject, native: &crate::hle::native_bind::ListNative) {
     static ARMED: AtomicBool = AtomicBool::new(false);
+    let probe = frame_probe_active();
     let mode = std::env::var("RIPTIDE_READBACK_PRODUCER").ok();
-    let want = match mode.as_deref() {
-        None => native.binding.pipeline.dsv_format == 0,
-        Some("1") => native.binding.pipeline.dsv_format != 0,
-        Some(length) => native
-            .binding
-            .pipeline
-            .vs
-            .as_ref()
-            .map(|vs| vs.dxil.len().to_string() == length)
-            .unwrap_or(false),
+    let want = if probe {
+        native.binding.pipeline.dsv_format == 0
+    } else {
+        match mode.as_deref() {
+            None => native.binding.pipeline.dsv_format == 0,
+            Some("1") => native.binding.pipeline.dsv_format != 0,
+            Some(spec) => {
+                // `<vs dxil length>` or `<vs dxil length>:<minimum draw count>`.
+                let (length, minimum) = match spec.split_once(':') {
+                    Some((length, minimum)) => (
+                        length.parse::<usize>().ok(),
+                        minimum.parse::<u32>().unwrap_or(0),
+                    ),
+                    None => (spec.parse::<usize>().ok(), 0),
+                };
+                let Some(length) = length else {
+                    return;
+                };
+                let count = LAST_DRAW_VERTICES.load(Ordering::Relaxed);
+                native
+                    .binding
+                    .pipeline
+                    .vs
+                    .as_ref()
+                    .map(|vs| vs.dxil.len() == length)
+                    .unwrap_or(false)
+                    && count >= minimum
+            }
+        }
     };
-    if !want || ARMED.swap(true, Ordering::Relaxed) {
+    if !want || (!probe && ARMED.swap(true, Ordering::Relaxed)) {
         return;
     }
     // SAFETY: the caller checked the list is non-null and live.
@@ -11983,6 +14057,7 @@ extern "system" fn list_draw(
     LAST_DRAW_FIRST.store(first as u32, Ordering::Relaxed);
     maybe_dump_draw_binding(this, native);
     maybe_dump_offscreen_pso(this, native);
+    maybe_scene_probe(this, native, vertices as u32, first as u32, false);
     if std::env::var_os("RIPTIDE_TINT_RESOLVE").is_some()
         && native.binding.pipeline.vs.as_ref().map(|vs| vs.dxil.len()) == Some(2619)
     {
@@ -12012,9 +14087,83 @@ extern "system" fn list_draw(
         },
         LAST_DRAW_VERTICES.load(Ordering::Relaxed) as usize,
         LAST_DRAW_FIRST.load(Ordering::Relaxed) as usize,
+        false,
     );
     if target_count > 0 && native.binding.pipeline.dsv_format == 0 {
         LAST_UI_TARGET.store(target_resources[0] as u64, Ordering::Relaxed);
+        if std::env::var_os("RIPTIDE_UI_STATE").is_some()
+            && UI_STATE_ONCE.fetch_add(1, Ordering::Relaxed) == 0
+        {
+            let pipeline = &native.binding.pipeline;
+            let ps = &pipeline.host.dxil;
+            let ps_text = String::from_utf8_lossy(ps);
+            let vs_len = pipeline.vs.as_ref().map(|vs| vs.dxil.len()).unwrap_or(0);
+            let roots = native.binding.roots();
+            let dwords = native.binding.dwords().unwrap_or_default();
+            let descriptors = pipeline.translated_root_descriptors();
+            eprintln!(
+                "UI-STATE target={:#x} dsv={} rtv={} blend={} src={} dst={} src_a={} dst_a={} mask={} ps_len={} ps_hash={:#x} vs_len={vs_len} input_layout={:?} samples={} texloads={} loadinput={} cbuffer={} roots={roots:?} dwords={dwords:02x?} descriptors={descriptors}",
+                target_resources[0],
+                pipeline.dsv_format,
+                pipeline.rtv_format,
+                pipeline.blend_enable,
+                pipeline.src_blend,
+                pipeline.dest_blend,
+                pipeline.src_blend_alpha,
+                pipeline.dest_blend_alpha,
+                pipeline.write_mask,
+                ps.len(),
+                fnv1a(ps),
+                pipeline.input_layout,
+                ps_text.matches("dx.op.sample").count(),
+                ps_text.matches("dx.op.textureLoad").count(),
+                ps_text.matches("dx.op.loadInput").count(),
+                ps_text.matches("dx.op.cbufferLoad").count()
+            );
+            // SAFETY: the list is live for this draw.
+            let views = unsafe { (*this).root_views };
+            for (slot, address) in views.iter().enumerate() {
+                if *address == 0 {
+                    continue;
+                }
+                if let Some((host, title, offset, desc)) = resource_by_gpu(*address) {
+                    let at = title.saturating_add(offset);
+                    let mut first = [0u8; 16];
+                    let readable = desc_readable(at as usize, first.len());
+                    if readable {
+                        // SAFETY: checked above.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                at as *const u8,
+                                first.as_mut_ptr(),
+                                first.len(),
+                            )
+                        };
+                    }
+                    eprintln!(
+                        "UI-ROOT-SRV slot={slot} address={:#x} host={host:#x} title={title:#x} offset={offset:#x} dim={} width={} height={} format={} flags={:#x} readable={readable} first={first:02x?}",
+                        *address, desc.dimension, desc.width, desc.height, desc.format, desc.flags
+                    );
+                    if slot == 0 && desc_readable(at as usize, 128) {
+                        let mut bytes = vec![0u8; 128];
+                        // SAFETY: checked above.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                at as *const u8,
+                                bytes.as_mut_ptr(),
+                                bytes.len(),
+                            )
+                        };
+                        eprintln!("UI-VERTEX slot=0 at={at:#x} bytes=128 data={bytes:02x?}");
+                    }
+                } else {
+                    eprintln!(
+                        "UI-ROOT-SRV slot={slot} address={:#x} unregistered",
+                        *address
+                    );
+                }
+            }
+        }
         let n = UI_DRAW_LOGGED.fetch_add(1, Ordering::Relaxed);
         if n < 16 {
             eprintln!(
@@ -12234,6 +14383,7 @@ extern "system" fn list_draw_indexed(
     LAST_DRAW_FIRST.store(first as u32, Ordering::Relaxed);
     maybe_dump_draw_binding(this, native);
     maybe_dump_offscreen_pso(this, native);
+    maybe_scene_probe(this, native, indices as u32, first as u32, true);
     if std::env::var_os("RIPTIDE_TINT_RESOLVE").is_some()
         && native.binding.pipeline.vs.as_ref().map(|vs| vs.dxil.len()) == Some(2619)
     {
@@ -12263,9 +14413,83 @@ extern "system" fn list_draw_indexed(
         },
         LAST_DRAW_VERTICES.load(Ordering::Relaxed) as usize,
         LAST_DRAW_FIRST.load(Ordering::Relaxed) as usize,
+        true,
     );
     if target_count > 0 && native.binding.pipeline.dsv_format == 0 {
         LAST_UI_TARGET.store(target_resources[0] as u64, Ordering::Relaxed);
+        if std::env::var_os("RIPTIDE_UI_STATE").is_some()
+            && UI_STATE_ONCE.fetch_add(1, Ordering::Relaxed) == 0
+        {
+            let pipeline = &native.binding.pipeline;
+            let ps = &pipeline.host.dxil;
+            let ps_text = String::from_utf8_lossy(ps);
+            let vs_len = pipeline.vs.as_ref().map(|vs| vs.dxil.len()).unwrap_or(0);
+            let roots = native.binding.roots();
+            let dwords = native.binding.dwords().unwrap_or_default();
+            let descriptors = pipeline.translated_root_descriptors();
+            eprintln!(
+                "UI-STATE target={:#x} dsv={} rtv={} blend={} src={} dst={} src_a={} dst_a={} mask={} ps_len={} ps_hash={:#x} vs_len={vs_len} input_layout={:?} samples={} texloads={} loadinput={} cbuffer={} roots={roots:?} dwords={dwords:02x?} descriptors={descriptors}",
+                target_resources[0],
+                pipeline.dsv_format,
+                pipeline.rtv_format,
+                pipeline.blend_enable,
+                pipeline.src_blend,
+                pipeline.dest_blend,
+                pipeline.src_blend_alpha,
+                pipeline.dest_blend_alpha,
+                pipeline.write_mask,
+                ps.len(),
+                fnv1a(ps),
+                pipeline.input_layout,
+                ps_text.matches("dx.op.sample").count(),
+                ps_text.matches("dx.op.textureLoad").count(),
+                ps_text.matches("dx.op.loadInput").count(),
+                ps_text.matches("dx.op.cbufferLoad").count()
+            );
+            // SAFETY: the list is live for this draw.
+            let views = unsafe { (*this).root_views };
+            for (slot, address) in views.iter().enumerate() {
+                if *address == 0 {
+                    continue;
+                }
+                if let Some((host, title, offset, desc)) = resource_by_gpu(*address) {
+                    let at = title.saturating_add(offset);
+                    let mut first = [0u8; 16];
+                    let readable = desc_readable(at as usize, first.len());
+                    if readable {
+                        // SAFETY: checked above.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                at as *const u8,
+                                first.as_mut_ptr(),
+                                first.len(),
+                            )
+                        };
+                    }
+                    eprintln!(
+                        "UI-ROOT-SRV slot={slot} address={:#x} host={host:#x} title={title:#x} offset={offset:#x} dim={} width={} height={} format={} flags={:#x} readable={readable} first={first:02x?}",
+                        *address, desc.dimension, desc.width, desc.height, desc.format, desc.flags
+                    );
+                    if slot == 0 && desc_readable(at as usize, 128) {
+                        let mut bytes = vec![0u8; 128];
+                        // SAFETY: checked above.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                at as *const u8,
+                                bytes.as_mut_ptr(),
+                                bytes.len(),
+                            )
+                        };
+                        eprintln!("UI-VERTEX slot=0 at={at:#x} bytes=128 data={bytes:02x?}");
+                    }
+                } else {
+                    eprintln!(
+                        "UI-ROOT-SRV slot={slot} address={:#x} unregistered",
+                        *address
+                    );
+                }
+            }
+        }
         let n = UI_DRAW_LOGGED.fetch_add(1, Ordering::Relaxed);
         if n < 16 {
             eprintln!(
@@ -12491,6 +14715,7 @@ extern "system" fn list_dispatch(
     let call = unsafe { host_method::<HostDispatch>(host, pc::list::DISPATCH) };
     // SAFETY: a live host list, the bound compute PSO and the three counts.
     unsafe { call(host, x as u32, y as u32, z as u32) };
+    PLANE_TWIN_WRITTEN.store(true, Ordering::Relaxed);
     S_OK as u32 as u64
 }
 
@@ -12507,6 +14732,198 @@ extern "system" fn list_copy(
     COPY_CALLS.fetch_add(1, Ordering::Relaxed);
     note_missing("List.Copy");
     E_NOTIMPL as u32 as u64
+}
+
+/// Swap a title copy location's resource for the host resource, keeping the
+/// copy type and the subresource/footprint union bytes.
+fn map_copy_location(location: TextureCopyLocation, host: *mut c_void) -> TextureCopyLocation {
+    let mut mapped = location;
+    mapped.resource = host;
+    mapped
+}
+
+/// Move one tracked resource to `target`, recording the new state so the next
+/// transition starts from what the host actually holds.
+fn transition_resource_to(host: *mut c_void, resource: *mut c_void, target: u32) {
+    if host.is_null() || resource.is_null() {
+        return;
+    }
+    let mut states = rtv_states()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let before = *states
+        .get(&(resource as usize))
+        .unwrap_or(&D3D12_RESOURCE_STATE_COMMON);
+    if before == target {
+        return;
+    }
+    let barrier = Barrier {
+        kind: 0,
+        flags: 0,
+        first: resource,
+        second: 0xffff_ffff | (u64::from(before) << 32),
+        last: u64::from(target),
+    };
+    let call = unsafe { host_method::<HostResourceBarrier>(host, pc::list::RESOURCE_BARRIER) };
+    // SAFETY: a live host list and the resource's one barrier.
+    unsafe { call(host, 1, &barrier) };
+    states.insert(resource as usize, target);
+}
+
+/// The last state recorded for `resource`, or COMMON when it has none. A copy
+/// captures both endpoints here and restores them afterwards; forcing a buffer
+/// to RENDER_TARGET (the old behaviour) makes D3D12Core throw E_INVALIDARG.
+fn resource_state(resource: *mut c_void) -> u32 {
+    if resource.is_null() {
+        return D3D12_RESOURCE_STATE_COMMON;
+    }
+    *rtv_states()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&(resource as usize))
+        .unwrap_or(&D3D12_RESOURCE_STATE_COMMON)
+}
+
+/// Console list slot 85 (newer layout; old slot 83), `CopyTextureRegionX`:
+/// `(dst*, x, y, z, src*, source_box*, flags)`. The extra `flags` is not used
+/// by the title; the copy is the host `CopyTextureRegion` of the named region.
+/// Only subresource-index locations are accepted (a placed footprint would need
+/// a console-to-host format translation).
+extern "system" fn list_copy_texture_region_x(
+    this: *mut ListObject,
+    dst: *const TextureCopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const TextureCopyLocation,
+    source_box: *const Box3,
+    flags: u32,
+) -> u64 {
+    list_call(this, "CopyTextureRegionX");
+    let n = COPY_TEXTURE_REGION_X_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if this.is_null() {
+        return E_INVALIDARG as u32 as u64;
+    }
+    // SAFETY: checked non-null; the host list is live.
+    let host = unsafe { (*this).host };
+    if host.is_null() || dst.is_null() || src.is_null() {
+        return E_NOTIMPL as u32 as u64;
+    }
+    let size = std::mem::size_of::<TextureCopyLocation>();
+    if !desc_readable(dst as usize, size) || !desc_readable(src as usize, size) {
+        eprintln!("COPY-TEXTURE-X #{n} location unreadable -> E_INVALIDARG");
+        return E_INVALIDARG as u32 as u64;
+    }
+    // SAFETY: desc_readable checked both locations.
+    let dst_location = unsafe { *dst };
+    let src_location = unsafe { *src };
+    let src_placed = src_location.kind == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    if dst_location.kind != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+        || !(src_location.kind == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX || src_placed)
+    {
+        eprintln!(
+            "COPY-TEXTURE-X #{n} unsupported dst_kind={} src_kind={} -> E_NOTIMPL",
+            dst_location.kind, src_location.kind
+        );
+        return E_NOTIMPL as u32 as u64;
+    }
+    let Some(dst_host) = host_view_resource(
+        "CopyTextureRegionX dst",
+        dst_location.resource as *mut ResourceObject,
+    ) else {
+        return E_INVALIDARG as u32 as u64;
+    };
+    let Some(src_host) = host_view_resource(
+        "CopyTextureRegionX src",
+        src_location.resource as *mut ResourceObject,
+    ) else {
+        return E_INVALIDARG as u32 as u64;
+    };
+    if dst_host.is_null() || src_host.is_null() {
+        eprintln!("COPY-TEXTURE-X #{n} null host dst={dst_host:p} src={src_host:p}");
+        return E_INVALIDARG as u32 as u64;
+    }
+    let (dst_title, _, dst_desc) =
+        resource_by_host(dst_host as usize).unwrap_or((0, 0, ResourceDesc::default()));
+    let (src_title, _, src_desc) =
+        resource_by_host(src_host as usize).unwrap_or((0, 0, ResourceDesc::default()));
+    // Restore both endpoints to the state they held before the copy. The old
+    // hardcoded RENDER_TARGET is wrong for a buffer source: D3D12Core rejects
+    // that barrier with E_INVALIDARG (run 379, a 182 MB source buffer).
+    let dst_before = resource_state(dst_host);
+    let src_before = resource_state(src_host);
+    transition_resource_to(host, dst_host, D3D12_RESOURCE_STATE_COPY_DEST);
+    transition_resource_to(host, src_host, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let mapped_dst = map_copy_location(dst_location, dst_host);
+    let mut mapped_src = map_copy_location(src_location, src_host);
+    if src_placed {
+        // Buffer -> texture: the footprint must name the destination texture's
+        // host format (the console record carries the console format word).
+        let dst_host_desc = host_resource_desc(&dst_desc);
+        mapped_src.placed.footprint.format = dst_host_desc.format;
+    }
+    let copy = unsafe { host_method::<HostCopyTextureRegion>(host, pc::list::COPY_TEXTURE_REGION) };
+    // SAFETY: a live host list, both locations mapped to live host resources,
+    // and a source box that is either null or the title's own live box.
+    unsafe { copy(host, &mapped_dst, x, y, z, &mapped_src, source_box) };
+    transition_resource_to(host, dst_host, dst_before);
+    transition_resource_to(host, src_host, src_before);
+    if n <= 8 {
+        let box_text = if source_box.is_null() {
+            "full".to_string()
+        } else {
+            // SAFETY: the title passes a live box or null; checked above.
+            let value = unsafe { *source_box };
+            format!(
+                "{},{},{}-{},{},{}",
+                value.left, value.top, value.front, value.right, value.bottom, value.back
+            )
+        };
+        let footprint_text = if src_placed {
+            let footprint = src_location.placed.footprint;
+            format!(
+                "fmt={} {}x{}x{} pitch={} off={:#x}",
+                footprint.format,
+                footprint.width,
+                footprint.height,
+                footprint.depth,
+                footprint.row_pitch,
+                src_location.placed.offset
+            )
+        } else {
+            "subresource".to_string()
+        };
+        let dst_sub = dst_location.placed.offset as u32;
+        let dst_host_format = host_resource_desc(&dst_desc).format;
+        eprintln!(
+            "COPY-TEXTURE-X #{n} dst={dst_host:p} dst_title={dst_title:#x} {}x{} fmt={dst_host_format} sub={dst_sub} src={src_host:p} src_title={src_title:#x} {}x{} x={x} y={y} z={z} box={box_text} footprint={footprint_text} flags={flags}",
+            dst_desc.width, dst_desc.height, src_desc.width, src_desc.height
+        );
+    }
+    S_OK as u32 as u64
+}
+
+/// Decode the console list slot from the `call qword ptr [reg + disp32]` that
+/// reached a missing table entry. `bytes` is the eight bytes ending at the
+/// return address.
+fn decode_call_slot(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() >= 8 && bytes[1] == 0x41 && bytes[2] == 0xff && bytes[3] == 0x92 {
+        return Some(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) / 8);
+    }
+    if bytes.len() >= 8 && bytes[2] == 0xff && (bytes[3] & 0xf8) == 0x90 {
+        return Some(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) / 8);
+    }
+    None
+}
+
+fn caller_slot() -> Option<u32> {
+    let address = crate::thunks::caller();
+    if address < 8 || !desc_readable(address - 8, 8) {
+        return None;
+    }
+    // SAFETY: desc_readable checked eight bytes before the return address.
+    let bytes = unsafe { std::slice::from_raw_parts((address - 8) as *const u8, 8) };
+    decode_call_slot(bytes)
 }
 
 type HostSetPipelineState = unsafe extern "system" fn(*mut c_void, *mut c_void);
@@ -12623,15 +15040,20 @@ extern "system" fn list_pipeline(
             usize,
             std::sync::Arc<crate::hle::native_bind::TranslatedPipeline>,
         )> = Vec::new();
-        if title_pointer(pso, 128).is_ok() {
-            for index in 0..16 {
-                // SAFETY: `desc_readable` checked the 16 words read here.
-                let word = unsafe { std::ptr::read_unaligned((pso as *const usize).add(index)) };
-                if let Some(pipeline) = crate::hle::native_bind::pipeline(word as *mut c_void) {
-                    hits.push((index, word, pipeline));
+        let pointer_refusal = match title_pointer(pso, 128) {
+            Ok(_) => {
+                for index in 0..16 {
+                    // SAFETY: `title_pointer` checked the 16 words read here.
+                    let word =
+                        unsafe { std::ptr::read_unaligned((pso as *const usize).add(index)) };
+                    if let Some(pipeline) = crate::hle::native_bind::pipeline(word as *mut c_void) {
+                        hits.push((index, word, pipeline));
+                    }
                 }
+                None
             }
-        }
+            Err(reason) => Some(reason),
+        };
         if hits.len() == 1 {
             let (index, word, pipeline) = hits.pop().expect("one hit");
             eprintln!(
@@ -12642,11 +15064,18 @@ extern "system" fn list_pipeline(
             (word, pipeline)
         } else {
             clear_native(this);
-            eprintln!(
-                "D3D12-LIST SetPipelineState pso={pso:#x} is not a registered host pipeline and has {} host PSO fields in its first 16 words from={} -> E_NOTIMPL",
-                hits.len(),
-                describe_caller()
-            );
+            match pointer_refusal {
+                Some(reason) => eprintln!(
+                    "D3D12-LIST SetPipelineState pso={pso:#x} refused: {reason}; {} host PSO fields in its first 16 words from={} -> E_NOTIMPL",
+                    hits.len(),
+                    describe_caller()
+                ),
+                None => eprintln!(
+                    "D3D12-LIST SetPipelineState pso={pso:#x} is not a registered host pipeline and has {} host PSO fields in its first 16 words from={} -> E_NOTIMPL",
+                    hits.len(),
+                    describe_caller()
+                ),
+            }
             return E_NOTIMPL as u32 as u64;
         }
     };
@@ -12654,6 +15083,18 @@ extern "system" fn list_pipeline(
     // SAFETY: a live host list and the registered host pipeline.
     unsafe { call(host, host_pso as *mut c_void) };
     clear_native(this);
+    if pipeline.host.stage == riptide_shader::HwStage::Ms
+        && std::env::var_os("RIPTIDE_MESH_BIND").is_some()
+    {
+        static MESH_BINDS: AtomicU64 = AtomicU64::new(0);
+        let n = MESH_BINDS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 {
+            eprintln!(
+                "D3D12-LIST SetPipelineState MESH-BIND n={n} pso={pso:#x} host={host_pso:#x} from={}",
+                describe_caller()
+            );
+        }
+    }
     let graphics = pipeline.host.stage != riptide_shader::HwStage::Cs;
     let translated_root = pipeline.root as *mut c_void;
     let mut native = crate::hle::native_bind::ListNative::new(pipeline);
@@ -12663,6 +15104,27 @@ extern "system" fn list_pipeline(
     if heap_start != 0 {
         native.binding.set_heap_start(heap_start);
     }
+    let pipeline_stage = if native.binding.pipeline.ms.is_some() {
+        "Ms"
+    } else if native.binding.pipeline.vs.is_some() {
+        "Vs"
+    } else if graphics {
+        "Ps"
+    } else {
+        "Cs"
+    };
+    let vs_len = native
+        .binding
+        .pipeline
+        .vs
+        .as_ref()
+        .map(|vs| vs.dxil.len())
+        .unwrap_or(0);
+    let ps_len = if graphics {
+        native.binding.pipeline.host.dxil.len()
+    } else {
+        0
+    };
     let pointer = Box::into_raw(Box::new(native));
     // SAFETY: checked non-null; the box is owned by the list now.
     unsafe { (*this).native = pointer };
@@ -12676,8 +15138,15 @@ extern "system" fn list_pipeline(
     // SAFETY: a live host list and the translated root signature.
     unsafe { set_root(host, translated_root) };
     eprintln!(
-        "NATIVE-BIND pipeline pso={pso:#x} host={host_pso:#x} translated graphics={graphics} root={translated_root:p}"
+        "NATIVE-BIND pipeline pso={pso:#x} host={host_pso:#x} translated graphics={graphics} root={translated_root:p} stage={pipeline_stage} vs={vs_len} ps={ps_len}"
     );
+    note_bound_pso(pso, pipeline_stage, vs_len, ps_len);
+    crate::hle::census::note(match pipeline_stage {
+        "Ms" => "Bind.Ms",
+        "Vs" => "Bind.Vs",
+        "Ps" => "Bind.Ps",
+        _ => "Bind.Cs",
+    });
     S_OK as u32 as u64
 }
 
@@ -13285,11 +15754,94 @@ missing_list!(list_begin_query, "List.BeginQuery");
 missing_list!(list_end_query, "List.EndQuery");
 missing_list!(list_resolve_query, "List.ResolveQueryData");
 missing_list!(list_graphics_constant, "List.SetGraphicsRoot32BitConstant");
-missing_list!(
-    list_graphics_constants,
-    "List.SetGraphicsRoot32BitConstants"
-);
 missing_list!(list_allocate_upload, "List.AllocateUploadMemory");
+
+/// The console `SetGraphicsRoot32BitConstants` range: a root parameter index
+/// in one byte and `dest + count` within D3D12's 64-dword limit.
+fn graphics_constants_range(slot: usize, dest: usize, count: usize) -> Result<(), &'static str> {
+    let end = dest.checked_add(count).ok_or("the dword range overflows")?;
+    if slot > u8::MAX as usize {
+        return Err("the root parameter index exceeds one byte");
+    }
+    if end > 64 {
+        return Err("the dword range exceeds the 64-dword root-constant limit");
+    }
+    Ok(())
+}
+
+/// Console slot 40: `SetGraphicsRoot32BitConstants`. The translated graphics
+/// pipeline reads the title's root constants through its `b0` user-data
+/// block, so record the dwords at the title's root parameter and refill
+/// `b0`; without a translated pipeline, forward the host method 1:1.
+extern "system" fn list_graphics_constants(
+    this: *mut ListObject,
+    slot: usize,
+    count: usize,
+    data: usize,
+    dest: usize,
+    _e: usize,
+    _f: usize,
+) -> u64 {
+    list_call(this, "SetGraphicsRoot32BitConstants");
+    if this.is_null() {
+        return E_NOTIMPL as u32 as u64;
+    }
+    // SAFETY: checked non-null; the host list is live.
+    let host = unsafe { (*this).host };
+    if host.is_null() {
+        return E_NOTIMPL as u32 as u64;
+    }
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    if call < 8 || list_trace_enabled() {
+        eprintln!(
+            "D3D12-LIST graphics-constants call={call} root={slot} count={count} dest={dest} data={data:#x} from={}",
+            describe_caller()
+        );
+    }
+    if let Err(reason) = graphics_constants_range(slot, dest, count) {
+        eprintln!(
+            "D3D12-LIST SetGraphicsRoot32BitConstants root={slot} dest={dest} count={count} {reason} -> E_INVALIDARG"
+        );
+        return E_INVALIDARG as u32 as u64;
+    }
+    if count > 0
+        && let Err(reason) = title_span(data, count, std::mem::size_of::<u32>())
+    {
+        eprintln!(
+            "D3D12-LIST SetGraphicsRoot32BitConstants data={data:#x} count={count} refused: {reason} -> E_INVALIDARG"
+        );
+        return E_INVALIDARG as u32 as u64;
+    }
+    let Some(native) = list_native(this)
+        .filter(|native| native.binding.pipeline.host.stage != riptide_shader::HwStage::Cs)
+    else {
+        let call = unsafe {
+            host_method::<HostSetGraphicsRoot32BitConstants>(
+                host,
+                pc::list::SET_GRAPHICS_ROOT_32BIT_CONSTANTS,
+            )
+        };
+        // SAFETY: a live host list; the title's data pointer and count.
+        unsafe {
+            call(
+                host,
+                slot as u32,
+                count as u32,
+                data as *const c_void,
+                dest as u32,
+            )
+        };
+        return S_OK as u32 as u64;
+    };
+    // SAFETY: title_span checked `count` readable dwords.
+    let values = unsafe { std::slice::from_raw_parts(data as *const u32, count) };
+    native
+        .binding
+        .record_constants(slot as u8, dest as u32, values);
+    note_root_constants(slot, dest, values);
+    set_translated_b0(this, native, "graphics constants", true)
+}
 
 /// A console barrier as the host lays it out: type, flags, resource and the
 /// transition/aliasing tail. The UAV barrier names no resource.
@@ -13551,6 +16103,18 @@ extern "system" fn list_clear_rtv(
     let title = resource_by_host(resource)
         .map(|(title, _, _)| title)
         .unwrap_or(0);
+    if frame_probe_active() {
+        eprintln!(
+            "FRAME-PROBE clear frame={} rtv={handle:#x} resource={resource:#x} title={title:#x} color=[{:.3},{:.3},{:.3},{:.3}] draws_in_frame={} rects={}",
+            frame_count(),
+            color[0],
+            color[1],
+            color[2],
+            color[3],
+            PROBE_DRAWS.load(Ordering::Relaxed),
+            count as u32
+        );
+    }
     if title != 0 && title == OFFSCREEN_TITLE.load(Ordering::Relaxed) {
         OFFSCREEN_CLEARS.fetch_add(1, Ordering::Relaxed);
         eprintln!(
@@ -13972,7 +16536,12 @@ fn list_probe_slot(
     // one `register_pso` fills). A flag or foreign pointer never reaches a read.
     const PROBE_BYTES: usize = 64;
     for (name, value) in [("a", a), ("b", b)] {
-        if title_pointer(value, PROBE_BYTES).is_err() {
+        if let Err(reason) = title_pointer(value, PROBE_BYTES) {
+            // A null argument is an absent value, not a hostile pointer; keep
+            // the old silent skip for it and name every other refusal.
+            if value != 0 {
+                eprintln!("D3D12-LIST probe slot={slot} arg={name}={value:#x} refused: {reason}");
+            }
             continue;
         }
         let mut first = [0usize; 8];
@@ -14051,9 +16620,21 @@ extern "system" fn list_missing_unknown(
     _f: usize,
 ) -> u64 {
     list_call(this, "Unknown");
+    let slot = caller_slot();
+    if let Some(slot) = slot {
+        static SLOTS: OnceLock<Mutex<std::collections::BTreeSet<u32>>> = OnceLock::new();
+        let first = SLOTS
+            .get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(slot);
+        if first {
+            eprintln!("LIST-MISSING-SLOT slot={slot} from={}", describe_caller());
+        }
+    }
     if list_trace_enabled() {
         eprintln!(
-            "D3D12-LIST unknown this={this:p} a={_a:#x} b={_b:#x} c={_c:#x} d={_d:#x} e={_e:#x} f={_f:#x} from={}",
+            "D3D12-LIST unknown this={this:p} slot={slot:?} a={_a:#x} b={_b:#x} c={_c:#x} d={_d:#x} e={_e:#x} f={_f:#x} from={}",
             describe_caller()
         );
     }
@@ -14077,6 +16658,8 @@ fn list_vtable() -> &'static ListVTable {
         table[pc::list::COPY_BUFFER_REGION] = list_copy as *const () as usize;
         table[pc::list::COPY_TEXTURE_REGION] = list_copy as *const () as usize;
         table[pc::list::COPY_RESOURCE] = list_copy as *const () as usize;
+        // Console slot 85 (newer layout; old 83): CopyTextureRegionX.
+        table[85] = list_copy_texture_region_x as *const () as usize;
         table[19] = list_resolve as *const () as usize;
         table[20] = list_topology as *const () as usize;
         table[21] = list_viewports as *const () as usize;
@@ -14294,6 +16877,7 @@ extern "system" fn create_command_list_x(
         root_views: [0; 8],
     });
     let pointer = Box::into_raw(list);
+    note_current_list(pointer);
     list_objects()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -15846,11 +18430,1173 @@ fn twin_use(resource: *mut ResourceObject, colour: bool, write: bool) -> bool {
     if copy {
         let count = DEPTH_TWIN_SYNCS.fetch_add(1, Ordering::Relaxed) + 1;
         eprintln!(
-            "D3D12-TWIN sync count={count} colour={colour} write={write} -> copy {} (the reference records this at list close; the depth-plane pass is not recorded yet, named limitation)",
+            "D3D12-TWIN sync count={count} colour={colour} write={write} -> copy {} at list close",
             if colour { "depth->twin" } else { "twin->depth" }
         );
     }
+    if colour && write {
+        // SAFETY: `resource` is a live wrapper (the map key above).
+        let format = unsafe { (*resource).desc.format };
+        if has_stencil_plane(format) {
+            eprintln!(
+                "D3D12-TWIN UAV view console_depth={format:#x} (the pass is queued when its descriptor table binds)"
+            );
+        }
+    }
     copy
+}
+
+// ---- depth-plane pass -----------------------------------------------------
+//
+// The reference draws a depth plane's colour twin into the plane with a
+// full-screen triangle whose pixel shader returns the twin's texel as
+// `SV_Depth` (`victory-gpu/src/host.rs`: `PLANE_CORNERS`, `PLANE_FLOATS`,
+// `PLANE_STEPS` and `record_plane_pass`). The loader has no runtime HLSL
+// compiler, so the three shaders are compiled offline with dxc and checked in
+// as DXIL containers; this pass is exactly the reference's, AOT.
+
+const PLANE_PASS_VS: &[u8] = include_bytes!("../../assets/plane-pass/corner.dxil");
+const PLANE_PASS_PS_FLOATS: &[u8] = include_bytes!("../../assets/plane-pass/plane_float.dxil");
+const PLANE_PASS_PS_STEPS: &[u8] = include_bytes!("../../assets/plane-pass/plane_uint.dxil");
+const PLANE_PASS_VS_DXBC: &[u8] = include_bytes!("../../assets/plane-pass/corner.dxbc");
+const PLANE_PASS_PS_FLOATS_DXBC: &[u8] = include_bytes!("../../assets/plane-pass/plane_float.dxbc");
+const PLANE_PASS_PS_STEPS_DXBC: &[u8] = include_bytes!("../../assets/plane-pass/plane_uint.dxbc");
+
+/// The shader containers to use. The reference compiles the same HLSL with
+/// `D3DCompile` to SM 5.1 DXBC; dxc produces SM 6.0 DXIL. `RIPTIDE_PLANE_DXBC`
+/// selects the DXBC assets for a driver that rejects the DXIL version.
+fn plane_use_dxbc() -> bool {
+    std::env::var_os("RIPTIDE_PLANE_DXBC").is_some()
+}
+
+/// The vertex shader of the plane pass (a full-screen triangle from
+/// `SV_VertexID`).
+fn plane_pass_vs() -> &'static [u8] {
+    if plane_use_dxbc() {
+        PLANE_PASS_VS_DXBC
+    } else {
+        PLANE_PASS_VS
+    }
+}
+
+/// The pixel shader of the plane pass: the float twin (`PLANE_FLOATS`) or the
+/// 16-bit step twin (`PLANE_STEPS`).
+fn plane_pass_ps(steps: bool) -> &'static [u8] {
+    match (plane_use_dxbc(), steps) {
+        (true, true) => PLANE_PASS_PS_STEPS_DXBC,
+        (true, false) => PLANE_PASS_PS_FLOATS_DXBC,
+        (false, true) => PLANE_PASS_PS_STEPS,
+        (false, false) => PLANE_PASS_PS_FLOATS,
+    }
+}
+
+/// The depth-stencil format the pass writes for a console depth format, as the
+/// reference maps it: 19 -> 20, 44 -> 45, and the 16-bit depth-with-stencil
+/// family hosts as 45/46/47. `None`: the format has no depth plane the pass can
+/// write.
+fn plane_dsv_format(console_format: u32) -> Option<u32> {
+    match pc_format(console_format) {
+        19 => Some(20),
+        44 => Some(45),
+        45..=47 => Some(pc_format(console_format)),
+        _ => None,
+    }
+}
+
+/// Whether the pass reads the twin as 16-bit steps (`PLANE_STEPS`) rather than
+/// floats (`PLANE_FLOATS`): the R16 twin family.
+fn plane_steps(console_format: u32) -> bool {
+    depth_twin_format(console_format) == Some(53)
+}
+
+/// A queued plane pass: the depth resource, its plane twin and the console
+/// description, taken when the twin is used as unordered access in a list.
+#[derive(Clone, Copy)]
+struct PlaneRequest {
+    depth: usize,
+    plane: usize,
+    desc: ResourceDesc,
+}
+
+static PLANE_REQUESTS: OnceLock<Mutex<HashMap<usize, Vec<PlaneRequest>>>> = OnceLock::new();
+
+fn plane_requests() -> &'static Mutex<HashMap<usize, Vec<PlaneRequest>>> {
+    PLANE_REQUESTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Host UAV descriptors of a depth-plane twin, keyed by the host descriptor
+/// handle the view was written to. A bound descriptor table names the cell, so
+/// the pass can be queued for the list that binds it (the reference's
+/// `twin_use`).
+static TWIN_VIEWS: OnceLock<Mutex<HashMap<u64, PlaneRequest>>> = OnceLock::new();
+
+fn twin_views() -> &'static Mutex<HashMap<u64, PlaneRequest>> {
+    TWIN_VIEWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_twin_view(host_handle: u64, request: PlaneRequest) {
+    if host_handle == 0 {
+        return;
+    }
+    twin_views()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(host_handle, request);
+}
+
+/// Register a depth-plane twin UAV under both the host descriptor handle and
+/// the title's own descriptor handle (the handle the title binds is its shadow
+/// address, which the mirror turns into the host handle).
+fn register_twin_view_both(host_handle: u64, title_handle: u64, request: PlaneRequest) {
+    register_twin_view(host_handle, request);
+    if title_handle != 0 && title_handle != host_handle {
+        register_twin_view(title_handle, request);
+    }
+    let registered = TWIN_VIEWS_REGISTERED.fetch_add(1, Ordering::Relaxed) + 1;
+    if registered <= 4 {
+        let heap = heap_for_handle(title_handle);
+        eprintln!(
+            "D3D12-TWIN view registered host_handle={host_handle:#x} title_handle={title_handle:#x} heap={:?} depth={:#x}",
+            heap.map(|record| (record.start, record.host_start, record.stride)),
+            request.depth
+        );
+    }
+}
+
+static TWIN_VIEWS_REGISTERED: AtomicU64 = AtomicU64::new(0);
+static TWIN_VIEW_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+static TWIN_VIEW_HITS: AtomicU64 = AtomicU64::new(0);
+static TWIN_VIEW_ZERO_LIST: AtomicU64 = AtomicU64::new(0);
+static TWIN_VIEW_COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// The title copies a UAV descriptor into the heap ring it binds
+/// (`CopyDescriptorsSimple`). Carry the twin-view mapping along the copy so the
+/// bind of the destination cell names the twin.
+fn propagate_twin_views(
+    src_title: u64,
+    dst_title: u64,
+    src_host: u64,
+    dst_host: u64,
+    count: u64,
+    src_stride: u64,
+    dst_stride: u64,
+) {
+    if count == 0 || src_stride == 0 || dst_stride == 0 {
+        return;
+    }
+    let mut moved = Vec::new();
+    {
+        let views = twin_views()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for (&key, &request) in views.iter() {
+            let index = if key >= src_title
+                && key < src_title.saturating_add(count.saturating_mul(src_stride))
+            {
+                (key - src_title) / src_stride
+            } else if key >= src_host
+                && key < src_host.saturating_add(count.saturating_mul(src_stride))
+            {
+                (key - src_host) / src_stride
+            } else {
+                continue;
+            };
+            moved.push((
+                dst_host.saturating_add(index.saturating_mul(dst_stride)),
+                dst_title.saturating_add(index.saturating_mul(dst_stride)),
+                request,
+            ));
+        }
+    }
+    for (host_handle, title_handle, request) in moved {
+        register_twin_view_both(host_handle, title_handle, request);
+        TWIN_VIEW_COPIES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn queue_plane_request(list: usize, request: PlaneRequest, reason: &'static str) -> bool {
+    if list == 0 {
+        return false;
+    }
+    let mut map = plane_requests()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let bucket = map.entry(list).or_default();
+    if bucket.iter().any(|queued| queued.depth == request.depth) {
+        return false;
+    }
+    bucket.push(request);
+    let _ = reason;
+    true
+}
+
+thread_local! {
+    /// The list this thread is recording. Set when a host list is made or
+    /// reset, cleared at close. A UAV view of a depth twin is made while its
+    /// list records, so this names the list the pass belongs to.
+    static CURRENT_LIST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn note_current_list(this: *mut ListObject) {
+    CURRENT_LIST.with(|cell| cell.set(this as usize));
+}
+
+/// Host views the plane pass makes: a texture-array SRV of the twin and a
+/// texture-array DSV of the depth plane, one per mip and slice.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PlaneSrvDesc {
+    format: u32,
+    view_dimension: u32,
+    shader4_component_mapping: u32,
+    _pad: u32,
+    most_detailed_mip: u32,
+    mip_levels: u32,
+    first_array_slice: u32,
+    array_size: u32,
+    plane_slice: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PlaneDsvDesc {
+    format: u32,
+    view_dimension: u32,
+    mip_slice: u32,
+    first_array_slice: u32,
+    array_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PlaneViewport {
+    top_left_x: f32,
+    top_left_y: f32,
+    width: f32,
+    height: f32,
+    min_depth: f32,
+    max_depth: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PlaneRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+const PLANE_VIEWS: u32 = 256;
+const PLANE_DESCRIPTOR_HEAP_CBV_SRV_UAV: u32 = 1;
+const PLANE_DESCRIPTOR_HEAP_DSV: u32 = 2;
+const PLANE_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE: u32 = 1;
+const PLANE_SRV_DIMENSION_TEXTURE2DARRAY: u32 = 5;
+const PLANE_DSV_DIMENSION_TEXTURE2DARRAY: u32 = 4;
+const PLANE_DEFAULT_SHADER_4_COMPONENT_MAPPING: u32 = 0x1688;
+const PLANE_SRV_FORMAT_R32_FLOAT: u32 = 41;
+const PLANE_SRV_FORMAT_R16_UINT: u32 = 57;
+const PLANE_STATE_UNORDERED_ACCESS: u32 = 0x8;
+const PLANE_STATE_DEPTH_WRITE: u32 = 0x10;
+const PLANE_STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80;
+const PLANE_STATE_SHADER_RESOURCE: u32 = 0xc0;
+const PLANE_FILL_MODE_SOLID: u32 = 3;
+const PLANE_CULL_MODE_NONE: u32 = 1;
+const PLANE_DEPTH_WRITE_MASK_ALL: u32 = 1;
+const PLANE_COMPARISON_FUNC_ALWAYS: u32 = 8;
+const PLANE_STENCIL_OP_KEEP: u32 = 1;
+const PLANE_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE: u32 = 3;
+const PLANE_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4;
+
+/// The pass's descriptor heaps (SRVs shader-visible, DSVs not) and the slot
+/// ring shared by both. Made once per device.
+#[derive(Clone, Copy)]
+struct PlanePass {
+    device: usize,
+    srv_heap: *mut c_void,
+    srv_cpu: u64,
+    srv_gpu: u64,
+    srv_step: u32,
+    /// Owns the DSV heap (the descriptors are CPU handles, so the heap is kept
+    /// alive only by its COM reference).
+    _dsv_heap: *mut c_void,
+    dsv_cpu: u64,
+    dsv_step: u32,
+}
+
+static PLANE_PASS: OnceLock<Mutex<Option<PlanePass>>> = OnceLock::new();
+// SAFETY: D3D12 objects are free-threaded; the heap pointers are only read
+// under the mutex.
+unsafe impl Send for PlanePass {}
+unsafe impl Sync for PlanePass {}
+/// Root signature and pipeline, by (16-bit steps, depth-stencil format).
+type PlanePipelines = HashMap<(bool, u32), (usize, usize)>;
+static PLANE_PIPELINES: OnceLock<Mutex<PlanePipelines>> = OnceLock::new();
+static PLANE_VIEW_NEXT: AtomicU32 = AtomicU32::new(0);
+static PLANE_PASSES: AtomicU64 = AtomicU64::new(0);
+static PLANE_PASS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// A dispatch ran since the last pass: a depth twin may have been written.
+static PLANE_TWIN_WRITTEN: AtomicBool = AtomicBool::new(false);
+
+/// Fill this list's bucket with the stencil-format twins whose UAV views the
+/// title made, when a dispatch has run since the last pass. The reference
+/// records the pass for a twin its list wrote; the loader's views are not tied
+/// to one dispatch, so a dispatch since the last pass stands for the write.
+fn queue_written_plane_passes(this: *mut ListObject) {
+    if this.is_null() {
+        return;
+    }
+    if std::env::var_os("RIPTIDE_PLANE_OFF").is_some() {
+        return;
+    }
+    // A compute list cannot take the draw; keep the flag for the next direct
+    // list rather than dropping the pass.
+    if unsafe { (*this).kind } != 0 {
+        return;
+    }
+    let forced = std::env::var_os("RIPTIDE_PLANE_PASS_ALL").is_some();
+    let written = PLANE_TWIN_WRITTEN.swap(false, Ordering::Relaxed);
+    if !forced && !written {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let requests: Vec<PlaneRequest> = {
+        let views = twin_views()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut out = Vec::new();
+        for request in views.values() {
+            if !has_stencil_plane(request.desc.format) {
+                continue;
+            }
+            if seen.insert(request.depth) {
+                out.push(*request);
+            }
+        }
+        out
+    };
+    if requests.is_empty() {
+        return;
+    }
+    let mut map = plane_requests()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let bucket = map.entry(this as usize).or_default();
+    for request in requests {
+        if !bucket.iter().any(|queued| queued.depth == request.depth) {
+            bucket.push(request);
+        }
+    }
+}
+
+fn plane_states() -> &'static Mutex<HashMap<usize, u32>> {
+    static STATES: OnceLock<Mutex<HashMap<usize, u32>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn plane_lookup_state(map: &HashMap<usize, u32>, key: usize, default: u32) -> u32 {
+    *map.get(&key).unwrap_or(&default)
+}
+
+fn plane_pass_for(device: *mut c_void) -> Option<PlanePass> {
+    if device.is_null() {
+        return None;
+    }
+    let slot = PLANE_PASS.get_or_init(|| Mutex::new(None));
+    {
+        let guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(pass) = *guard
+            && pass.device == device as usize
+        {
+            return Some(pass);
+        }
+    }
+    // SAFETY: the host device lives for the process.
+    let create = unsafe {
+        host_method::<HostCreateDescriptorHeap>(device, pc::device::CREATE_DESCRIPTOR_HEAP)
+    };
+    let mut srv_heap: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the host device and our out pointer.
+    let hr = unsafe {
+        create(
+            device,
+            &DescriptorHeapDesc {
+                kind: PLANE_DESCRIPTOR_HEAP_CBV_SRV_UAV,
+                count: PLANE_VIEWS,
+                flags: PLANE_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                nodes: 0,
+            },
+            &IID_ID3D12_DESCRIPTOR_HEAP,
+            &mut srv_heap,
+        )
+    };
+    if hr < 0 || srv_heap.is_null() {
+        eprintln!("D3D12-TWIN plane pass SRV heap create failed hr={hr:#x} (no pass)");
+        return None;
+    }
+    let mut dsv_heap: *mut c_void = std::ptr::null_mut();
+    // SAFETY: as above; a DSV heap need not be shader-visible.
+    let hr = unsafe {
+        create(
+            device,
+            &DescriptorHeapDesc {
+                kind: PLANE_DESCRIPTOR_HEAP_DSV,
+                count: PLANE_VIEWS,
+                flags: 0,
+                nodes: 0,
+            },
+            &IID_ID3D12_DESCRIPTOR_HEAP,
+            &mut dsv_heap,
+        )
+    };
+    if hr < 0 || dsv_heap.is_null() {
+        eprintln!("D3D12-TWIN plane pass DSV heap create failed hr={hr:#x} (no pass)");
+        // SAFETY: a heap we made.
+        unsafe { host_release(srv_heap) };
+        return None;
+    }
+    let handle = |heap: *mut c_void, slot: usize| {
+        let get = unsafe { host_method::<HostHeapHandle>(heap, slot) };
+        let mut value = 0u64;
+        // SAFETY: a live heap and our out value.
+        unsafe { get(heap, &mut value) };
+        value
+    };
+    let srv_cpu = handle(srv_heap, pc::heap::GET_CPU_DESCRIPTOR_HANDLE_FOR_HEAP_START);
+    let srv_gpu = handle(srv_heap, pc::heap::GET_GPU_DESCRIPTOR_HANDLE_FOR_HEAP_START);
+    let dsv_cpu = handle(dsv_heap, pc::heap::GET_CPU_DESCRIPTOR_HANDLE_FOR_HEAP_START);
+    // SAFETY: the host device and the descriptor-heap types.
+    let increment = unsafe {
+        host_method::<HostDescriptorIncrement>(
+            device,
+            pc::device::GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE,
+        )
+    };
+    let srv_step = unsafe { increment(device, PLANE_DESCRIPTOR_HEAP_CBV_SRV_UAV) };
+    let dsv_step = unsafe { increment(device, PLANE_DESCRIPTOR_HEAP_DSV) };
+    let pass = PlanePass {
+        device: device as usize,
+        srv_heap,
+        srv_cpu,
+        srv_gpu,
+        srv_step,
+        _dsv_heap: dsv_heap,
+        dsv_cpu,
+        dsv_step,
+    };
+    let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+    *guard = Some(pass);
+    eprintln!(
+        "D3D12-TWIN plane pass heaps srv={srv_heap:p} dsv={dsv_heap:p} step={srv_step}/{dsv_step} cpu={srv_cpu:#x}/{dsv_cpu:#x} gpu={srv_gpu:#x}"
+    );
+    Some(pass)
+}
+
+fn plane_default_blend() -> HostRenderTargetBlendDesc {
+    HostRenderTargetBlendDesc {
+        blend_enable: 0,
+        logic_op_enable: 0,
+        src_blend: 1,  // D3D12_BLEND_ONE
+        dest_blend: 0, // D3D12_BLEND_ZERO
+        blend_op: 1,   // D3D12_BLEND_OP_ADD
+        src_blend_alpha: 1,
+        dest_blend_alpha: 0,
+        blend_op_alpha: 1,
+        logic_op: 0, // D3D12_LOGIC_OP_NOOP
+        write_mask: 0xf,
+        _pad: [0; 3],
+    }
+}
+
+fn plane_pipeline_for(
+    device: *mut c_void,
+    steps: bool,
+    dsv_format: u32,
+) -> Option<(*mut c_void, *mut c_void)> {
+    let cache = PLANE_PIPELINES.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(&(root, pipeline)) = guard.get(&(steps, dsv_format)) {
+            return Some((root as *mut c_void, pipeline as *mut c_void));
+        }
+    }
+    let ps = plane_pass_ps(steps);
+    let create_root = unsafe {
+        host_method::<HostCreateRootSignature>(device, pc::device::CREATE_ROOT_SIGNATURE)
+    };
+    let mut root: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the pixel shader carries the serialized root signature in its
+    // RTS0 part; the host reads it from the container (the reference passes the
+    // same blob).
+    let hr = unsafe {
+        create_root(
+            device,
+            0,
+            ps.as_ptr().cast(),
+            ps.len(),
+            &IID_ID3D12_ROOT_SIGNATURE,
+            &mut root,
+        )
+    };
+    if hr < 0 || root.is_null() {
+        eprintln!(
+            "D3D12-TWIN plane pass root signature failed hr={hr:#x} steps={steps} dsv={dsv_format}"
+        );
+        return None;
+    }
+    let vs = plane_pass_vs();
+    let bytecode = |bytes: &[u8]| ComputeShaderBytecode {
+        code: bytes.as_ptr().cast(),
+        size: bytes.len(),
+    };
+    let stencil = HostStencilOpDesc {
+        stencil_fail_op: PLANE_STENCIL_OP_KEEP,
+        stencil_depth_fail_op: PLANE_STENCIL_OP_KEEP,
+        stencil_pass_op: PLANE_STENCIL_OP_KEEP,
+        stencil_func: PLANE_COMPARISON_FUNC_ALWAYS,
+    };
+    let desc = HostGraphicsPipelineDesc {
+        root_signature: root,
+        vs: bytecode(vs),
+        ps: bytecode(ps),
+        ds: ComputeShaderBytecode {
+            code: std::ptr::null(),
+            size: 0,
+        },
+        hs: ComputeShaderBytecode {
+            code: std::ptr::null(),
+            size: 0,
+        },
+        gs: ComputeShaderBytecode {
+            code: std::ptr::null(),
+            size: 0,
+        },
+        stream_output: HostStreamOutputDesc {
+            so_declaration: std::ptr::null(),
+            num_entries: 0,
+            _pad: 0,
+            buffer_strides: std::ptr::null(),
+            num_strides: 0,
+            rasterized_stream: 0,
+        },
+        blend: HostBlendDesc {
+            alpha_to_coverage_enable: 0,
+            independent_blend_enable: 0,
+            render_target: [plane_default_blend(); 8],
+        },
+        sample_mask: u32::MAX,
+        rasterizer: HostRasterizerDesc {
+            fill_mode: PLANE_FILL_MODE_SOLID,
+            cull_mode: PLANE_CULL_MODE_NONE,
+            front_counter_clockwise: 0,
+            depth_bias: 0,
+            depth_bias_clamp: 0.0,
+            slope_scaled_depth_bias: 0.0,
+            depth_clip_enable: 1,
+            multisample_enable: 0,
+            antialiased_line_enable: 0,
+            forced_sample_count: 0,
+            conservative_raster: 0,
+        },
+        depth_stencil: HostDepthStencilDesc {
+            depth_enable: 1,
+            depth_write_mask: PLANE_DEPTH_WRITE_MASK_ALL,
+            depth_func: PLANE_COMPARISON_FUNC_ALWAYS,
+            stencil_enable: 0,
+            stencil_read_mask: 0xff,
+            stencil_write_mask: 0xff,
+            _pad: [0; 2],
+            front_face: stencil,
+            back_face: stencil,
+        },
+        input_layout: HostInputLayoutDesc {
+            elements: std::ptr::null(),
+            count: 0,
+            _pad: 0,
+        },
+        strip_cut: 0,
+        topology: PLANE_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        num_render_targets: 0,
+        rtv_formats: [0; 8],
+        dsv_format,
+        sample_desc: HostSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        node_mask: 0,
+        cached_pso: ComputeCachedState {
+            blob: std::ptr::null(),
+            size: 0,
+        },
+        flags: 0,
+    };
+    let create = unsafe {
+        host_method::<HostCreateGraphicsPipelineState>(
+            device,
+            pc::device::CREATE_GRAPHICS_PIPELINE_STATE,
+        )
+    };
+    let mut pipeline: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the device, the description and the embedded shader bytes live
+    // through the call.
+    let hr = unsafe { create(device, &desc, &IID_ID3D12_PIPELINE_STATE, &mut pipeline) };
+    if hr < 0 || pipeline.is_null() {
+        eprintln!(
+            "D3D12-TWIN plane pass pipeline failed hr={hr:#x} steps={steps} dsv={dsv_format}"
+        );
+        return None;
+    }
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    guard.insert((steps, dsv_format), (root as usize, pipeline as usize));
+    eprintln!(
+        "D3D12-TWIN plane pass pipeline steps={steps} dsv={dsv_format} root={root:p} pso={pipeline:p}"
+    );
+    Some((root, pipeline))
+}
+
+/// Record the reference's pass: one full-screen triangle per mip and slice of
+/// `depth`, its pixel shader writing `plane`'s texel as `SV_Depth`.
+fn record_plane_pass(
+    list: *mut c_void,
+    device: *mut c_void,
+    depth: *mut c_void,
+    plane: *mut c_void,
+    desc: &ResourceDesc,
+) -> bool {
+    let Some(pass) = plane_pass_for(device) else {
+        return false;
+    };
+    let Some(dsv_format) = plane_dsv_format(desc.format) else {
+        return false;
+    };
+    let steps = plane_steps(desc.format);
+    let Some((root, pipeline)) = plane_pipeline_for(device, steps, dsv_format) else {
+        return false;
+    };
+    if std::env::var_os("RIPTIDE_PLANE_PSO_ONLY").is_some() {
+        return true;
+    }
+    // SAFETY: host device and list methods at their PC slots.
+    let create_srv =
+        unsafe { host_method::<HostCreateView>(device, pc::device::CREATE_SHADER_RESOURCE_VIEW) };
+    let create_dsv =
+        unsafe { host_method::<HostCreateView>(device, pc::device::CREATE_DEPTH_STENCIL_VIEW) };
+    let set_heaps =
+        unsafe { host_method::<HostSetDescriptorHeaps>(list, pc::list::SET_DESCRIPTOR_HEAPS) };
+    let set_root = unsafe {
+        host_method::<HostSetGraphicsRootSignature>(list, pc::list::SET_GRAPHICS_ROOT_SIGNATURE)
+    };
+    let set_pso =
+        unsafe { host_method::<HostSetPipelineState>(list, pc::list::SET_PIPELINE_STATE) };
+    let set_table = unsafe {
+        host_method::<HostSetGraphicsRootDescriptorTable>(
+            list,
+            pc::list::SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE,
+        )
+    };
+    let set_targets =
+        unsafe { host_method::<HostOMSetRenderTargets>(list, pc::list::OM_SET_RENDER_TARGETS) };
+    let set_viewports =
+        unsafe { host_method::<HostRSSetViewports>(list, pc::list::RS_SET_VIEWPORTS) };
+    let set_scissors =
+        unsafe { host_method::<HostRSSetScissorRects>(list, pc::list::RS_SET_SCISSOR_RECTS) };
+    let set_topology = unsafe {
+        host_method::<HostIASetPrimitiveTopology>(list, pc::list::IA_SET_PRIMITIVE_TOPOLOGY)
+    };
+    let draw = unsafe { host_method::<HostDrawInstanced>(list, pc::list::DRAW_INSTANCED) };
+    let slices = u32::from(desc.depth_or_array_size.max(1));
+    let mips = u32::from(desc.mip_levels.max(1));
+    let srv_format = if steps {
+        PLANE_SRV_FORMAT_R16_UINT
+    } else {
+        PLANE_SRV_FORMAT_R32_FLOAT
+    };
+    let heaps = [pass.srv_heap];
+    for slice in 0..slices {
+        for mip in 0..mips {
+            let slot = PLANE_VIEW_NEXT.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let srv_cpu = pass.srv_cpu + u64::from(slot) * u64::from(pass.srv_step);
+            let srv_gpu = pass.srv_gpu + u64::from(slot) * u64::from(pass.srv_step);
+            let dsv_cpu = pass.dsv_cpu + u64::from(slot) * u64::from(pass.dsv_step);
+            let srv = PlaneSrvDesc {
+                format: srv_format,
+                view_dimension: PLANE_SRV_DIMENSION_TEXTURE2DARRAY,
+                shader4_component_mapping: PLANE_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                _pad: 0,
+                most_detailed_mip: mip,
+                mip_levels: 1,
+                first_array_slice: slice,
+                array_size: 1,
+                plane_slice: 0,
+            };
+            let dsv = PlaneDsvDesc {
+                format: dsv_format,
+                // A single-slice texture takes a TEXTURE2D depth view; an
+                // array takes one TEXTURE2DARRAY slice.
+                view_dimension: if desc.depth_or_array_size <= 1 {
+                    3 // D3D12_DSV_DIMENSION_TEXTURE2D
+                } else {
+                    PLANE_DSV_DIMENSION_TEXTURE2DARRAY
+                },
+                mip_slice: mip,
+                first_array_slice: slice,
+                array_size: 1,
+            };
+            let width = ((desc.width >> mip).max(1)) as u32;
+            let height = (desc.height >> mip).max(1);
+            let dsv_handle = HostCpuDescriptorHandle { ptr: dsv_cpu };
+            let viewport = PlaneViewport {
+                top_left_x: 0.0,
+                top_left_y: 0.0,
+                width: width as f32,
+                height: height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let scissor = PlaneRect {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            };
+            // SAFETY: a live list, a slot of our heaps, the live depth/plane
+            // resources and the pass's objects (which live for the process).
+            unsafe {
+                create_srv(device, plane, (&raw const srv).cast(), srv_cpu);
+                create_dsv(device, depth, (&raw const dsv).cast(), dsv_cpu);
+                set_heaps(list, 1, heaps.as_ptr());
+                set_root(list, root);
+                set_pso(list, pipeline);
+                set_table(list, 0, srv_gpu);
+                set_targets(list, 0, std::ptr::null(), 0, &dsv_handle);
+                set_viewports(list, 1, (&raw const viewport).cast());
+                set_scissors(list, 1, (&raw const scissor).cast());
+                set_topology(list, PLANE_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                draw(list, 3, 1, 0, 0);
+            }
+            PLANE_PASSES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    true
+}
+
+/// Move a resource between the states the pass needs, skipping a no-op.
+fn plane_transition(list: *mut c_void, resource: *mut c_void, before: u32, after: u32) {
+    if resource.is_null() || before == after {
+        return;
+    }
+    let barrier = Barrier {
+        kind: 0,
+        flags: 0,
+        first: resource,
+        second: 0xffff_ffff | (u64::from(before) << 32),
+        last: u64::from(after),
+    };
+    // SAFETY: a live list and one transition barrier.
+    let call = unsafe { host_method::<HostResourceBarrier>(list, pc::list::RESOURCE_BARRIER) };
+    unsafe { call(list, 1, &barrier) };
+}
+
+/// A one-texel readback of the depth plane and its twin, recorded on the first
+/// pass and read at present. `RIPTIDE_PLANE_READBACK=1` arms it; the probe runs
+/// on the title's own device, the one the pass records into.
+#[derive(Clone, Copy)]
+struct PlaneProbe {
+    depth: usize,
+    twin: usize,
+    depth_format: u32,
+    twin_format: u32,
+    steps: bool,
+}
+
+/// The probe copies a 64x64 region; the row pitch is wide enough for 64
+/// D32_FLOAT_S8X24 texels (64 * 8 bytes).
+const PLANE_PROBE_SIDE: u32 = 64;
+const PLANE_PROBE_PITCH: u32 = 512;
+
+static PLANE_PROBE: OnceLock<Mutex<Option<PlaneProbe>>> = OnceLock::new();
+static PLANE_PROBE_READY: AtomicBool = AtomicBool::new(false);
+/// The probe runs once (the readback buffers hold one region).
+static PLANE_PROBE_ARMED: AtomicBool = AtomicBool::new(false);
+
+fn plane_probe_slot() -> &'static Mutex<Option<PlaneProbe>> {
+    PLANE_PROBE.get_or_init(|| Mutex::new(None))
+}
+
+/// Create the two READBACK buffers once; `(probe, created_now)`.
+fn ensure_plane_probe(device: *mut c_void) -> Option<(PlaneProbe, bool)> {
+    let mut slot = plane_probe_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(probe) = *slot {
+        return Some((probe, false));
+    }
+    let create = unsafe {
+        host_method::<HostCreateCommittedResource>(device, pc::device::CREATE_COMMITTED_RESOURCE)
+    };
+    let heap = HeapProperties {
+        heap_type: D3D12_HEAP_TYPE_READBACK,
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 0,
+        visible_node_mask: 0,
+    };
+    let desc = ResourceDesc {
+        dimension: 1,
+        width: (PLANE_PROBE_PITCH as u64) * (PLANE_PROBE_SIDE as u64),
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_count: 1,
+        layout: 1,
+        ..ResourceDesc::default()
+    };
+    let mut depth: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the host device, a READBACK heap and our out pointer.
+    let hr = unsafe {
+        create(
+            device,
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            std::ptr::null(),
+            &IID_ID3D12_RESOURCE,
+            &mut depth,
+        )
+    };
+    if hr < 0 || depth.is_null() {
+        eprintln!("D3D12-TWIN plane probe depth readback create failed hr={hr:#x}");
+        return None;
+    }
+    let mut twin: *mut c_void = std::ptr::null_mut();
+    // SAFETY: as above.
+    let hr = unsafe {
+        create(
+            device,
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            std::ptr::null(),
+            &IID_ID3D12_RESOURCE,
+            &mut twin,
+        )
+    };
+    if hr < 0 || twin.is_null() {
+        eprintln!("D3D12-TWIN plane probe twin readback create failed hr={hr:#x}");
+        // SAFETY: a resource we made.
+        unsafe { host_release(depth) };
+        return None;
+    }
+    let probe = PlaneProbe {
+        depth: depth as usize,
+        twin: twin as usize,
+        depth_format: 0,
+        twin_format: 0,
+        steps: false,
+    };
+    *slot = Some(probe);
+    eprintln!("D3D12-TWIN plane probe readbacks depth={depth:p} twin={twin:p}");
+    Some((probe, true))
+}
+
+fn plane_copy_texel(list: *mut c_void, source: *mut c_void, format: u32, readback: *mut c_void) {
+    let copy = unsafe { host_method::<HostCopyTextureRegion>(list, pc::list::COPY_TEXTURE_REGION) };
+    let source_location = TextureCopyLocation {
+        resource: source,
+        kind: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        _pad: 0,
+        placed: PlacedFootprint::default(),
+    };
+    let destination = TextureCopyLocation {
+        resource: readback,
+        kind: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        _pad: 0,
+        placed: PlacedFootprint {
+            offset: 0,
+            footprint: SubresourceFootprint {
+                format,
+                width: PLANE_PROBE_SIDE,
+                height: PLANE_PROBE_SIDE,
+                depth: 1,
+                row_pitch: PLANE_PROBE_PITCH,
+            },
+        },
+    };
+    let region = Box3 {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: PLANE_PROBE_SIDE,
+        bottom: PLANE_PROBE_SIDE,
+        back: 1,
+    };
+    // SAFETY: a live list, a COPY_SOURCE texture, a COPY_DEST READBACK buffer
+    // and the region the footprint describes.
+    unsafe { copy(list, &destination, 0, 0, 0, &source_location, &region) };
+}
+
+/// Record the one-texel readback of the first pass; the caller has put `depth`
+/// and `twin` in COPY_SOURCE.
+fn record_plane_probe(
+    list: *mut c_void,
+    device: *mut c_void,
+    depth: *mut c_void,
+    twin: *mut c_void,
+    dsv_format: u32,
+    steps: bool,
+) {
+    let Some((mut probe, fresh)) = ensure_plane_probe(device) else {
+        return;
+    };
+    if !fresh {
+        return;
+    }
+    let twin_format = if steps {
+        PLANE_SRV_FORMAT_R16_UINT
+    } else {
+        PLANE_SRV_FORMAT_R32_FLOAT
+    };
+    probe.depth_format = dsv_format;
+    probe.twin_format = twin_format;
+    probe.steps = steps;
+    plane_copy_texel(list, depth, dsv_format, probe.depth as *mut c_void);
+    plane_copy_texel(list, twin, twin_format, probe.twin as *mut c_void);
+    let mut slot = plane_probe_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *slot = Some(probe);
+    PLANE_PROBE_READY.store(true, Ordering::Relaxed);
+    PLANE_PROBE_ARMED.store(true, Ordering::Relaxed);
+}
+
+/// Map the probe once and report the depth texel against the twin texel.
+fn log_plane_probe() {
+    if !PLANE_PROBE_READY.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let probe = {
+        let mut slot = plane_probe_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        slot.take()
+    };
+    let Some(probe) = probe else {
+        return;
+    };
+    let map = |resource: *mut c_void| -> Option<*mut c_void> {
+        let call = unsafe { host_method::<HostResourceMap>(resource, pc::resource::MAP) };
+        let mut pointer: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a live READBACK buffer and our out pointer.
+        let hr = unsafe { call(resource, 0, std::ptr::null(), &mut pointer) };
+        (hr >= 0 && !pointer.is_null()).then_some(pointer)
+    };
+    let unmap = |resource: *mut c_void| {
+        let call = unsafe { host_method::<HostResourceUnmap>(resource, pc::resource::UNMAP) };
+        // SAFETY: the same live READBACK buffer, subresource 0.
+        unsafe { call(resource, 0, std::ptr::null()) };
+    };
+    let Some(depth_pointer) = map(probe.depth as *mut c_void) else {
+        eprintln!("D3D12-TWIN plane probe depth map failed");
+        return;
+    };
+    let Some(twin_pointer) = map(probe.twin as *mut c_void) else {
+        eprintln!("D3D12-TWIN plane probe twin map failed");
+        return;
+    };
+    let twin_bpp = if probe.steps { 2u32 } else { 4u32 };
+    let mut found = 0u32;
+    let mut matched = 0u32;
+    let mut reported = false;
+    for y in 0..PLANE_PROBE_SIDE {
+        for x in 0..PLANE_PROBE_SIDE {
+            let twin_offset = (y * PLANE_PROBE_PITCH + x * twin_bpp) as usize;
+            let depth_offset = (y * PLANE_PROBE_PITCH + x * 8) as usize;
+            // SAFETY: the map covers the copied region; both offsets are inside.
+            let (twin_raw, twin_value) = if probe.steps {
+                let raw = unsafe {
+                    std::ptr::read_unaligned(
+                        (twin_pointer as *const u8).add(twin_offset).cast::<u16>(),
+                    )
+                };
+                (u32::from(raw), f32::from(raw) / 65535.0)
+            } else {
+                let raw = unsafe {
+                    std::ptr::read_unaligned(
+                        (twin_pointer as *const u8).add(twin_offset).cast::<f32>(),
+                    )
+                };
+                (raw.to_bits(), raw)
+            };
+            // A texel the title wrote: neither a clear value nor a NaN.
+            if twin_raw == 0 || !twin_value.is_finite() {
+                continue;
+            }
+            let depth = unsafe {
+                std::ptr::read_unaligned(
+                    (depth_pointer as *const u8).add(depth_offset).cast::<f32>(),
+                )
+            };
+            found += 1;
+            if (depth - twin_value).abs() < 0.01 {
+                matched += 1;
+            }
+            if !reported {
+                reported = true;
+                eprintln!(
+                    "D3D12-TWIN plane readback first x={x} y={y} depth={depth} twin={twin_value} steps={} depth_fmt={} twin_fmt={}",
+                    probe.steps, probe.depth_format, probe.twin_format
+                );
+            }
+        }
+    }
+    unmap(probe.depth as *mut c_void);
+    unmap(probe.twin as *mut c_void);
+    eprintln!(
+        "D3D12-TWIN plane readback found={found} matched={matched} steps={} depth_fmt={} twin_fmt={}",
+        probe.steps, probe.depth_format, probe.twin_format
+    );
+}
+
+/// At list close: record the plane pass for every twin this list wrote as
+/// unordered access. A compute list cannot take a draw, so it is named and the
+/// pass is skipped rather than recorded into an invalid list.
+fn run_plane_passes_at_close(this: *mut ListObject) {
+    let requests = {
+        let mut map = plane_requests()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        map.remove(&(this as usize)).unwrap_or_default()
+    };
+    if requests.is_empty() {
+        return;
+    }
+    let kind = unsafe { (*this).kind };
+    if kind != 0 {
+        let skipped = PLANE_PASS_SKIPPED.fetch_add(requests.len() as u64, Ordering::Relaxed) + 1;
+        eprintln!(
+            "D3D12-TWIN plane pass skipped kind={kind} ({}) requests={} skipped_total={skipped} (a graphics draw cannot be recorded on this list; named)",
+            queue_kind_name(kind),
+            requests.len()
+        );
+        return;
+    }
+    // SAFETY: checked non-null by the caller.
+    let list = unsafe { (*this).host };
+    let device = unsafe { (*this).device };
+    if list.is_null() || device.is_null() {
+        return;
+    }
+    // SAFETY: the device wrapper lives with the list.
+    let device_host = unsafe { (*device).host };
+    if device_host.is_null() {
+        return;
+    }
+    for request in requests {
+        let depth = request.depth as *mut c_void;
+        let plane = request.plane as *mut c_void;
+        let host = host_resource_desc(&request.desc);
+        eprintln!(
+            "D3D12-TWIN plane request console_fmt={:#x} host_fmt={:#x} dim={} {}x{}x{} mips{} dsv={:?} steps={} depth={:#x} plane={:#x}",
+            request.desc.format,
+            host.format,
+            request.desc.dimension,
+            request.desc.width,
+            request.desc.height,
+            request.desc.depth_or_array_size,
+            request.desc.mip_levels,
+            plane_dsv_format(request.desc.format),
+            plane_steps(request.desc.format),
+            request.depth,
+            request.plane
+        );
+        let states = plane_states()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let depth_before = plane_lookup_state(
+            &states,
+            request.depth,
+            0, /* D3D12_RESOURCE_STATE_COMMON */
+        );
+        let plane_before = plane_lookup_state(&states, request.plane, PLANE_STATE_UNORDERED_ACCESS);
+        drop(states);
+        plane_transition(list, depth, depth_before, PLANE_STATE_DEPTH_WRITE);
+        plane_transition(list, plane, plane_before, PLANE_STATE_PIXEL_SHADER_RESOURCE);
+        let recorded = record_plane_pass(list, device_host, depth, plane, &request.desc);
+        if recorded {
+            let readback_at = std::env::var("RIPTIDE_PLANE_READBACK_AT")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(1);
+            let readback = std::env::var_os("RIPTIDE_PLANE_READBACK").is_some()
+                && PLANE_PASSES.load(Ordering::Relaxed) >= readback_at
+                && !PLANE_PROBE_ARMED.load(Ordering::Relaxed);
+            if readback {
+                plane_transition(
+                    list,
+                    depth,
+                    PLANE_STATE_DEPTH_WRITE,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                );
+                plane_transition(
+                    list,
+                    plane,
+                    PLANE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                );
+                record_plane_probe(
+                    list,
+                    device_host,
+                    depth,
+                    plane,
+                    plane_dsv_format(request.desc.format).unwrap_or(0),
+                    plane_steps(request.desc.format),
+                );
+                plane_transition(
+                    list,
+                    depth,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    PLANE_STATE_SHADER_RESOURCE,
+                );
+                plane_transition(
+                    list,
+                    plane,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    PLANE_STATE_UNORDERED_ACCESS,
+                );
+            } else {
+                plane_transition(
+                    list,
+                    depth,
+                    PLANE_STATE_DEPTH_WRITE,
+                    PLANE_STATE_SHADER_RESOURCE,
+                );
+                plane_transition(
+                    list,
+                    plane,
+                    PLANE_STATE_PIXEL_SHADER_RESOURCE,
+                    PLANE_STATE_UNORDERED_ACCESS,
+                );
+            }
+        } else {
+            plane_transition(list, depth, PLANE_STATE_DEPTH_WRITE, depth_before);
+            plane_transition(list, plane, PLANE_STATE_PIXEL_SHADER_RESOURCE, plane_before);
+        }
+        let mut states = plane_states()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if recorded {
+            states.insert(request.depth, PLANE_STATE_SHADER_RESOURCE);
+            states.insert(request.plane, PLANE_STATE_UNORDERED_ACCESS);
+        }
+    }
+    let (passes, skipped) = (
+        PLANE_PASSES.load(Ordering::Relaxed),
+        PLANE_PASS_SKIPPED.load(Ordering::Relaxed),
+    );
+    eprintln!("D3D12-TWIN plane pass close passes={passes} skipped={skipped}");
 }
 
 fn register_resource(pointer: *mut ResourceObject) {
@@ -15916,6 +19662,65 @@ fn resource_containing(address: u64) -> Option<(*mut ResourceObject, u64, u64, u
         let offset = address - object.title_address;
         if size != 0 && offset < size {
             return Some((pointer, offset, object.gpu_address, size));
+        }
+    }
+    None
+}
+
+/// Describe the registered resource whose title placement contains `address`,
+/// for the AV probe: the resource's shape, its host backing and its page state.
+/// A texture's size comes from the host, since its console description does not
+/// carry the allocation.
+pub fn resource_at_title(address: u64) -> Option<String> {
+    let registry = resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for &entry in registry.iter() {
+        let pointer = entry as *mut ResourceObject;
+        if pointer.is_null() {
+            continue;
+        }
+        // SAFETY: the registry only holds live wrappers.
+        let object = unsafe { &*pointer };
+        if object.title_address == 0 || object.device.is_null() {
+            continue;
+        }
+        // SAFETY: the device lives with its resources.
+        let device = unsafe { (*object.device).host };
+        if device.is_null() {
+            continue;
+        }
+        let host = host_resource_desc(&object.desc);
+        let get = unsafe {
+            host_method::<HostAllocationInfo>(device, pc::device::GET_RESOURCE_ALLOCATION_INFO)
+        };
+        let mut info = ResourceAllocationInfo::default();
+        // SAFETY: a live device and our out value.
+        unsafe { get(device, &mut info, 0, 0, &host) };
+        if info.size == 0 {
+            continue;
+        }
+        if address >= object.title_address
+            && address < object.title_address.saturating_add(info.size)
+        {
+            let (class, _) = resource_class(&object.desc);
+            let twin = depth_twin(pointer)
+                .map(|t| format!(" twin_depth={:#x} twin_stencil={:#x}", t.depth, t.stencil))
+                .unwrap_or_default();
+            return Some(format!(
+                "title={:#x} size={:#x} offset={:#x} host={:p} gpu={:#x} dim={} {}x{}x{} fmt={:#x} flags={:#x} class={class:?}{twin}",
+                object.title_address,
+                info.size,
+                address - object.title_address,
+                object.host,
+                object.gpu_address,
+                object.desc.dimension,
+                object.desc.width,
+                object.desc.height,
+                object.desc.depth_or_array_size,
+                object.desc.format,
+                object.desc.flags,
+            ));
         }
     }
     None
@@ -16016,6 +19821,105 @@ extern "system" fn resource_parent_device(this: *mut ResourceObject) -> *mut c_v
     device as *mut c_void
 }
 
+/// A CPU shadow for a console `Map` of a GPU-local resource. The console is
+/// UMA; the PC host rejects `Map` on a GPU-local heap. The shadow is filled
+/// from the page-table backing and written back on Unmap.
+struct MappedShadow {
+    title: u64,
+    bytes: Vec<u8>,
+}
+
+static MAPPED_SHADOWS: OnceLock<Mutex<HashMap<usize, MappedShadow>>> = OnceLock::new();
+
+fn mapped_shadows() -> &'static Mutex<HashMap<usize, MappedShadow>> {
+    MAPPED_SHADOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The host allocation size of a resource, used to size a `Map` shadow.
+fn resource_host_size(this: *mut ResourceObject) -> Option<usize> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the caller holds a live resource wrapper.
+    let device = unsafe { (*this).device };
+    if device.is_null() {
+        return None;
+    }
+    // SAFETY: the device lives with its resources.
+    let host_device = unsafe { (*device).host };
+    if host_device.is_null() {
+        return None;
+    }
+    let desc = host_resource_desc(&unsafe { (*this).desc });
+    let get = unsafe {
+        host_method::<HostAllocationInfo>(host_device, pc::device::GET_RESOURCE_ALLOCATION_INFO)
+    };
+    let mut info = ResourceAllocationInfo::default();
+    // SAFETY: a live device, its description and our out value.
+    unsafe { get(host_device, &mut info, 0, 0, &desc) };
+    if info.size == 0 || info.size > (64 << 20) {
+        return None;
+    }
+    usize::try_from(info.size).ok()
+}
+
+/// A CPU shadow length from the resource description: buffers use `width`
+/// bytes, textures `width * height * 4` (RGBA8). Capped at 64 MiB.
+fn desc_shadow_len(desc: &ResourceDesc) -> Option<usize> {
+    let bytes = match desc.dimension {
+        1 => desc.width,
+        3 => desc
+            .width
+            .checked_mul(u64::from(desc.height))?
+            .checked_mul(4)?,
+        _ => return None,
+    };
+    if bytes == 0 || bytes > (64 << 20) {
+        return None;
+    }
+    usize::try_from(bytes).ok()
+}
+
+/// Provide a page-table-backed CPU shadow in place of the host's E_INVALIDARG
+/// for `Map` on a GPU-local (console UMA) resource.
+fn map_shadow(this: *mut ResourceObject) -> Option<*mut c_void> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the caller holds a live resource wrapper.
+    let title = unsafe { (*this).title_address };
+    let desc = unsafe { (*this).desc };
+    let len = resource_host_size(this).or_else(|| desc_shadow_len(&desc))?;
+    if len == 0 {
+        return None;
+    }
+    let mut shadows = mapped_shadows()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !shadows.contains_key(&(this as usize)) && shadows.len() >= 512 {
+        // Bound the retained shadow set; a title that maps hundreds of
+        // distinct resources keeps the old host-E_INVALIDARG behaviour.
+        return None;
+    }
+    let entry = shadows
+        .entry(this as usize)
+        .or_insert_with(|| MappedShadow {
+            title,
+            bytes: Vec::new(),
+        });
+    entry.title = title;
+    // Keep the same allocation alive across Maps so a pointer the title still
+    // holds after Unmap never dangles; only a size change reallocates.
+    if entry.bytes.len() != len {
+        entry.bytes = vec![0u8; len];
+    }
+    if title != 0 {
+        // Best effort: an unbacked range keeps its previous bytes.
+        crate::hle::xmem::read(title, &mut entry.bytes);
+    }
+    Some(entry.bytes.as_mut_ptr() as *mut c_void)
+}
+
 extern "system" fn resource_map(
     this: *mut ResourceObject,
     subresource: u32,
@@ -16063,6 +19967,18 @@ extern "system" fn resource_map(
             device_removed_reason_name(reason)
         );
     }
+    if hr < 0 {
+        if let Some(shadow) = map_shadow(this) {
+            // SAFETY: checked non-null.
+            unsafe { out.write(shadow) };
+            // SAFETY: checked non-null.
+            let title = unsafe { (*this).title_address };
+            eprintln!(
+                "D3D12-RESOURCE map UMA shadow subresource={subresource} title={title:#x} ptr={shadow:p} (host hr={hr:#x})"
+            );
+            return S_OK;
+        }
+    }
     eprintln!("D3D12-RESOURCE map subresource={subresource} hr={hr:#x} ptr={ptr:p}");
     hr
 }
@@ -16079,6 +19995,21 @@ extern "system" fn resource_unmap(
     let host = unsafe { (*this).host };
     if host.is_null() {
         note_missing("Resource.Unmap");
+        return;
+    }
+    if let Some(shadow) = mapped_shadows()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&(this as usize))
+    {
+        if shadow.title != 0 {
+            crate::hle::xmem::write(shadow.title, &shadow.bytes);
+        }
+        eprintln!(
+            "D3D12-RESOURCE unmap UMA shadow subresource={subresource} title={:#x} bytes={} (retained)",
+            shadow.title,
+            shadow.bytes.len()
+        );
         return;
     }
     let unmap = unsafe { host_method::<HostResourceUnmap>(host, pc::resource::UNMAP) };
@@ -17339,6 +21270,10 @@ fn device_vtable() -> &'static DeviceVTable {
         table[57] = create_graphics_pipeline_state_x as *const () as usize;
         // Console slot 86 (0x2b0): the written pipeline stream.
         table[86] = create_stream as *const () as usize;
+        // Console slot 67 (0x218): a console pipeline description of the same
+        // class as slot 57 (root signature, then console machine code), not a
+        // pipeline stream; name the refusal.
+        table[67] = create_console_pipeline as *const () as usize;
         // Console slot 62 (0x1f0): CreateComputePipelineStateX.
         table[62] = create_compute_pipeline_state_x as *const () as usize;
         table[39] = create_query_heap as *const () as usize;
@@ -17640,8 +21575,43 @@ pub fn module() -> HleModule {
 }
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pipe_census_names_method_stage_shader_and_pairs() {
+        assert_eq!(
+            pipe_census::key("console67", "Cs", "blake3:ab", 4),
+            "console67|Cs|blake3:ab|pairs=4"
+        );
+        assert_ne!(
+            pipe_census::key("console67", "Cs", "blake3:ab", 4),
+            pipe_census::key("console67", "Cs", "blake3:cd", 4)
+        );
+        assert_eq!(
+            pipe_census::key("graphics57", "Vs+Ps", "vs=aa,ps=bb", 7),
+            "graphics57|Vs+Ps|vs=aa,ps=bb|pairs=7"
+        );
+        assert_eq!(pipe_census::label(riptide_shader::HwStage::Vs), "Vs");
+        assert_eq!(pipe_census::label(riptide_shader::HwStage::Ps), "Ps");
+        assert_eq!(pipe_census::label(riptide_shader::HwStage::Cs), "Cs");
+        assert_eq!(pipe_census::label(riptide_shader::HwStage::Ms), "Ms");
+        assert_eq!(pipe_census::label(riptide_shader::HwStage::Gs), "other");
+    }
+
+    #[test]
+    fn the_slot57_unique_record_frames_every_pair() {
+        let a = [1u8, 2, 3];
+        let b: [u8; 2] = [9, 8];
+        let record = slot57_record(&[&a, &b]);
+        assert_eq!(u32::from_le_bytes(record[0..4].try_into().unwrap()), 2);
+        assert_eq!(u64::from_le_bytes(record[4..12].try_into().unwrap()), 3);
+        assert_eq!(u64::from_le_bytes(record[12..20].try_into().unwrap()), 2);
+        assert_eq!(&record[20..], &[1, 2, 3, 9, 8]);
+    }
 
     #[test]
     fn console_root_signature_flags_are_dropped() {
@@ -17649,6 +21619,25 @@ mod tests {
         assert_eq!(mask_root_signature_flags(0x0100_0001), 0x0000_0001);
         assert_eq!(mask_root_signature_flags(0xff00_0000), 0);
         assert_eq!(mask_root_signature_flags(0xffff_ffff), 0x00ff_ffff);
+    }
+
+    #[test]
+    fn resource_state_reads_the_record_and_defaults_to_common() {
+        let pointer = 0x1234_5678usize as *mut c_void;
+        rtv_states()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(pointer as usize, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        assert_eq!(resource_state(pointer), D3D12_RESOURCE_STATE_COPY_SOURCE);
+        rtv_states()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(pointer as usize));
+        assert_eq!(resource_state(pointer), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(
+            resource_state(std::ptr::null_mut()),
+            D3D12_RESOURCE_STATE_COMMON
+        );
     }
 
     #[test]
@@ -17794,6 +21783,7 @@ mod tests {
         iid: *const Guid,
         out: *mut *mut c_void,
     ) -> i32 {
+        super::test_support::fake_call("signature.host_create");
         // SAFETY: the test supplies the mock device. The caller must supply the PC
         // descriptor, IID and writable output, each valid for this call.
         unsafe {
@@ -18105,6 +22095,7 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     extern "system" fn fake_queue_frequency(_queue: *mut c_void, out: *mut u64) -> i32 {
+        super::test_support::fake_call("queue_desc.frequency");
         // SAFETY: the test supplies an aligned and writable output address.
         unsafe { out.write(TEST_QUEUE_FREQUENCY) };
         S_OK
@@ -18116,6 +22107,7 @@ mod tests {
         fence: *mut c_void,
         value: u64,
     ) -> i32 {
+        super::test_support::fake_call("queue_desc.signal");
         // SAFETY: the test's fake host fence is a writable u64.
         unsafe { fence.cast::<u64>().write(value) };
         S_OK
@@ -18232,6 +22224,7 @@ mod tests {
         count: u32,
         lists: *const *mut c_void,
     ) {
+        super::test_support::fake_call("slot18.execute");
         // SAFETY: the test passes `count` list pointers.
         let pointers = unsafe { std::slice::from_raw_parts(lists, count as usize) }
             .iter()
@@ -18297,16 +22290,19 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     extern "system" fn fake_topology(_this: *mut c_void, topology: u32) {
+        super::test_support::fake_call("submit.topology");
         TEST_TOPOLOGY.store(topology, Ordering::Relaxed);
     }
 
     #[cfg(target_arch = "x86_64")]
     extern "system" fn fake_stencil(_this: *mut c_void, reference: u32) {
+        super::test_support::fake_call("submit.stencil");
         TEST_STENCIL.store(reference, Ordering::Relaxed);
     }
 
     #[cfg(target_arch = "x86_64")]
     extern "system" fn fake_barrier(_this: *mut c_void, count: u32, barriers: *const u32) {
+        super::test_support::fake_call("submit.barrier");
         TEST_BARRIER_CALLS.fetch_add(1, Ordering::Relaxed);
         TEST_BARRIERS.store(count, Ordering::Relaxed);
         if !barriers.is_null() {
@@ -18390,6 +22386,7 @@ mod tests {
         count: u32,
         _rects: *const c_void,
     ) {
+        super::test_support::fake_call("wait.clear");
         TEST_CLEARS.fetch_add(1, Ordering::Relaxed);
         TEST_CLEAR_HANDLE.store(handle, Ordering::Relaxed);
         TEST_CLEAR_RECTS.store(count, Ordering::Relaxed);
@@ -18397,6 +22394,7 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     extern "system" fn fake_transition(_this: *mut c_void, count: u32, barriers: *const Barrier) {
+        super::test_support::fake_call("wait.transition");
         if count > 0 && !barriers.is_null() {
             TEST_TRANSITIONS.fetch_add(1, Ordering::Relaxed);
             // SAFETY: the test passes a barrier array.
@@ -18669,6 +22667,39 @@ mod tests {
         unregister_heap(0x1000_0000, 0x2000_0000);
     }
 
+    #[test]
+    fn the_unknown_list_slot_is_decoded_from_the_call_site() {
+        // `41 FF 92 A8 02 00 00` = call qword ptr [r10 + 0x2a8] (slot 85).
+        assert_eq!(
+            decode_call_slot(&[0x90, 0x41, 0xff, 0x92, 0xa8, 0x02, 0x00, 0x00]),
+            Some(85)
+        );
+        // `FF 96 18 03 00 00` = call qword ptr [rsi + 0x318] (slot 99).
+        assert_eq!(
+            decode_call_slot(&[0x90, 0x90, 0xff, 0x96, 0x18, 0x03, 0x00, 0x00]),
+            Some(99)
+        );
+        assert_eq!(decode_call_slot(&[0; 8]), None);
+    }
+
+    #[test]
+    fn a_copy_x_location_keeps_the_subresource_and_swaps_the_resource() {
+        let mut location = TextureCopyLocation {
+            resource: 0x1234 as *mut c_void,
+            kind: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            _pad: 0,
+            placed: PlacedFootprint::default(),
+        };
+        location.placed.offset = 7;
+        let mapped = map_copy_location(location, 0x5678 as *mut c_void);
+        assert_eq!(mapped.resource as usize, 0x5678);
+        assert_eq!(mapped.kind, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX);
+        assert_eq!(
+            mapped.placed.offset, 7,
+            "the subresource index survives the resource swap"
+        );
+    }
+
     /// The bind-time mirror copies the title-written cell into the host heap
     /// and keeps the title cell; the cell is host-form, so the bytes match.
     #[test]
@@ -18790,6 +22821,25 @@ mod tests {
         assert!(ia_upload_eligible(4080));
         assert!(!ia_upload_eligible(0));
         assert!(!ia_upload_eligible(1 << 20));
+        // A committed IA range is a fallback: empty, unreadable and
+        // deviceless ranges are refused instead of bound against a guessed VA.
+        assert!(upload_committed_ia(std::ptr::null_mut(), "test", 0, 16).is_none());
+        assert!(upload_committed_ia(std::ptr::null_mut(), "test", 0x1000, 16).is_none());
+        let mut bytes = [0u8; 256];
+        let address = bytes.as_mut_ptr() as u64;
+        assert!(upload_committed_ia(std::ptr::null_mut(), "test", address, 16).is_none());
+        // A Map shadow is sized from the description: a buffer by its byte
+        // width, a texture by width*height*4; unknown shapes are refused.
+        let mut buffer = ResourceDesc::default();
+        buffer.dimension = 1;
+        buffer.width = 4096;
+        assert_eq!(desc_shadow_len(&buffer), Some(4096));
+        let mut texture = ResourceDesc::default();
+        texture.dimension = 3;
+        texture.width = 256;
+        texture.height = 1;
+        assert_eq!(desc_shadow_len(&texture), Some(1024));
+        assert_eq!(desc_shadow_len(&ResourceDesc::default()), None);
         let mut views = HashSet::new();
         assert!(views.insert((0x1000usize, 0x400u64, 4080u32)));
         assert!(!views.insert((0x1000usize, 0x400u64, 4080u32)));
@@ -18836,6 +22886,7 @@ mod tests {
         _count: u32,
         descs: *const ResourceDesc,
     ) {
+        super::test_support::fake_call("placed_view.allocation");
         // The first description's width is its allocation size; 4 KiB alignment.
         // SAFETY: the caller passes one description and room for the result.
         let desc = unsafe { *descs };
@@ -18848,6 +22899,7 @@ mod tests {
     }
 
     extern "system" fn fake_cbv(_this: *mut c_void, desc: *const c_void, handle: u64) {
+        super::test_support::fake_call("placed_view.cbv");
         // SAFETY: the caller passes a 16-byte CBV description.
         let words = unsafe { std::ptr::read_unaligned(desc.cast::<[u32; 4]>()) };
         FAKE_CBV_LOCATION.store(
@@ -18868,6 +22920,7 @@ mod tests {
         desc: *const c_void,
         handle: u64,
     ) {
+        super::test_support::fake_call("placed_view.uav");
         FAKE_UAV_RESOURCE.store(resource as usize as u64, Ordering::Relaxed);
         FAKE_UAV_COUNTER.store(counter as usize as u64, Ordering::Relaxed);
         FAKE_UAV_DESC.store(desc as usize as u64, Ordering::Relaxed);
@@ -19274,6 +23327,47 @@ mod tests {
     }
 
     #[test]
+    fn plane_pass_assets_are_dxbc_with_dxil_and_root_signature() {
+        for (name, bytes, wants_root) in [
+            ("corner", plane_pass_vs(), false),
+            ("plane_float", plane_pass_ps(false), true),
+            ("plane_uint", plane_pass_ps(true), true),
+        ] {
+            assert!(
+                bytes.len() > 4 && &bytes[..4] == b"DXBC",
+                "{name}: the checked-in blob is a DXBC container"
+            );
+            assert!(
+                bytes.windows(4).any(|window| window == b"DXIL"),
+                "{name}: the checked-in blob carries a DXIL part"
+            );
+            if wants_root {
+                assert!(
+                    bytes.windows(4).any(|window| window == b"RTS0"),
+                    "{name}: the checked-in blob carries the embedded root signature"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plane_pass_picks_the_depth_stencil_format_and_twin_kind() {
+        assert_eq!(plane_dsv_format(19), Some(20), "R24G8 -> D24_UNORM_S8");
+        assert_eq!(plane_dsv_format(44), Some(45), "R32G8X24 -> D32_FLOAT_S8");
+        assert_eq!(plane_dsv_format(118), Some(45), "118 hosts as 45");
+        assert_eq!(plane_dsv_format(119), Some(46));
+        assert_eq!(plane_dsv_format(120), Some(47));
+        assert_eq!(
+            plane_dsv_format(53),
+            None,
+            "R16 typeless has no stencil plane: the reference copies, it does not pass"
+        );
+        assert!(!plane_steps(19), "an R32 twin holds floats");
+        assert!(plane_steps(118), "an R16 twin holds 16-bit steps");
+        assert!(has_stencil_plane(19));
+    }
+
+    #[test]
     fn twin_use_tracks_which_side_is_ahead() {
         // First depth write: the twin is behind.
         let (behind, writing, copy) = twin_transition([false, false], false, false, true);
@@ -19552,9 +23646,11 @@ mod tests {
             storage: [usize; 16],
         }
         extern "system" fn fake_release(_this: *mut c_void) -> u32 {
+            super::test_support::fake_call("create3.release");
             1
         }
         extern "system" fn fake_gpu_address(_this: *mut c_void) -> u64 {
+            super::test_support::fake_call("create3.gpu_address");
             0xfeed
         }
         extern "system" fn fake_qi(
@@ -19562,6 +23658,7 @@ mod tests {
             iid: *const [u8; 16],
             out: *mut *mut c_void,
         ) -> i32 {
+            super::test_support::fake_call("create3.qi");
             let expected = unsafe {
                 std::slice::from_raw_parts(
                     &IID_ID3D12_DEVICE10 as *const Guid as *const u8,
@@ -19588,6 +23685,7 @@ mod tests {
             iid: *const Guid,
             out: *mut *mut c_void,
         ) -> i32 {
+            super::test_support::fake_call("create3.create");
             // SAFETY: the test passes a full description.
             let desc = unsafe { &*desc };
             *FAKE3.lock().unwrap_or_else(|error| error.into_inner()) = [
@@ -19723,6 +23821,7 @@ mod tests {
             storage: [usize; 16],
         }
         extern "system" fn fake_gpu_address(_this: *mut c_void) -> u64 {
+            super::test_support::fake_call("fallback.gpu_address");
             0xbeef
         }
         extern "system" fn fake_absent(
@@ -19730,6 +23829,7 @@ mod tests {
             _iid: *const [u8; 16],
             out: *mut *mut c_void,
         ) -> i32 {
+            super::test_support::fake_call("fallback.absent");
             // SAFETY: the caller passes an out pointer.
             unsafe { out.write(std::ptr::null_mut()) };
             E_NOINTERFACE
@@ -19744,6 +23844,7 @@ mod tests {
             iid: *const Guid,
             out: *mut *mut c_void,
         ) -> i32 {
+            super::test_support::fake_call("fallback.create");
             *FALLBACK.lock().unwrap_or_else(|error| error.into_inner()) = [
                 this as usize,
                 heap as usize,
@@ -19857,6 +23958,7 @@ mod tests {
             storage: [usize; 16],
         }
         extern "system" fn fake_gpu_address(_this: *mut c_void) -> u64 {
+            super::test_support::fake_call("commit.gpu_address");
             0xbeef
         }
         extern "system" fn fake_create(
@@ -19869,6 +23971,7 @@ mod tests {
             iid: *const Guid,
             out: *mut *mut c_void,
         ) -> i32 {
+            super::test_support::fake_call("commit.create");
             *CALL.lock().unwrap_or_else(|error| error.into_inner()) = [
                 this as usize,
                 heap as usize,
@@ -19973,6 +24076,7 @@ mod tests {
             iid: *const Guid,
             out: *mut *mut c_void,
         ) -> i32 {
+            super::test_support::fake_call("query_heap.create");
             *CALL.lock().unwrap_or_else(|error| error.into_inner()) =
                 [this as usize, desc as usize, iid as usize, out as usize];
             // SAFETY: checked non-null in the caller.
@@ -20159,6 +24263,7 @@ mod tests {
             count: u32,
             descs: *const ResourceDesc,
         ) {
+            super::test_support::fake_call("format86.allocation");
             assert_eq!(count, 1);
             // SAFETY: the caller passes one description and room for the result.
             let desc = unsafe { *descs };
@@ -20224,6 +24329,7 @@ mod tests {
             desc: *const c_void,
             handle: u64,
         ) {
+            super::test_support::fake_call("format86.rtv");
             // SAFETY: the caller passes a view description (at least the format
             // word) and a host descriptor slot.
             let words = unsafe { std::ptr::read_unaligned(desc.cast::<[u32; 6]>()) };
@@ -20389,6 +24495,7 @@ mod tests {
             count: *mut u32,
             desc: *mut c_void,
         ) -> i32 {
+            super::test_support::fake_call("dxgi_output.host_get");
             CALLED.fetch_add(1, Ordering::Relaxed);
             assert_eq!(format, 0);
             assert_eq!(flags, 0);
@@ -20493,6 +24600,205 @@ mod tests {
         rtv_resources().lock().unwrap().remove(&handle);
         rtv_states().lock().unwrap().remove(&resource);
     }
+
+    static HOSTILE_HEAPS_HOST_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HOSTILE_PIPELINE_HOST_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HOSTILE_PROBE_HOST_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn hostile_heaps_host(
+        _this: *mut c_void,
+        _count: u32,
+        _heaps: *const *mut c_void,
+    ) {
+        super::test_support::fake_call("hostile.heaps");
+        HOSTILE_HEAPS_HOST_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    extern "system" fn hostile_pipeline_host(_this: *mut c_void, _pso: *mut c_void) {
+        super::test_support::fake_call("hostile.pipeline");
+        HOSTILE_PIPELINE_HOST_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[allow(clippy::too_many_arguments)] // every list vtable call has this shape
+    extern "system" fn hostile_probe_host(
+        _this: *mut c_void,
+        _a: usize,
+        _b: usize,
+        _c: usize,
+        _d: usize,
+        _e: usize,
+        _f: usize,
+    ) -> u64 {
+        super::test_support::fake_call("hostile.probe");
+        HOSTILE_PROBE_HOST_CALLS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    /// The test harness captures `stderr`, so run the test once in a child with
+    /// `--nocapture` and return the log there. The child sees the marker and
+    /// runs the body; the parent asserts the captured text.
+    fn probe_log(test: &str, child: &str) -> Option<String> {
+        if std::env::var(child).as_deref() == Ok("child") {
+            return None;
+        }
+        let filter = format!("hle::d3d12_xs::tests::{test}");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", &filter, "--nocapture"])
+            .env(child, "child")
+            .output()
+            .expect("run the probe test in a child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{test} child failed:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("test result: ok. 1 passed;"),
+            "{test}: {stdout}"
+        );
+        Some(stderr.into_owned())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn list_heaps_refuses_a_hostile_pointer_by_name_without_a_host_call() {
+        const TEST: &str = "list_heaps_refuses_a_hostile_pointer_by_name_without_a_host_call";
+        let Some(stderr) = probe_log(TEST, "RIPTIDE_TEST_LIST_HEAPS_HOSTILE_CHILD") else {
+            let mut host_table = [0usize; pc::list::SET_DESCRIPTOR_HEAPS + 1];
+            host_table[pc::list::SET_DESCRIPTOR_HEAPS] = hostile_heaps_host as *const () as usize;
+            let mut host_list = host_table.as_ptr();
+            let mut list = test_list(std::ptr::from_mut(&mut host_list).cast());
+            HOSTILE_HEAPS_HOST_CALLS.store(0, Ordering::Relaxed);
+            assert_eq!(
+                list_heaps(&mut list, 1, 1, 0, 0, 0, 0),
+                E_NOTIMPL as u32 as u64
+            );
+            assert_eq!(
+                HOSTILE_HEAPS_HOST_CALLS.load(Ordering::Relaxed),
+                0,
+                "a refused heap array must not reach the host"
+            );
+            // Positive control: the fake slot is reachable, so the zero above
+            // means the probe did not call it.
+            let call = unsafe {
+                host_method::<HostSetDescriptorHeaps>(
+                    std::ptr::from_mut(&mut host_list).cast(),
+                    pc::list::SET_DESCRIPTOR_HEAPS,
+                )
+            };
+            unsafe {
+                call(
+                    std::ptr::from_mut(&mut host_list).cast(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            assert_eq!(HOSTILE_HEAPS_HOST_CALLS.load(Ordering::Relaxed), 1);
+            return;
+        };
+        assert!(
+            stderr.lines().any(|line| {
+                line.starts_with(
+                    "D3D12-LIST SetDescriptorHeaps heaps=0x1 count=1 refused: title pointer is outside the user range",
+                ) && line.ends_with(" -> E_NOTIMPL")
+            }),
+            "{stderr}"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn list_pipeline_refuses_a_hostile_pointer_by_name_without_a_host_call() {
+        const TEST: &str = "list_pipeline_refuses_a_hostile_pointer_by_name_without_a_host_call";
+        let Some(stderr) = probe_log(TEST, "RIPTIDE_TEST_LIST_PIPELINE_HOSTILE_CHILD") else {
+            let mut host_table = [0usize; pc::list::SET_PIPELINE_STATE + 1];
+            host_table[pc::list::SET_PIPELINE_STATE] = hostile_pipeline_host as *const () as usize;
+            let mut host_list = host_table.as_ptr();
+            let mut list = test_list(std::ptr::from_mut(&mut host_list).cast());
+            HOSTILE_PIPELINE_HOST_CALLS.store(0, Ordering::Relaxed);
+            assert_eq!(
+                list_pipeline(&mut list, 1, 0, 0, 0, 0, 0),
+                E_NOTIMPL as u32 as u64
+            );
+            assert_eq!(
+                HOSTILE_PIPELINE_HOST_CALLS.load(Ordering::Relaxed),
+                0,
+                "a refused pipeline pointer must not reach the host"
+            );
+            // Positive control: the fake slot is reachable, so the zero above
+            // means the probe did not call it.
+            let call = unsafe {
+                host_method::<HostSetPipelineState>(
+                    std::ptr::from_mut(&mut host_list).cast(),
+                    pc::list::SET_PIPELINE_STATE,
+                )
+            };
+            unsafe {
+                call(
+                    std::ptr::from_mut(&mut host_list).cast(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(HOSTILE_PIPELINE_HOST_CALLS.load(Ordering::Relaxed), 1);
+            return;
+        };
+        assert!(
+            stderr.lines().any(|line| {
+                line.starts_with(
+                    "D3D12-LIST SetPipelineState pso=0x1 refused: title pointer is outside the user range; 0 host PSO fields in its first 16 words from=",
+                ) && line.ends_with(" -> E_NOTIMPL")
+            }),
+            "{stderr}"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn list_probe_slot_refuses_hostile_pointers_by_name_without_a_host_call() {
+        const TEST: &str = "list_probe_slot_refuses_hostile_pointers_by_name_without_a_host_call";
+        let Some(stderr) = probe_log(TEST, "RIPTIDE_TEST_LIST_PROBE_HOSTILE_CHILD") else {
+            let host_table = [hostile_probe_host as *const () as usize; 160];
+            let mut host_list = host_table.as_ptr();
+            let mut list = test_list(std::ptr::from_mut(&mut host_list).cast());
+            HOSTILE_PROBE_HOST_CALLS.store(0, Ordering::Relaxed);
+            assert_eq!(
+                list_probe_slot(&mut list, 47, 1, usize::MAX, 0, 0, 0, 0),
+                E_NOTIMPL as u32 as u64
+            );
+            assert_eq!(
+                HOSTILE_PROBE_HOST_CALLS.load(Ordering::Relaxed),
+                0,
+                "a refused probe argument must not reach the host"
+            );
+            // Positive control: the fake slot is reachable, so the zero above
+            // means the probe did not call it.
+            let call: unsafe extern "system" fn(
+                *mut c_void,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+            ) -> u64 = unsafe { std::mem::transmute(host_table[0]) };
+            unsafe { call(std::ptr::from_mut(&mut host_list).cast(), 0, 0, 0, 0, 0, 0) };
+            assert_eq!(HOSTILE_PROBE_HOST_CALLS.load(Ordering::Relaxed), 1);
+            return;
+        };
+        assert!(
+            stderr.contains(
+                "D3D12-LIST probe slot=47 arg=a=0x1 refused: title pointer is outside the user range"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(
+                "D3D12-LIST probe slot=47 arg=b=0xffffffffffffffff refused: title pointer is outside the user range"
+            ),
+            "{stderr}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -20543,6 +24849,7 @@ mod allocator_callback_tests {
     fn the_bracket_names_the_call_that_flips_the_reason() {
         static REASON: AtomicUsize = AtomicUsize::new(0);
         extern "system" fn fake_removed(_this: *mut c_void) -> i32 {
+            super::test_support::fake_call("bracket.removed");
             REASON.load(Ordering::Relaxed) as i32
         }
         #[repr(C)]
@@ -21117,5 +25424,65 @@ mod allocator_callback_tests {
             ..ResourceDesc::default()
         };
         assert!(!is_depth_resource(&colour, 28));
+    }
+}
+
+#[cfg(test)]
+mod console_pipeline_tests {
+    use super::*;
+
+    #[test]
+    fn the_description_is_the_root_word_and_its_pairs() {
+        let words: [u64; 9] = [
+            0x1111, 0x10_0001, 28, 0x10_0002, 20, 0x10_0003, 512, 0x10_0004, 472,
+        ];
+        let (root, pairs) = console_pipeline_pairs(words.as_ptr() as usize, 4);
+        assert_eq!(root, 0x1111);
+        assert_eq!(
+            pairs,
+            vec![
+                (0x10_0001, 28),
+                (0x10_0002, 20),
+                (0x10_0003, 512),
+                (0x10_0004, 472)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_pair_ends_the_description() {
+        let words: [u64; 5] = [0x1111, 0x10_0001, 28, 0, 0];
+        let (root, pairs) = console_pipeline_pairs(words.as_ptr() as usize, 4);
+        assert_eq!(root, 0x1111);
+        assert_eq!(pairs, vec![(0x10_0001, 28)]);
+    }
+
+    #[test]
+    fn a_null_description_has_no_words() {
+        let (root, pairs) = console_pipeline_pairs(0, 4);
+        assert_eq!(root, 0);
+        assert!(pairs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod graphics_constants_tests {
+    use super::*;
+
+    #[test]
+    fn a_root_parameter_with_its_dwords_is_in_range() {
+        assert!(graphics_constants_range(0, 0, 8).is_ok());
+        assert!(graphics_constants_range(255, 56, 8).is_ok());
+    }
+
+    #[test]
+    fn a_root_parameter_index_over_one_byte_is_refused() {
+        assert!(graphics_constants_range(256, 0, 1).is_err());
+    }
+
+    #[test]
+    fn a_range_past_the_sixty_four_dwords_is_refused() {
+        assert!(graphics_constants_range(0, 60, 8).is_err());
+        assert!(graphics_constants_range(0, usize::MAX, 1).is_err());
     }
 }

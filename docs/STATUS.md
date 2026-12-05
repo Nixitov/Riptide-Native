@@ -3,14 +3,14 @@
 The scoreboard. Every line has evidence: a commit hash, a log path with its command,
 or a primary source. If it has none, it is not done.
 
-Last updated: 2026-12-03.
+Last updated: 2026-12-05.
 
 <!-- progress:start -->
 ```toml
 [progress]
-psos = 60145
-draws = 223
-presents = 74
+psos = 60676
+draws = 370
+presents = 123
 tests = "not measured"
 
 [progress.milestones]
@@ -124,8 +124,40 @@ everything after this is the renderer.
 | Architecture: D3D12 implementation, not a translator | `docs/ARCHITECTURE.md`; the split from the translator is memory placement and AOT shaders, not the API surface |
 | Boot report format (failure first, entry fault fields) | `docs/BOOT_REPORT.md` |
 | N0.2: `prepare()` ported (`riptide-loader`) | `docs/evidence/2026-12-02/2026-12-02-loader-prepare.md`; 3 prepare tests; clippy clean; ported from `victory-loader` with `NOTICE` |
+| #463: dead loader record/submit slice removed | The unreachable recorder slice is deleted with its 27 tests; live `d3d12_xs.rs` submit/present path untouched; unit tests 259 -> 232 | `docs/evidence/2026-12-04/2026-12-04-dead-recorder-removal.md` |
 
 ## In progress
+
+**Correction (2026-12-05):** the "interactive player-select loop" reported from
+runs 471-477 (and the 392M-call `GetNextReading`/`GetKeyCount` drain,
+`stage=Ms 0`) was caused by our own non-advancing reading stream —
+`GetNextReading` always returned `S_OK` with the same reading object and
+`GetSequenceNumber` always returned `0` — not by the title. Run 478 implemented
+the reference stream (distinct readings, advancing sequence, 64-reading history,
+`GAMEINPUT_E_READING_NOT_FOUND` at the newest); the drain disappeared and the
+title matched the no-input baseline (`presents=162`, `stage=Ms 2930`). The
+player-select-loop conclusion is withdrawn; the runs are kept.
+`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md`.
+
+**Run 480 (300 s, default env):** the mesh-PSO precompile is finite (`Ms`
+18 -> 2,930, graphics 50,608 -> 58,020 by ~90 s); after it the title holds a flat
+steady loop (1,837 presents / 19,499 draws / 1,764 dispatches) but
+**1,837/1,837 presents are black**, `MESH-BIND=0`, `Game State` absent, no device
+removal. Run 481's 90 s frame probe missed (present 154 < 160); the Run 480
+frame-180 chain shows a black clear **before** four translated graphics PSOs
+(first=3035/2619/5441 `dsv=20`, then first=4481 `dsv=0`) and a black present; no
+refused PSO, no clear-after, no degenerate count; the unmeasured candidates are
+viewport/scissor and a black sampled texture/vertex colour.
+`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md`.
+
+**Run 487/488 (content + late-window census):** the uncapped aggregates withdraw
+the "world read never issued" conclusion — **9,767 DStorage enqueues / 407.6 MB**,
+**24,267 plain `ReadFile`** reads, **7,305 resources (1,684 textures)**, largest
+request **18.4 MB**; content streaming is active. The late-window census hammers
+**`QAPI.Query`** (+2,773 in 70..110 s), while **`Bind.Ms`, `DrawMeshTasks` and
+`DispatchMesh` are 0**; the first call after the last content read is one
+**`Fence.GetCompletedValue`** returning **value 426** (no error).
+`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md`.
 
 | item | state | evidence |
 |---|---|---|
@@ -284,7 +316,7 @@ N3 AOT pack, N5 live swapchain, N6 polish.
 | `riptide-loader` prepare tests | 3 passed; BLAKE3 `b99f876b�`; DLL true, entry 0, imports 0, TLS callback 0 | `2026-12-02-loader-prepare.md` |
 | HLE signature claims | 43 claims (13 xmem + 3 d3d12_xs + 8 kernel loader + 6 xgameruntime + GameInputCreate + DStorageGetFactory + 7 file-path + bind/connect/sendto/gethostbyname) | `crates/riptide-loader/src/bind.rs` |
 | Binding plan | `Resolver`/`Resolution`/`BindReport`; first-failure lookup; 2 tests | `crates/riptide-loader/src/plan.rs` |
-| Loader tests | 80 passed (14 modules; the d3d12_xs table covers both queues, the fence, the allocator, the command list, frame pacing, descriptor increment/heap, the heap query, the resource classifier and the GPU-local backing; the resource watch has its own guard-fault tests) | `cargo test -p riptide-loader` |
+| Loader tests | 232 unit tests passed (236 across all targets); 27 dead record/submit tests removed in #463 (259 -> 232 unit) | `cargo test -p riptide-loader`; `docs/evidence/2026-12-04/2026-12-04-dead-recorder-removal.md` |
 | Bind-only main (after xmem, virtual-memory config, kernel loader, input/storage objects, path logging, device, queues, fences and the allocator) | 31 HLE / 463 host / 72 title / 21 missing (first missing `chad.dll!XDspActivate`) | `2026-12-02-loader-live-15.md` |
 | Bind-only title DLLs | all 0 missing; XboxBvhBuilder 1 HLE / 56 host; Bink 2 HLE / 58 host | same |
 | TLS redirect | index 2, 53,246 loads patched | `2026-12-02-loader-bind-only.md` |

@@ -121,7 +121,8 @@ pub fn verify(bytes: &[u8]) -> Result<Report, Vec<Diagnostic>> {
     verify_module(bytes).map(|(report, _)| report)
 }
 
-/// Also check compute PSV0 structure and compare its bindings to `!dx.resources`.
+/// Also check PSV0 structure and compare its bindings to `!dx.resources` for
+/// compute and the Vs/Ps/Gs/Hs/Ds/Ms/As graphics stages.
 pub fn verify_with_psv0(bytes: &[u8]) -> Result<Report, Vec<Diagnostic>> {
     verify_module_with_psv0(bytes, true).map(|(report, _)| report)
 }
@@ -255,12 +256,10 @@ fn verify_module_with_psv0(
             (_, Some((_, version)))
                 if check_psv0
                     && let Some((summary, parsed)) = &module
-                    && summary
-                        .shader_model
-                        .as_ref()
-                        .is_some_and(|m| m.stage == "cs") =>
+                    && let Some(model) = &summary.shader_model
+                    && let Some(stage) = psv_stage(&model.stage) =>
             {
-                check_compute_psv0(payload, version, parsed, &mut errors);
+                check_psv0_resources(payload, version, parsed, stage, &mut errors);
             }
             _ => {}
         }
@@ -293,10 +292,35 @@ fn verify_module_with_psv0(
     }
 }
 
-fn check_compute_psv0(
+#[derive(Clone, Copy)]
+struct PsvStage {
+    kind: u8,
+    name: &'static str,
+}
+
+/// The PSV0 stage tag is `DXIL::ShaderKind`/`PSVShaderKind`. The check maps the
+/// compute and graphics stages it verifies; other PSV0-bearing kinds stay
+/// unchecked.
+fn psv_stage(stage: &str) -> Option<PsvStage> {
+    let (kind, name) = match stage {
+        "ps" => (0, "pixel"),
+        "vs" => (1, "vertex"),
+        "gs" => (2, "geometry"),
+        "hs" => (3, "hull"),
+        "ds" => (4, "domain"),
+        "cs" => (5, "compute"),
+        "ms" => (13, "mesh"),
+        "as" => (14, "amplification"),
+        _ => return None,
+    };
+    Some(PsvStage { kind, name })
+}
+
+fn check_psv0_resources(
     payload: &[u8],
     version: RuntimeVersion,
     module: &Module,
+    stage: PsvStage,
     errors: &mut Vec<Diagnostic>,
 ) {
     use DiagnosticKind::*;
@@ -306,18 +330,24 @@ fn check_compute_psv0(
         push(
             errors,
             PsvResourceCountMissing,
-            "The compute PSV0 resource-count word is missing or truncated.",
+            format!(
+                "The {} PSV0 resource-count word is missing or truncated.",
+                stage.name
+            ),
         );
         return;
     };
     // V0 has no stage tag. In V1+ it is the first byte after the V0 prefix.
     if version != RuntimeVersion::V0 {
-        let stage = payload[4 + RuntimeVersion::V0.size() as usize];
-        if stage != 5 {
+        let tag = payload[4 + RuntimeVersion::V0.size() as usize];
+        if tag != stage.kind {
             push(
                 errors,
                 PsvStageMismatch,
-                format!("PSV0 declares shader kind {stage}, but the module declares compute (5)."),
+                format!(
+                    "PSV0 declares shader kind {tag}, but the module declares {} ({}).",
+                    stage.name, stage.kind
+                ),
             );
             return;
         }
@@ -346,7 +376,10 @@ fn check_compute_psv0(
         push(
             errors,
             ResourceMetadata,
-            "The compute module has unreadable !dx.resources binding metadata.",
+            format!(
+                "The {} module has unreadable !dx.resources binding metadata.",
+                stage.name
+            ),
         );
         return;
     };

@@ -56,6 +56,142 @@ MISSING-CALL D3D12!CreatePlacedResourceX from game_scarlett_master.exe+0x2474606
 BEHAVIOR call #15 CreatePlacedResourceX hr=0xffffffff80004001 backing host CreateCommittedResource failed va=0xdb07f0000
 """
 
+# Run 124: the terminal event is a title _com_error E_OUTOFMEMORY, not the
+# earlier MISSING-D3D12 E_NOTIMPL lines. Record fields follow the logger in
+# crates/riptide-loader/examples/run.rs:356-409. The frame images are the exact
+# ones in the cited run-124 record; object, throw_info, and the Breakpad RIP
+# are synthetic fixture addresses. The BEHAVIOR lines after BREAKPOINT are the
+# dump_behavior() output, not HLE calls.
+RUN_124 = """\
+D3D12-DEVICE mode=real feature=12_0
+D3D12-QUEUE created kind=0 (DIRECT)
+D3D12-PSO graphics object=0x100 root=0x200 vs=3532 ps=3829 rtv=87 targets=1 topology=Triangle
+MISSING-D3D12 Device.Unknown from game_scarlett_master.exe+0x12b981e -> E_NOTIMPL
+MISSING-D3D12 Device.CreateStream from game_scarlett_master.exe+0x2479a87 -> E_NOTIMPL
+MISSING-CALL D3D12!CreatePlacedResourceX from game_scarlett_master.exe+0x2474606 -> E_NOTIMPL
+D3D12-PSO compute failed hr=0x8007000e root=0x2516216f9c0 cs=0xa17d7cdb90 bytes=3484 magic=[44,58,42,43] (DXBC) blake3=7f61193d2c0e5f22 node_mask=1
+CPP-THROW #0 at=D3D12Core.dll+0x2fb060 magic=0x19930520 object=0x1000 throw_info=0x2000
+CPP-THROW type=Some(".?AV_com_error@@") pretty=Some("_com_error") image=Some("D3D12Core.dll+0x2fb060")
+CPP-THROW words=[0x1cc8007000e, 0x0, 0x2, 0x1000, 0x2000, 0x0] first_module=Some("d3d12.dll")
+CPP-THROW com_error hr=0x8007000e
+CPP-THROW frame 0 run.exe+0x3747
+CPP-THROW frame 1 d3d12.dll+0x187b
+CPP-THROW frame 2 D3D12Core.dll+0x21980
+CPP-THROW frame 3 D3D12Core.dll+0x7783
+CPP-THROW frame 4 D3D12Core.dll+0xd896c
+CPP-THROW frame 5 run.exe+0x92f44
+CPP-THROW frame 6 run.exe+0x8d70f
+BREAKPOINT rip=0x7ffe00001234 0x7ffe00001234
+BEHAVIOR null_descriptors=0
+BEHAVIOR vtable device=0x1 heap=0x2 resource=0x3 list=0x4 queue=0x5 fence=0x6 allocator=0x7
+BEHAVIOR calls=4
+BEHAVIOR call #0 Device.CreateStream hr=0x0
+BEHAVIOR last4 #0 Device.CreateStream hr=0x0
+"""
+
+# Run 143u: the title reaches its terminate/report int3 at RVA 0x2219650
+# after the allocation query; there is no HLE E_NOTIMPL before it. The RIP is
+# the synthetic host address used by the other fixtures; the title RVA and the
+# last HLE line are the values recorded in the 2026-12-03 evidence note. The
+# BEHAVIOR lines after BREAKPOINT are the dump_behavior() output.
+RUN_143U = """\
+D3D12-DEVICE mode=real feature=12_0
+D3D12-QUEUE created kind=0 (DIRECT)
+D3D12-PSO graphics object=0x100 root=0x200 vs=3532 ps=3829 rtv=87 targets=1 topology=Triangle
+D3D12-PSO graphics object=0x300 root=0x400 vs=0x500 ps=0x600 bytes=38248
+D3D12-RESOURCE request va=0x10000000 dimension=1 width=4096 height=1
+D3D12-ALLOC2 size=2490368 alignment=65536 dimension=3 width=960 height=540 format=42 layout=0x102 flags=0x300004
+BREAKPOINT rip=0x7ff8cb2971fb game_scarlett_master.exe+0x2219650
+BEHAVIOR null_descriptors=0
+BEHAVIOR vtable device=0x1 heap=0x2 resource=0x3 list=0x4 queue=0x5 fence=0x6 allocator=0x7
+BEHAVIOR calls=2
+BEHAVIOR call #0 Device.CreateStream hr=0x0
+BEHAVIOR last4 #0 Device.CreateStream hr=0x0
+"""
+
+# A caught _com_error followed by more HLE work is not terminal.
+CAUGHT_THROW = """\
+D3D12-DEVICE mode=real feature=12_0
+CPP-THROW #0 at=D3D12Core.dll+0x2fb060 magic=0x19930520 object=0x1000 throw_info=0x2000
+CPP-THROW type=Some(".?AV_com_error@@") pretty=Some("_com_error") image=Some("D3D12Core.dll+0x2fb060")
+CPP-THROW com_error hr=0x80070057
+CPP-THROW frame 0 run.exe+0x3747
+D3D12-ALLOC2 size=2490368 alignment=65536 dimension=3 width=960 height=540 format=42 layout=0x102 flags=0x300004
+"""
+
+# D3D12-DEVICE QueryInterface is a runtime HLE call, not a startup summary.
+QUERY_INTERFACE_AFTER_THROW = """\
+D3D12-DEVICE mode=real feature=12_0
+CPP-THROW #0 at=D3D12Core.dll+0x2fb060 magic=0x19930520 object=0x1000 throw_info=0x2000
+CPP-THROW type=Some(".?AV_com_error@@") pretty=Some("_com_error") image=Some("D3D12Core.dll+0x2fb060")
+CPP-THROW com_error hr=0x80070057
+CPP-THROW frame 0 run.exe+0x3747
+D3D12-DEVICE QueryInterface iid=00000000-0000-0000-0000-000000000000
+"""
+
+# Watch and descriptor samples are diagnostics, not HLE calls.
+WATCH_AFTER_THROW = """\
+D3D12-DEVICE mode=real feature=12_0
+D3D12-ALLOC2 size=2490368 alignment=65536 dimension=3 width=960 height=540 format=42 layout=0x102 flags=0x300004
+CPP-THROW #0 at=D3D12Core.dll+0x2fb060 magic=0x19930520 object=0x1000 throw_info=0x2000
+CPP-THROW type=Some(".?AV_com_error@@") pretty=Some("_com_error") image=Some("D3D12Core.dll+0x2fb060")
+CPP-THROW com_error hr=0x8007000e
+CPP-THROW frame 0 run.exe+0x3747
+RESOURCE-WATCH interval=1s watched=0 cpu_read_pages=0 cpu_write_pages=0 failures=0
+DESC-INDEX-MAX watch va=0x1000 bytes=4096 logical=4096 stride=32 watched=false
+"""
+
+# BREAKPOINT rsi is the first non-BEHAVIOR line after the dump, so a later
+# real BEHAVIOR call must be parsed again.
+RESET_AFTER_DUMP = """\
+D3D12-DEVICE mode=real feature=12_0
+BREAKPOINT rip=0x7ffe00001234 0x7ffe00001234
+BEHAVIOR null_descriptors=0
+BEHAVIOR calls=1
+BEHAVIOR call #0 Device.A hr=0x0
+BREAKPOINT rsi=0x1 owner=unknown
+BEHAVIOR call #9 Device.B hr=0x0
+"""
+
+# The dump's call history is a snapshot, not current HLE work.
+DUMP_ONLY_NOTIMPL = """\
+D3D12-DEVICE mode=real feature=12_0
+BREAKPOINT rip=0x7ffe00001234 0x7ffe00001234
+BEHAVIOR null_descriptors=0
+BEHAVIOR calls=1
+BEHAVIOR call #0 Device.A hr=0x80004001
+BEHAVIOR last4 #0 Device.A hr=0x80004001
+"""
+
+# A terminal int3 after a real HLE E_NOTIMPL keeps the existing wall verdict.
+WALL_THEN_TERMINATE = """\
+D3D12-DEVICE mode=real feature=12_0
+MISSING-D3D12 Device.CreateStream from game_scarlett_master.exe+0x2479a87 -> E_NOTIMPL
+BREAKPOINT rip=0x7ff8cb2971fb game_scarlett_master.exe+0x2219650
+BEHAVIOR null_descriptors=0
+BEHAVIOR calls=1
+BEHAVIOR call #0 Device.CreateStream hr=0x80004001
+BEHAVIOR last4 #0 Device.CreateStream hr=0x80004001
+"""
+
+# The last CPP-THROW is the terminal one; the earlier caught record is not used.
+MULTI_THROW = """\
+D3D12-DEVICE mode=real feature=12_0
+CPP-THROW #0 at=D3D12Core.dll+0x2fb060 magic=0x19930520 object=0x1000 throw_info=0x2000
+CPP-THROW type=Some(".?AV_com_error@@") pretty=Some("_com_error") image=Some("D3D12Core.dll+0x2fb060")
+CPP-THROW com_error hr=0x80070057
+CPP-THROW frame 0 run.exe+0x3747
+D3D12-ALLOC2 size=2490368 alignment=65536 dimension=3 width=960 height=540 format=42 layout=0x102 flags=0x300004
+CPP-THROW #1 at=D3D12Core.dll+0x2fb060 magic=0x19930520 object=0x3000 throw_info=0x4000
+CPP-THROW type=Some(".?AV_com_error@@") pretty=Some("_com_error") image=Some("D3D12Core.dll+0x2fb060")
+CPP-THROW com_error hr=0x8007000e
+CPP-THROW frame 0 run.exe+0x92f44
+BREAKPOINT rip=0x7ffe00001234 0x7ffe00001234
+BEHAVIOR null_descriptors=0
+BEHAVIOR calls=2
+BEHAVIOR last4 #0 Device.CreateStream hr=0x0
+"""
+
 WATCH_LOG = """\
 D3D12-RESOURCE request va=0x10000000 dimension=1 width=182452224 height=1
 RESOURCE-WATCH deferred va=0x10000000 guarded=0 requested=182452224 (retry on the next mapping)
@@ -188,6 +324,118 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(report["verdict"], "device-removed")
         self.assertIn("CreatePlacedResourceX", report["downstream"]["call"])
         self.assertIn("verdict: device-removed", _mod.render_text(report))
+
+    def test_run_124_cpp_throw_outranks_an_earlier_notimpl_wall(self):
+        report = _mod.analyse(RUN_124.splitlines())
+        self.assertNotEqual(report["verdict"], "E_NOTIMPL wall")
+        self.assertIn("CPP-THROW com_error hr=0x8007000e", report["verdict"])
+        self.assertIn("D3D12-PSO compute failed hr=0x8007000e", report["verdict"])
+        terminal = report["cpp_throw"]["terminal"]
+        self.assertEqual(terminal["kind"], "com_error")
+        self.assertEqual(terminal["payload"], {"kind": "com_error", "hr": "0x8007000e"})
+        self.assertEqual(terminal["throw"]["type"], ".?AV_com_error@@")
+        self.assertEqual(terminal["throw"]["image"], "D3D12Core.dll+0x2fb060")
+        self.assertEqual(terminal["throw"]["frames"][0], {"index": 0, "image": "run.exe+0x3747"})
+        self.assertEqual(len(terminal["throw"]["frames"]), 7)
+        self.assertEqual(
+            terminal["last_hle"]["text"],
+            "D3D12-PSO compute failed hr=0x8007000e root=0x2516216f9c0 "
+            "cs=0xa17d7cdb90 bytes=3484 magic=[44,58,42,43] (DXBC) "
+            "blake3=7f61193d2c0e5f22 node_mask=1",
+        )
+        self.assertEqual(terminal["terminate"]["rip"], "0x7ffe00001234")
+        self.assertEqual(terminal["terminate"]["module"], "0x7ffe00001234")
+        self.assertEqual(terminal["terminate"]["offset"], "")
+        text = _mod.render_text(report)
+        self.assertIn(
+            "cpp-throw: type=.?AV_com_error@@ image=D3D12Core.dll+0x2fb060 frames=7",
+            text,
+        )
+        self.assertIn("last HLE: D3D12-PSO compute failed hr=0x8007000e", text)
+        self.assertIn(
+            "verdict: CPP-THROW com_error hr=0x8007000e after "
+            "D3D12-PSO compute failed hr=0x8007000e",
+            text,
+        )
+        self.assertIn("missing calls:", text)
+        self.assertIn("exception: rip=0x7ffe00001234 0x7ffe00001234", text)
+        self.assertIn("terminate: int3 rip=0x7ffe00001234 0x7ffe00001234", text)
+
+    def test_run_143u_terminate_int3_names_the_last_hle(self):
+        report = _mod.analyse(RUN_143U.splitlines())
+        self.assertNotEqual(report["verdict"], "unknown")
+        self.assertIn("CPP-THROW terminate", report["verdict"])
+        self.assertIn("game_scarlett_master.exe+0x2219650", report["verdict"])
+        self.assertIn("D3D12-ALLOC2 size=2490368", report["verdict"])
+        terminal = report["cpp_throw"]["terminal"]
+        self.assertEqual(terminal["kind"], "terminate")
+        self.assertIsNone(terminal["throw"])
+        self.assertEqual(terminal["terminate"]["offset"], "0x2219650")
+        self.assertEqual(
+            terminal["last_hle"]["text"],
+            "D3D12-ALLOC2 size=2490368 alignment=65536 dimension=3 "
+            "width=960 height=540 format=42 layout=0x102 flags=0x300004",
+        )
+        text = _mod.render_text(report)
+        self.assertIn(
+            "terminate: int3 rip=0x7ff8cb2971fb game_scarlett_master.exe+0x2219650",
+            text,
+        )
+        self.assertIn(
+            "verdict: CPP-THROW terminate at=game_scarlett_master.exe+0x2219650 "
+            "rip=0x7ff8cb2971fb after D3D12-ALLOC2 size=2490368",
+            text,
+        )
+        self.assertNotIn("last HLE: BEHAVIOR", text)
+
+    def test_a_caught_throw_before_later_hle_is_not_terminal(self):
+        report = _mod.analyse(CAUGHT_THROW.splitlines())
+        self.assertIsNone(report["cpp_throw"]["terminal"])
+        self.assertNotIn("CPP-THROW", report["verdict"])
+
+    def test_terminal_int3_after_an_hle_notimpl_keeps_the_wall(self):
+        report = _mod.analyse(WALL_THEN_TERMINATE.splitlines())
+        self.assertEqual(report["verdict"], "E_NOTIMPL wall")
+        text = _mod.render_text(report)
+        self.assertIn("verdict: E_NOTIMPL wall", text)
+        self.assertNotIn("cpp-throw: not present", text)
+
+    def test_last_cpp_throw_and_breakpoint_are_the_terminal_pair(self):
+        report = _mod.analyse(MULTI_THROW.splitlines())
+        terminal = report["cpp_throw"]["terminal"]
+        self.assertEqual(terminal["throw"]["index"], 1)
+        self.assertEqual(terminal["payload"], {"kind": "com_error", "hr": "0x8007000e"})
+        self.assertEqual(terminal["terminate"]["rip"], "0x7ffe00001234")
+        self.assertEqual(
+            terminal["last_hle"]["text"],
+            "D3D12-ALLOC2 size=2490368 alignment=65536 dimension=3 "
+            "width=960 height=540 format=42 layout=0x102 flags=0x300004",
+        )
+        self.assertIn("CPP-THROW com_error hr=0x8007000e", report["verdict"])
+
+    def test_a_caught_throw_before_device_query_interface_is_not_terminal(self):
+        report = _mod.analyse(QUERY_INTERFACE_AFTER_THROW.splitlines())
+        self.assertIsNone(report["cpp_throw"]["terminal"])
+        self.assertNotIn("CPP-THROW", report["verdict"])
+
+    def test_watch_diagnostics_after_a_terminal_throw_do_not_hide_it(self):
+        report = _mod.analyse(WATCH_AFTER_THROW.splitlines())
+        terminal = report["cpp_throw"]["terminal"]
+        self.assertEqual(terminal["kind"], "com_error")
+        self.assertEqual(terminal["payload"]["hr"], "0x8007000e")
+        self.assertNotIn("RESOURCE-WATCH", terminal["last_hle"]["text"])
+        self.assertNotIn("DESC-", terminal["last_hle"]["text"])
+
+    def test_a_real_behavior_call_after_the_dump_resets_it(self):
+        report = _mod.analyse(RESET_AFTER_DUMP.splitlines())
+        self.assertIsNone(report["cpp_throw"]["terminal"])
+        self.assertEqual(report["last_calls"][-1]["method"], "Device.B")
+
+    def test_a_dump_only_notimpl_does_not_create_a_wall(self):
+        report = _mod.analyse(DUMP_ONLY_NOTIMPL.splitlines())
+        self.assertEqual(report["nonzero_hresults"], [])
+        self.assertEqual(report["last_calls"], [])
+        self.assertIn("CPP-THROW terminate", report["verdict"])
 
     def test_absent_sections_are_not_invented(self):
         report = _mod.analyse(MINIMAL.splitlines())

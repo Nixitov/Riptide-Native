@@ -34,6 +34,9 @@ fn flag(args: &[String], key: &str) -> Result<String, String> {
     if matches.next().is_some() {
         return Err(format!("duplicate option {key}"));
     }
+    if key != WORKTREE_DIRTY && value.trim().is_empty() {
+        return Err(format!("blank value for {key}"));
+    }
     Ok(value)
 }
 
@@ -92,6 +95,47 @@ mod tests {
     }
 
     #[test]
+    fn rejects_blank_text_without_writing_row() {
+        let valid = args("false");
+        for (index, pair) in valid.chunks_exact(2).enumerate() {
+            let option = &pair[0];
+            if option == "--worktree-dirty" {
+                continue;
+            }
+            for blank in ["", " \t\n", "\u{2003}"] {
+                let mut invalid = valid.clone();
+                invalid[index * 2 + 1] = blank.into();
+                let mut output = Vec::new();
+                let result = write_row(&invalid, &mut output);
+
+                assert!(
+                    output.is_empty(),
+                    "{option} with {blank:?} must not emit a row"
+                );
+                let error = result.expect_err("blank text must return an error");
+                assert_eq!(error.to_string(), format!("blank value for {option}"));
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_spaces_in_nonblank_text_and_sentinels() {
+        let mut input = args("false");
+        input[1] = "  synthetic  ".into();
+        input[11] = "  hardware identification  ".into();
+        let mut output = Vec::new();
+        write_row(&input, &mut output).expect("write report row");
+
+        let row = String::from_utf8(output).expect("UTF-8 report row");
+        assert!(row.contains("\"run_id\":\"  synthetic  \","));
+        assert!(
+            row.contains(
+                "\"hardware_status\":\"not produced: needs   hardware identification  \","
+            )
+        );
+    }
+
+    #[test]
     fn rejects_missing_values_without_writing_row() {
         let valid = args("false");
         for index in (0..valid.len()).step_by(2) {
@@ -125,13 +169,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_worktree_dirty_typo_without_writing_row() {
-        let mut output = Vec::new();
-        let result = write_row(&args("fasle"), &mut output);
+    fn rejects_invalid_worktree_dirty_without_writing_row() {
+        for value in ["fasle", "", " \t", " true "] {
+            let mut output = Vec::new();
+            let result = write_row(&args(value), &mut output);
 
-        assert!(output.is_empty(), "a typo must not emit a report row");
-        let error = result.expect_err("a typo must return an error");
-        assert!(error.to_string().contains("--worktree-dirty"));
+            assert!(output.is_empty(), "{value:?} must not emit a row");
+            let error = result.expect_err("invalid Boolean must return an error");
+            assert_eq!(
+                error.to_string(),
+                "invalid value for --worktree-dirty: expected true or false"
+            );
+        }
     }
 
     #[test]

@@ -126,24 +126,31 @@ fn reports_console_calls_and_unused_declarations() {
 }
 
 fn repack(bitcode: &[u8], psv_version: Option<RuntimeVersion>) -> Vec<u8> {
+    let psv = psv_version.map(|version| {
+        Psv0::build_compute([1, 1, 1], version, "main")
+            .unwrap()
+            .to_bytes()
+    });
+    repack_program(bitcode, 0x0005_0060, 0x100, psv.as_deref())
+}
+
+fn repack_program(bitcode: &[u8], version: u32, dxil_version: u32, psv: Option<&[u8]>) -> Vec<u8> {
     let template = Container::parse(CS).unwrap();
     let mut program = Vec::new();
-    program.extend_from_slice(&0x0005_0060u32.to_le_bytes());
+    program.extend_from_slice(&version.to_le_bytes());
     program.extend_from_slice(&words(bitcode.len()).to_le_bytes());
     program.extend_from_slice(b"DXIL");
-    program.extend_from_slice(&0x100u32.to_le_bytes());
+    program.extend_from_slice(&dxil_version.to_le_bytes());
     program.extend_from_slice(&16u32.to_le_bytes());
     program.extend_from_slice(&(bitcode.len() as u32).to_le_bytes());
     program.extend_from_slice(bitcode);
     let bytes = template.replace_part(*b"DXIL", &program).unwrap();
-    if let Some(version) = psv_version {
-        let psv = Psv0::build_compute([1, 1, 1], version, "main").unwrap();
-        Container::parse(&bytes)
+    match psv {
+        Some(payload) => Container::parse(&bytes)
             .unwrap()
-            .replace_part(*b"PSV0", &psv.to_bytes())
-            .unwrap()
-    } else {
-        bytes
+            .replace_part(*b"PSV0", payload)
+            .unwrap(),
+        None => bytes,
     }
 }
 
@@ -353,7 +360,164 @@ fn checks_legacy_compute_psv0_without_a_stage_or_kind_field() {
     assert!(output.stderr.is_empty());
 }
 
+const GRAPHICS_STAGES: [(&str, u8); 7] = [
+    ("ps", 0),
+    ("vs", 1),
+    ("gs", 2),
+    ("hs", 3),
+    ("ds", 4),
+    ("ms", 13),
+    ("as", 14),
+];
+
+#[test]
+fn checks_graphics_psv0_stage_tags() {
+    for (stage, kind) in GRAPHICS_STAGES {
+        let psv = graphics_psv0(kind, RuntimeVersion::V1);
+        let bytes = writer_with_psv0(stage, kind, 1, None, &psv);
+        assert_psv0_ok(&bytes, stage);
+
+        let mut wrong = psv;
+        wrong[4 + RuntimeVersion::V0.size() as usize] = (kind + 1) & 0xf;
+        let bytes = writer_with_psv0(stage, kind, 1, None, &wrong);
+        assert_eq!(psv0_diagnostic(&bytes), "PsvStageMismatch", "{stage}");
+    }
+
+    // The real DXC vertex fixture is checked, not skipped.
+    let mut wrong = VS.to_vec();
+    let psv = part_offset(&wrong, *b"PSV0") + 8;
+    wrong[psv + 4 + RuntimeVersion::V0.size() as usize] = 0; // Pixel.
+    sign(&mut wrong);
+    assert_eq!(psv0_diagnostic(&wrong), "PsvStageMismatch");
+}
+
+#[test]
+fn checks_graphics_psv0_resources_and_negative_controls() {
+    let binding = ComputeResourceBinding {
+        kind: ComputeResourceKind::Uav {
+            kind: ResourceViewKind::StructuredBuffer,
+            has_counter: true,
+            used_by_atomic64: true,
+        },
+        space: 3,
+        first_register: 2,
+        last_register: u32::MAX,
+    };
+    let psv = Psv0::build_compute_with_resources([1, 1, 1], RuntimeVersion::V2, "main", &[binding])
+        .unwrap()
+        .to_bytes();
+    let count = 4 + RuntimeVersion::V2.size() as usize;
+
+    for (stage, kind) in [("vs", 1u8), ("ms", 13u8)] {
+        let staged = as_graphics_psv0(psv.clone(), kind, RuntimeVersion::V2);
+        let bytes = writer_with_psv0(stage, kind, 6, Some(u32::MAX), &staged);
+        assert_psv0_ok(&bytes, stage);
+
+        let mut wrong_space = staged.clone();
+        set_word(&mut wrong_space, count + 12, 4);
+        let bytes = writer_with_psv0(stage, kind, 6, Some(u32::MAX), &wrong_space);
+        assert_eq!(
+            psv0_diagnostic(&bytes),
+            "PsvResourceMismatch",
+            "{stage} space"
+        );
+
+        let mut wrong_kind = staged.clone();
+        set_word(&mut wrong_kind, count + 24, 11);
+        let bytes = writer_with_psv0(stage, kind, 6, Some(u32::MAX), &wrong_kind);
+        assert_eq!(
+            psv0_diagnostic(&bytes),
+            "PsvResourceMismatch",
+            "{stage} kind"
+        );
+
+        let empty = graphics_psv0(kind, RuntimeVersion::V2);
+        let bytes = writer_with_psv0(stage, kind, 6, Some(u32::MAX), &empty);
+        assert_eq!(
+            psv0_diagnostic(&bytes),
+            "PsvResourceMismatch",
+            "{stage} count"
+        );
+
+        let bytes = writer_with_psv0(stage, kind, 6, Some(u32::MAX), &staged[..count]);
+        assert_eq!(
+            psv0_diagnostic(&bytes),
+            "PsvResourceCountMissing",
+            "{stage} count word"
+        );
+
+        let bytes = writer_with_psv0(stage, kind, 6, Some(u32::MAX), &staged[..count + 4]);
+        assert_eq!(
+            psv0_diagnostic(&bytes),
+            "Psv0Malformed",
+            "{stage} truncated"
+        );
+
+        let mut wrong_stride = staged.clone();
+        set_word(&mut wrong_stride, count + 4, 20);
+        wrong_stride.drain(count + 28..count + 32);
+        let bytes = writer_with_psv0(stage, kind, 6, Some(u32::MAX), &wrong_stride);
+        assert_eq!(
+            psv0_diagnostic(&bytes),
+            "PsvResourceMismatch",
+            "{stage} stride"
+        );
+
+        let bytes = writer_with_psv0(stage, kind, 6, Some(0), &staged);
+        assert_eq!(
+            psv0_diagnostic(&bytes),
+            "ResourceMetadata",
+            "{stage} metadata"
+        );
+    }
+}
+
+#[test]
+fn keeps_the_v0_no_stage_rule_for_graphics_psv0() {
+    let psv = Psv0::build_compute_with_resources(
+        [1, 1, 1],
+        RuntimeVersion::V0,
+        "main",
+        &[ComputeResourceBinding {
+            kind: ComputeResourceKind::Uav {
+                kind: ResourceViewKind::StructuredBuffer,
+                has_counter: true,
+                used_by_atomic64: false,
+            },
+            space: 3,
+            first_register: 2,
+            last_register: 4,
+        }],
+    )
+    .unwrap()
+    .to_bytes();
+    let bytes = writer_with_psv0("ms", 13, 0, Some(3), &psv);
+    assert_psv0_ok(&bytes, "V0 ms");
+
+    // V0 carries no stage tag: bytes in the untagged union cannot mismatch a stage.
+    let mut union_bytes = psv.clone();
+    union_bytes[4] = 13;
+    let bytes = writer_with_psv0("ms", 13, 0, Some(3), &union_bytes);
+    assert_psv0_ok(&bytes, "V0 ms union");
+
+    // The resource comparison still runs without a stage tag.
+    let mut wrong = psv;
+    set_word(&mut wrong, 4 + RuntimeVersion::V0.size() as usize + 12, 4);
+    let bytes = writer_with_psv0("ms", 13, 0, Some(3), &wrong);
+    assert_eq!(psv0_diagnostic(&bytes), "PsvResourceMismatch");
+}
+
 fn writer_compute_with_psv0(validator_minor: u32, range: Option<u32>, payload: &[u8]) -> Vec<u8> {
+    writer_with_psv0("cs", 5, validator_minor, range, payload)
+}
+
+fn writer_with_psv0(
+    stage: &str,
+    stage_kind: u8,
+    validator_minor: u32,
+    range: Option<u32>,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut module = Module::default();
     let void = module.void();
     let main_ty = module.func_ty(void, vec![]);
@@ -361,14 +525,14 @@ fn writer_compute_with_psv0(validator_minor: u32, range: Option<u32>, payload: &
     let block = module.new_block();
     module.terminate(block, Term::Ret);
 
-    let cs = module.md_str("cs");
+    let stage = module.md_str(stage);
     let mut i32_md = |value| {
         let constant = module.i32(value);
         module.md_value(constant)
     };
     let [zero, one, two, three, six, twelve, minor, range_size] =
         [0, 1, 2, 3, 6, 12, validator_minor, range.unwrap_or(0)].map(&mut i32_md);
-    let model = module.md_node(vec![Some(cs), Some(six), Some(zero)]);
+    let model = module.md_node(vec![Some(stage), Some(six), Some(zero)]);
     module.named_md("dx.shaderModel", vec![model]);
     let version = module.md_node(vec![Some(one), Some(zero)]);
     module.named_md("dx.version", vec![version]);
@@ -402,10 +566,57 @@ fn writer_compute_with_psv0(validator_minor: u32, range: Option<u32>, payload: &
         module.named_md("dx.resources", vec![resources]);
     }
     let bitcode = module.write(Target::host());
-    Container::parse(&repack(&bitcode, None))
+    repack_program(
+        &bitcode,
+        (u32::from(stage_kind) << 16) | 0x60,
+        0x100,
+        Some(payload),
+    )
+}
+
+fn graphics_psv0(stage_kind: u8, version: RuntimeVersion) -> Vec<u8> {
+    let psv = Psv0::build_compute([1, 1, 1], version, "main")
         .unwrap()
-        .replace_part(*b"PSV0", payload)
-        .unwrap()
+        .to_bytes();
+    as_graphics_psv0(psv, stage_kind, version)
+}
+
+fn as_graphics_psv0(mut psv: Vec<u8>, stage_kind: u8, version: RuntimeVersion) -> Vec<u8> {
+    // A minimal common prefix and resource table; the stage tag is the only
+    // stage-specific field these checks read. Clear the compute-only runtime
+    // info and supply no signature or dependency tables.
+    if version != RuntimeVersion::V0 {
+        psv[4 + RuntimeVersion::V0.size() as usize] = stage_kind;
+    }
+    if matches!(
+        version,
+        RuntimeVersion::V2 | RuntimeVersion::V3 | RuntimeVersion::V4
+    ) {
+        let v2 = 4 + RuntimeVersion::V0.size() as usize + 12;
+        psv[v2..v2 + 12].fill(0);
+    }
+    psv
+}
+
+fn psv0_diagnostic(bytes: &[u8]) -> String {
+    let checked = run_verify(bytes, &["--check-psv0"]);
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    assert!(checked.stdout.is_empty());
+    let stderr = std::str::from_utf8(&checked.stderr).unwrap();
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    stderr.split_once(": ").unwrap().0.to_owned()
+}
+
+fn assert_psv0_ok(bytes: &[u8], label: &str) {
+    let default = run_verify(bytes, &[]);
+    let checked = run_verify(bytes, &["--check-psv0"]);
+    assert!(default.status.success(), "{label} default: {default:?}");
+    assert!(checked.status.success(), "{label} checked: {checked:?}");
+    assert!(
+        default.stderr.is_empty() && checked.stderr.is_empty(),
+        "{label}"
+    );
+    assert_eq!(checked.stdout, default.stdout, "{label}");
 }
 
 fn run_verify(bytes: &[u8], flags: &[&str]) -> std::process::Output {

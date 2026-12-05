@@ -114,6 +114,20 @@ pub enum PsoError<E> {
         depth_enable: bool,
         stencil_enable: bool,
     },
+    #[error(
+        "render_target[0].logic_op_enable requires render_target[0].blend_enable and independent_blend_enable to be false (blend_enable={blend_enable}, independent_blend_enable={independent_blend_enable})"
+    )]
+    TargetZeroLogicOpBlendConflict {
+        blend_enable: bool,
+        independent_blend_enable: bool,
+    },
+    #[error(
+        "input_layout[{index}] is per-vertex and requires instance_data_step_rate 0, got {instance_data_step_rate}"
+    )]
+    PerVertexStepRate {
+        index: usize,
+        instance_data_step_rate: u32,
+    },
     #[error("could not create root signature: {0}")]
     RootSignature(#[source] E),
     #[error("could not create pipeline: {0}")]
@@ -219,6 +233,32 @@ where
                     stencil_enable,
                 }
                 .into());
+            }
+
+            let target_zero = state.blend_state.render_target[0];
+            let independent_blend_enable = state.blend_state.independent_blend_enable;
+            if count != 0
+                && target_zero.logic_op_enable
+                && (target_zero.blend_enable || independent_blend_enable)
+            {
+                return Err(PsoError::TargetZeroLogicOpBlendConflict {
+                    blend_enable: target_zero.blend_enable,
+                    independent_blend_enable,
+                }
+                .into());
+            }
+
+            const PER_VERTEX_DATA: u32 = 0; // D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA
+            for (index, element) in state.input_layout.iter().enumerate() {
+                if element.input_slot_class == PER_VERTEX_DATA
+                    && element.instance_data_step_rate != 0
+                {
+                    return Err(PsoError::PerVertexStepRate {
+                        index,
+                        instance_data_step_rate: element.instance_data_step_rate,
+                    }
+                    .into());
+                }
             }
 
             let root_signature = device

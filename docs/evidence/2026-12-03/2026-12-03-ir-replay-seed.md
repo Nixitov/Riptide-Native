@@ -1,3 +1,9 @@
+command: cargo test -q -p riptide-cmd --test replay emits_barrier_draws_and_list_events_in_order -- --nocapture
+date: 2026-12-03
+host: Windows; Rust toolchain pinned by rust-toolchain.toml; no GPU; no title
+result: The offline replay seed emits the barrier, draw, close, and execute events in order, and the six negative cases emit nothing.
+title: Native command IR replay seed (#421)
+
 # Native command IR replay seed (#421)
 
 ## Replay output
@@ -30,8 +36,9 @@ unchanged.
 This is deliberately a test seed, not a loader recording or a capture format.
 The fixture uses synthetic shader bytes. It does not create a PSO, use a GPU,
 or call the loader. `RecordedCall` is private to the loader crate. The source
-locations below refer to [hle/record.rs](../../../crates/riptide-loader/src/hle/record.rs)
-and [hle/submit.rs](../../../crates/riptide-loader/src/hle/submit.rs).
+locations below refer to `hle/record.rs` and `hle/submit.rs`, which were
+removed in #463; they are historical references, not live modules. See
+`docs/evidence/2026-12-04/2026-12-04-dead-recorder-removal.md`.
 
 | Seed field or variant | Loader counterpart |
 | --- | --- |
@@ -57,10 +64,11 @@ and [hle/submit.rs](../../../crates/riptide-loader/src/hle/submit.rs).
 | `ReplayError::Pack(SourceError)`, `Barrier(BarrierError)` | No counterpart in `hle/record.rs` or `hle/submit.rs`: these errors come from the pack source and barrier tracker. |
 
 The seed IR cannot represent `DrawInstanced`, `Dispatch`, `CopyBufferRegion`,
-`CopyTextureRegion`, or `ExecuteIndirect` from `hle/record.rs`.
+`CopyTextureRegion`, or `ExecuteIndirect` from the removed loader decoder.
 
-When [#56](https://github.com/Nixitov/Riptide-Native/issues/56) lands, its gated
-Windows trace of the first live host queue call will replace this seed as
-evidence of the real submit path. That path uses the loader's host list
-recording and `Recorder` hooks through `HostQueue::execute`. This test will
-remain an offline check of validation and event order.
+At the time of this seed, the planned loader counterpart was the removed
+`hle/record.rs` decoder and the `hle/submit.rs` `Recorder`. The live loader
+submit path is now `execute_lists` and `ListObject` in `d3d12_xs.rs`; the
+separate recorder was removed in #463
+(`docs/evidence/2026-12-04/2026-12-04-dead-recorder-removal.md`). This test
+remains an offline check of validation and event order.

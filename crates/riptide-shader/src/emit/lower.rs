@@ -59,6 +59,11 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// The exact pair-mode choice (#854: host group 32, each thread runs console
+    /// lanes n and n+32). The body transform is WIP; until it lands only the
+    /// fixture reads the flag.
+    #[allow(dead_code)]
+    pub pair: bool,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -371,6 +376,9 @@ struct Lower<'a> {
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
     wave_base: Option<V>,
+    /// The exact pair-mode choice (#854): a group over 32 threads with LDS on a
+    /// 32-lane host. Set in [`Lower::new`]; the body transform is WIP.
+    pair_mode: bool,
     /// The host waves of a console wave meet on their own ([`with_pair_meetings`]): the first
     /// of the LDS dwords that count each console wave's arrivals, and the dword of this
     /// thread's console wave (made in the entry block).
@@ -1891,6 +1899,8 @@ impl<'a> Lower<'a> {
         // its host waves meet per console wave (`with_pair_meetings`): the first counter's dword
         let mut pairs: Option<u32> = None;
         let mut pair_waves = 0;
+        // the exact pair-mode choice for a group over 32 with LDS (#854)
+        let mut pair_mode = false;
         // (and only around the LDS accesses whose order counts)
         let lds_order = {
             let all = if PAIR_MEETINGS.get() || loop_atomics_on() {
@@ -2059,6 +2069,17 @@ impl<'a> Lower<'a> {
                         why.join(", ")
                     );
                 }
+            }
+            // The exact pair-mode candidate (#854): a console wave64 group over
+            // 32 threads with LDS on a 32-lane host. The body transform is WIP;
+            // the flag records the choice for the fixture and the emitter.
+            if wave == 64
+                && x.native.wave64
+                && host_max_wave() == 32
+                && group > 32
+                && s.lds_dwords > 0
+            {
+                pair_mode = true;
             }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
@@ -2259,6 +2280,7 @@ impl<'a> Lower<'a> {
             pair: None,
             halves,
             wave_base: None,
+            pair_mode,
             pairs,
             meeting: None,
             lds_unordered: lds_order.unordered.clone(),
@@ -3046,6 +3068,7 @@ impl<'a> Lower<'a> {
         let wave_size = self.s.wave_size;
         Ok(Lowered {
             wave_size,
+            pair: self.pair_mode,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -14162,7 +14185,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+    use super::{Lowered, Numeric, Parts, TEST_HOST_WAVE, buffer_format, half_shift, lower};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -14372,6 +14395,116 @@ mod tests {
             prims: vec![],
             mesh_stride: 0,
         })
+    }
+
+    /// Lowers a compute program with an explicit thread-group size (for the
+    /// group>32 wave64 LDS fixtures).
+    fn lower_group(
+        words: &[u32],
+        threads: [u32; 3],
+        wave64: bool,
+    ) -> Result<Lowered, crate::ShaderError> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let constants = RootParam {
+            sgprs: 4,
+            ..root(RootType::Constants, 0, 0)
+        };
+        let buffer = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let layout = vec![constants, root(RootType::Table, 4, 1)];
+        let used = vec![buffer];
+        let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 256,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo {
+                // One 512-byte LDS granule, three thread-id VGPRs, the user SGPRs.
+                rsrc2: 1 << 15 | 2 << 11 | sgprs.max(2) << 1,
+                threads,
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, wave64, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+    }
+
+    /// A group 8x8x1 wave64 compute in the `#854` shape: an LDS write and read
+    /// inside one lane-branch region (no barrier between them, legal within a
+    /// console wave64) and one UAV store. The console group is 64 threads, so
+    /// the host cannot split it into two barrier-safe 32-lane waves.
+    const GROUP_64_LDS_WORDS: [u32; 14] = [
+        0xBE85_0380, // 0: s_mov_b32 s5, 0
+        0xF408_0202, // 1: s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000, // 2
+        0x7D88_0000, // 3: v_cmp_gt_u32 vcc, v0, s0   (lane dependent)
+        0xBE8C_246A, // 4: s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0004, // 5: s_cbranch_execz -> 10 (past the LDS pair)
+        0xD834_0000, // 6: ds_write_b32 v3, v0
+        0x0000_0300, // 7
+        0xD8D8_0000, // 8: ds_read_b32 v0, v3
+        0x0000_0003, // 9
+        0xBEFE_040C, // 10: s_mov_b64 exec, s[12:13]
+        0xE070_0000, // 11: buffer_store_dword v0, off, s[8:11], 0
+        0x8002_0000, // 12
+        S_ENDPGM,    // 13
+    ];
+
+    /// Baseline: a group>32 wave64 program with an LDS pair in one lane-branch
+    /// region cannot be split into two barrier-safe host waves of 32, so the
+    /// lowering keeps a 64-lane wave. `emit::supported` then refuses that on a
+    /// 32-lane host (`#854`). The pair-mode candidate is recorded; the body
+    /// transform that would make it exact is WIP.
+    #[test]
+    fn a_group_64_wave64_lds_kernel_keeps_64_lanes_on_a_32_lane_host() {
+        TEST_HOST_WAVE.set(Some(32));
+        let result = lower_group(&GROUP_64_LDS_WORDS, [8, 8, 1], true);
+        TEST_HOST_WAVE.set(None);
+        let lowered = result.expect("lowered");
+        assert_eq!(
+            lowered.wave_size,
+            Some(64),
+            "the LDS pair in one lane branch keeps a console wave"
+        );
+        assert!(lowered.pair, "the pair-mode candidate is recorded");
+    }
+
+    /// The exact pair mode: host group 32, each thread runs console lanes n and
+    /// n+32, the halves exchange in LDS. WIP: the body transform is not emitted
+    /// yet, so this stays ignored until it is.
+    #[test]
+    #[ignore = "WIP: the exact pair-mode body transform is not emitted yet"]
+    fn a_group_64_wave64_lds_kernel_uses_the_pair_form_on_a_32_lane_host() {
+        TEST_HOST_WAVE.set(Some(32));
+        let result = lower_group(&GROUP_64_LDS_WORDS, [8, 8, 1], true);
+        TEST_HOST_WAVE.set(None);
+        let lowered = result.expect("pair-lowered");
+        assert_eq!(lowered.wave_size, Some(32));
+        assert!(lowered.pair, "the pair mode records its choice");
+        // TODO(pair): assert the two-iteration loop and the two exchange dwords.
     }
 
     /// Root parameter `slot` in user SGPRs from `user_data` on.

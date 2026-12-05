@@ -2,6 +2,7 @@ docs/evidence/INDEX.md text eol=lf
 crates/riptide-pack/tests/fixtures/*.txt text eol=lf
 crates/riptide-render/tests/fixtures/*.dxil binary
 crates/riptide-render/tests/fixtures/gpu_draw.hlsl text eol=lf
+crates/riptide-render/tests/fixtures/gpu_descriptor_table.hlsl text eol=lf
 crates/riptide-dxbc/tests/fixtures/*.dxbc binary
 crates/riptide-dxil-writer/tests/golden/** text eol=lf
 crates/riptide-verify/tests/fixtures/*.bc binary

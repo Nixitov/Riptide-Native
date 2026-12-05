@@ -89,11 +89,13 @@ pub fn failure_value(symbol: &str) -> u64 {
 }
 
 /// The caller's return address: the first frame that lands in a known module.
+/// Eight frames, not four: a diagnostic that adds two frames between the
+/// export and this walk (a census note) still reaches the title.
 pub(crate) fn caller() -> usize {
-    let mut frames = [std::ptr::null_mut(); 4];
-    // SAFETY: four frames into our own stack; the array has room for them.
+    let mut frames = [std::ptr::null_mut(); 8];
+    // SAFETY: eight frames into our own stack; the array has room for them.
     let captured =
-        unsafe { RtlCaptureStackBackTrace(0, 4, frames.as_mut_ptr(), std::ptr::null_mut()) };
+        unsafe { RtlCaptureStackBackTrace(0, 8, frames.as_mut_ptr(), std::ptr::null_mut()) };
     for frame in frames.iter().take(captured as usize) {
         let address = *frame as usize;
         if address != 0 && !crate::boot::describe(address).starts_with("0x") {

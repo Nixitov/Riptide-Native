@@ -85,6 +85,9 @@ impl Watch {
 }
 
 static WATCHES: [Watch; MAX_WATCHES] = [const { Watch::new() }; MAX_WATCHES];
+/// Slot watches (kind 3) get their own small pool: the loader fills the
+/// resource pool, and an instrumentation slot must not be starved by it.
+static SLOT_WATCHES: [Watch; 4] = [const { Watch::new() }; 4];
 static SETUP: Mutex<()> = Mutex::new(());
 static PENDING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static INSTALL: Once = Once::new();
@@ -172,7 +175,8 @@ fn watch_kind(address: u64, len: u64, kind: u8, stride: u64) -> bool {
         return false;
     }
     let _setup = SETUP.lock().unwrap_or_else(|error| error.into_inner());
-    let Some(slot) = WATCHES.iter().find(|slot| {
+    let pool: &[Watch] = if kind == 3 { &SLOT_WATCHES } else { &WATCHES };
+    let Some(slot) = pool.iter().find(|slot| {
         !slot.active.load(Ordering::Acquire) && slot.base.load(Ordering::Acquire) == 0
     }) else {
         return false;
@@ -482,7 +486,7 @@ unsafe extern "system" fn guard_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         // When any write AV is raised, show what a watched slot holds. A low
         // fault address is where a null destination shows up, so it is always
         // reported; the rest are capped.
-        for slot in &WATCHES {
+        for slot in SLOT_WATCHES.iter().chain(WATCHES.iter()) {
             if !slot.active.load(Ordering::Acquire) || slot.kind.load(Ordering::Acquire) != 3 {
                 continue;
             }
@@ -571,7 +575,7 @@ unsafe extern "system" fn guard_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         // A kind-3 watch made its page read-only, so only writes fault. A write
         // to the watched slot is the event; any other write on the page is let
         // through for one instruction and the page is made read-only again.
-        for slot in &WATCHES {
+        for slot in SLOT_WATCHES.iter().chain(WATCHES.iter()) {
             if !slot.active.load(Ordering::Acquire) || slot.kind.load(Ordering::Acquire) != 3 {
                 continue;
             }

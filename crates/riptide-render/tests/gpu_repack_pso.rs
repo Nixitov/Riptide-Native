@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::ptr::{NonNull, null, null_mut};
 
 use riptide_dxbc::{
-    Container,
+    Container, Part,
     psv0::{Psv0, RuntimeVersion},
 };
 use riptide_dxil_writer::{Md, Module, Target, Term};
@@ -109,6 +109,17 @@ const IID_ADAPTER1: GUID = GUID::from_u128(0x29038f61_3839_4626_91fd_086879011a0
 const D3D_FEATURE_LEVEL_12_0: u32 = 0xc000;
 const D3D_ROOT_SIGNATURE_VERSION_1_0: u32 = 1;
 const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+const D3D12_FEATURE_FEATURE_LEVELS: u32 = 2;
+const DXGI_ERROR_DEVICE_REMOVED: HRESULT = 0x887a0005u32 as HRESULT;
+const DXGI_ERROR_DEVICE_HUNG: HRESULT = 0x887a0006u32 as HRESULT;
+const DXGI_ERROR_DEVICE_RESET: HRESULT = 0x887a0007u32 as HRESULT;
+
+#[repr(C)]
+struct FeatureLevelsData {
+    num_feature_levels: u32,
+    feature_levels: *const u32,
+    max_supported_feature_level: u32,
+}
 
 #[repr(C)]
 struct AdapterDesc1 {
@@ -317,6 +328,340 @@ fn compute_pso_result(device: &ComPtr, root: &ComPtr, label: &str, cs: &[u8]) ->
     };
     println!("{label} ({} bytes): HRESULT {hr:#010x}", cs.len());
     hr
+}
+
+fn feature_level(device: &ComPtr) -> Option<u32> {
+    type CheckFeatureSupport =
+        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HRESULT;
+    let requested = [D3D_FEATURE_LEVEL_12_0];
+    let mut data = FeatureLevelsData {
+        num_feature_levels: requested.len() as u32,
+        feature_levels: requested.as_ptr(),
+        max_supported_feature_level: 0,
+    };
+    // SAFETY: the device is a live ID3D12Device, the feature selects
+    // D3D12_FEATURE_DATA_FEATURE_LEVELS, and `data` matches that structure.
+    let hr = unsafe {
+        device.method::<CheckFeatureSupport>(13)(
+            device.raw(),
+            D3D12_FEATURE_FEATURE_LEVELS,
+            (&mut data as *mut FeatureLevelsData).cast(),
+            std::mem::size_of::<FeatureLevelsData>() as u32,
+        )
+    };
+    (hr >= 0).then_some(data.max_supported_feature_level)
+}
+
+fn feature_level_name(level: u32) -> &'static str {
+    match level {
+        0xb000 => "11_0",
+        0xb100 => "11_1",
+        0xc000 => "12_0",
+        0xc100 => "12_1",
+        0xc200 => "12_2",
+        _ => "unknown",
+    }
+}
+
+fn report_device(device: &ComPtr, generation: u32) {
+    let adapter = device_adapter(device);
+    let end = adapter
+        .description
+        .iter()
+        .position(|&ch| ch == 0)
+        .unwrap_or(adapter.description.len());
+    let name = String::from_utf16_lossy(&adapter.description[..end]);
+    let level = feature_level(device).map_or_else(
+        || "unavailable".to_string(),
+        |level| format!("{level:#06x} ({})", feature_level_name(level)),
+    );
+    println!(
+        "device {generation}: {name} ({:04x}:{:04x}) luid={:08x}:{:08x} feature_level={level}",
+        adapter.vendor_id, adapter.device_id, adapter.luid.HighPart as u32, adapter.luid.LowPart
+    );
+}
+
+fn device_removed_reason(device: &ComPtr) -> HRESULT {
+    type GetDeviceRemovedReason = unsafe extern "system" fn(*mut c_void) -> HRESULT;
+    // SAFETY: slot 37 of ID3D12Device is GetDeviceRemovedReason.
+    unsafe { device.method::<GetDeviceRemovedReason>(37)(device.raw()) }
+}
+
+fn is_device_lost(hr: HRESULT) -> bool {
+    matches!(
+        hr,
+        DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_RESET
+    )
+}
+
+fn resign(bytes: &mut [u8]) {
+    let digest = Container::retail_checksum(bytes).expect("a DXBC container is at least 32 bytes");
+    bytes[4..20].copy_from_slice(&digest);
+}
+
+fn dxil_part(container: &Container) -> &Part {
+    container
+        .parts
+        .iter()
+        .find(|part| part.fourcc == *b"DXIL")
+        .expect("the fixture has a DXIL part")
+}
+
+struct MutationCase {
+    label: &'static str,
+    detail: String,
+    bytes: Vec<u8>,
+    valid: bool,
+}
+
+fn mutation_cases() -> Vec<MutationCase> {
+    let base = Container::parse(TEMPLATE).expect("parse the DXC fixture");
+    let dxil = dxil_part(&base);
+    let program_at = dxil.data_range.start;
+    let part_size_at = dxil.header_offset + 4;
+    let program_words =
+        u32::from_le_bytes(TEMPLATE[program_at + 4..program_at + 8].try_into().unwrap());
+    let expected_words = ((24 + base.bitcode_range.len()) / 4) as u32;
+    assert_eq!(
+        program_words, expected_words,
+        "the fixture's DXIL header no longer matches its bitcode length"
+    );
+    let part_size = dxil.data_range.len();
+    let original_size = TEMPLATE.len();
+    let mut cases = Vec::new();
+
+    cases.push(MutationCase {
+        label: "valid control: unmodified DXC cs_6_0",
+        detail: format!(
+            "version=({}, {}), size={original_size}, program_words={program_words}",
+            base.version.0, base.version.1
+        ),
+        bytes: TEMPLATE.to_vec(),
+        valid: true,
+    });
+
+    let (stale_psv0, rebuilt_psv0) = repacked_containers();
+    cases.push(MutationCase {
+        label: "valid control: rebuilt PSV0",
+        detail: format!(
+            "synthetic cs_6_0 bitcode with a freshly built V0 PSV0; {} bytes",
+            rebuilt_psv0.len()
+        ),
+        bytes: rebuilt_psv0,
+        valid: true,
+    });
+
+    let mut version = TEMPLATE.to_vec();
+    version[20..22].copy_from_slice(&2u16.to_le_bytes());
+    version[22..24].copy_from_slice(&0u16.to_le_bytes());
+    resign(&mut version);
+    cases.push(MutationCase {
+        label: "outer version 2.0",
+        detail: format!(
+            "container version (2, 0); DXC wrote ({}, {})",
+            base.version.0, base.version.1
+        ),
+        bytes: version,
+        valid: false,
+    });
+
+    for (label, words) in [
+        ("DXIL SizeInUint32 too large", program_words + 1),
+        ("DXIL SizeInUint32 too small", program_words - 1),
+    ] {
+        let mut bytes = TEMPLATE.to_vec();
+        bytes[program_at + 4..program_at + 8].copy_from_slice(&words.to_le_bytes());
+        resign(&mut bytes);
+        cases.push(MutationCase {
+            label,
+            detail: format!("DXIL SizeInUint32={words} words; DXC wrote {program_words}"),
+            bytes,
+            valid: false,
+        });
+    }
+
+    cases.push(MutationCase {
+        label: "stale PSV0",
+        detail: "synthetic cs_6_0 bitcode with the DXC fixture's PSV0".to_string(),
+        bytes: stale_psv0,
+        valid: false,
+    });
+
+    let mut outer_large = TEMPLATE.to_vec();
+    let declared = original_size + 4;
+    outer_large.resize(declared, 0);
+    outer_large[24..28].copy_from_slice(&(declared as u32).to_le_bytes());
+    resign(&mut outer_large);
+    cases.push(MutationCase {
+        label: "outer size too large",
+        detail: format!(
+            "container SizeInUint32={declared}; the last part ends at {original_size}, buffer padded to {declared}"
+        ),
+        bytes: outer_large,
+        valid: false,
+    });
+
+    let mut outer_small = TEMPLATE.to_vec();
+    let declared = original_size - 4;
+    outer_small.truncate(declared);
+    outer_small[24..28].copy_from_slice(&(declared as u32).to_le_bytes());
+    resign(&mut outer_small);
+    cases.push(MutationCase {
+        label: "outer size too small",
+        detail: format!(
+            "container SizeInUint32={declared}; truncates the last 4 bytes of the {original_size}-byte layout"
+        ),
+        bytes: outer_small,
+        valid: false,
+    });
+
+    for (label, delta) in [
+        ("DXIL part size too large", 4i64),
+        ("DXIL part size too small", -4),
+    ] {
+        let stale_size = (part_size as i64 + delta) as u32;
+        let mut bytes = TEMPLATE.to_vec();
+        bytes[part_size_at..part_size_at + 4].copy_from_slice(&stale_size.to_le_bytes());
+        resign(&mut bytes);
+        cases.push(MutationCase {
+            label,
+            detail: format!("DXIL part size={stale_size} B; actual payload={part_size} B"),
+            bytes,
+            valid: false,
+        });
+    }
+
+    cases
+}
+
+struct CaseResult {
+    index: usize,
+    label: &'static str,
+    detail: String,
+    device: u32,
+    bytes: usize,
+    hr: HRESULT,
+    reason: HRESULT,
+    lost: bool,
+    valid: bool,
+}
+
+fn print_results(results: &[CaseResult]) {
+    println!();
+    println!(
+        "| # | case | device | bytes | mutation | CreateComputePipelineState | GetDeviceRemovedReason | device survived |"
+    );
+    println!("| ---: | --- | ---: | ---: | --- | --- | --- | --- |");
+    for result in results {
+        println!(
+            "| {} | {} | {} | {} | {} | {:#010x} | {:#010x} | {} |",
+            result.index,
+            result.label,
+            result.device,
+            result.bytes,
+            result.detail,
+            result.hr,
+            result.reason,
+            if result.lost { "no" } else { "yes" }
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a real D3D12 GPU"]
+fn gpu_dxbc_mutation_probe() {
+    let Some(mut device) = real_device("gpu_dxbc_mutation_probe") else {
+        println!("STOP: no native D3D12 device; no mutation was run");
+        return;
+    };
+    let cases = mutation_cases();
+    let mut generation = 1;
+    report_device(&device, generation);
+    let mut root = create_root_signature(&device);
+
+    let mut results = Vec::new();
+    let mut replace_device = false;
+    for (index, case) in cases.iter().enumerate() {
+        let reason_before = if replace_device {
+            0
+        } else {
+            device_removed_reason(&device)
+        };
+        if replace_device || reason_before != 0 {
+            if reason_before != 0 {
+                println!(
+                    "device {generation}: already removed before case {} (HRESULT {reason_before:#010x}); creating a fresh device",
+                    index + 1
+                );
+            }
+            match real_device("gpu_dxbc_mutation_probe") {
+                Some(fresh) => {
+                    device = fresh;
+                    generation += 1;
+                    report_device(&device, generation);
+                    root = create_root_signature(&device);
+                }
+                None => {
+                    print_results(&results);
+                    panic!(
+                        "STOP: replacement device creation failed before case {}; remaining cases did not run",
+                        index + 1
+                    );
+                }
+            }
+            replace_device = false;
+        }
+
+        let hr = compute_pso_result(&device, &root, case.label, &case.bytes);
+        let reason = device_removed_reason(&device);
+        let lost = is_device_lost(hr) || reason != 0;
+        results.push(CaseResult {
+            index: index + 1,
+            label: case.label,
+            detail: case.detail.clone(),
+            device: generation,
+            bytes: case.bytes.len(),
+            hr,
+            reason,
+            lost,
+            valid: case.valid,
+        });
+        if case.valid && (hr < 0 || lost) {
+            print_results(&results);
+            panic!(
+                "STOP: valid control '{}' failed: HRESULT {hr:#010x}, GetDeviceRemovedReason {reason:#010x}; later cases did not run",
+                case.label
+            );
+        }
+        if lost {
+            println!(
+                "device {generation}: removed or lost by case {}; it will not be reused",
+                index + 1
+            );
+            replace_device = true;
+        }
+    }
+
+    print_results(&results);
+    for result in results.iter().filter(|result| result.valid) {
+        assert!(
+            result.hr >= 0,
+            "valid control '{}': HRESULT {:#010x}",
+            result.label,
+            result.hr
+        );
+        assert!(
+            !result.lost,
+            "valid control '{}' removed the device: HRESULT {:#010x}",
+            result.label, result.reason
+        );
+    }
+    println!();
+    println!(
+        "probe complete: {} cases, {} device(s) used",
+        cases.len(),
+        generation
+    );
 }
 
 #[test]

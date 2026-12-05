@@ -323,6 +323,26 @@ class MeasurementLogTest(unittest.TestCase):
                 result = self._run(row)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_summary_only_checks_conservative_mean_bounds(self):
+        row = _measurement()
+        del row["interval_samples_ns"]
+        # Two intervals are in [1000000, 7999999], and one is exactly 8000000.
+        # Floor the totals divided by three. Do not pin any sample to p50_ns.
+        for mean, valid in (
+            (3_333_332, False),
+            (3_333_333, True),
+            (7_999_999, True),
+            (8_000_000, False),
+        ):
+            with self.subTest(mean=mean):
+                line = row["present_stats_line"].replace("mean_ns=4000000", f"mean_ns={mean}")
+                result = self._run({**row, "present_stats_line": line})
+                if valid:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self._fails(result, "present_summary_mismatch")
+                    self.assertIn("mean_ns is outside histogram bounds", result.stderr)
+
     def test_summary_only_checks_nearest_rank_buckets(self):
         row = _measurement()
         del row["interval_samples_ns"]

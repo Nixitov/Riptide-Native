@@ -3489,3 +3489,184 @@ refusals to 0. Run 33: 655 presents, `translated=2448`, `native_refused=241`,
 same `0x40` VCRUNTIME AV with the crash log at Game Init/Frame 0. The bind gap
 is confirmed as PSO creation; slot 57 is the draw gate; #490 stays draft.
 Depth-53 UAV skip, slot 25, identity, pack/profile and phase guard unchanged.
+## 2026-12-04 - Backfill: runs 139-144 and the 2026-12-04 evidence
+
+This entry closes the journal gap left at 2026-12-03. Each source below is linked; a
+run or file with no measured evidence is named as such and is not summarised.
+
+### Live runs
+
+Runs 139 and 142 are recorded in
+[2026-12-03-present-target-instruments.md](evidence/2026-12-03/2026-12-03-present-target-instruments.md)
+on this branch. Runs 143 and 144 are recorded in the same file on
+`upstream/research/483-pso-gap` at commit `9a105d4`; they are linked at that pinned
+commit because they are not on `master` yet.
+
+**Run 139** ([section](evidence/2026-12-03/2026-12-03-present-target-instruments.md#live-run-139-the-real-irreducible-set-is-19-and-526-is-reached)):
+the wave-32 pack had 19 irreducible misses (the 16 `#854` group=64 refusals plus
+three known), and #526 was reached. The run recorded `draws=220 presents=73
+SetPipelineState=247 translated=2670 native_refused=19`; every one of the 73 presents
+was black (`nonzero=0`).
+
+**Runs 140 and 141** ([file](evidence/2026-12-03/2026-12-03-present-target-instruments.md)):
+the evidence file has no run-140 or run-141 section. They are not summarised. This is
+the stop condition, not a measured result.
+
+**Run 142** ([section](evidence/2026-12-03/2026-12-03-present-target-instruments.md#live-run-142-526-clears-and-the-mesh-psos-are-created)):
+the emitter workaround (a volatile private hop before the LDS atomic) cleared #526:
+0 compute-PSO failures, 18 remaining `Cs` misses, and 2,921 `Ms` graphics PSOs
+created. The run recorded `presents=74 draws=223 dispatches=26 SetPipelineState=249
+translated=2671 native_refused=18 pso=60145`; all 74 presents were black, no mesh
+dispatch was recorded, and the terminal was the #88 getter-null `memset` at Game
+Init. The root-1 user-data remap gap is separate.
+
+**Run 143** ([record](https://github.com/Nixitov/Riptide-Native/blob/9a105d41dd637975a3cc39da51bdc3df36fc5e57/docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md#run-143g-the-user-data-5-deferral-clears-the-e_notimpl)):
+the user-data-5 deferral cleared the E_NOTIMPL (143g); the #88 record's getter
+returned the console GPU VA and the AV cleared (143h/i/k); `Device.CreateStream` was
+implemented and the pack was the gate. Runs 143u/v/w/x showed the terminal is the
+title's CPU-mirror flag gate at `[rsi+0x45] & 4`, not VirtualAlloc; 143y showed the
+flag is title-side opt-in and the dimension>1 heap returns 0. Run 143x recorded
+`pso=60676 presents=102 draws=307 SetPipelineState=355 translated=2671
+native_refused=18`; the frame was black.
+
+**Run 144a-c** ([section](https://github.com/Nixitov/Riptide-Native/blob/9a105d41dd637975a3cc39da51bdc3df36fc5e57/docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md#run-144a-c-the-dim1-heap-is-the-0xd49400000-pool-and-it-is-full)):
+the dimension>1 heap is the title's `0xd49400000` pool (size `0x89700000`). The
+`size=0x260000`, `align=0x10000` request does not fit: the last free block is
+`0x2baa0`, the allocator returns `0xffffffff`, and the title raises at `0x2219620`
+(`0x2219650`). The run backed 6,136 resources / 2,756,907,008 bytes; this is the
+title-pool free state, not a refused `VirtualAlloc` and not the `+0x45` flag. Run
+144c recorded `pso=60676 presents=103 draws=307 SetPipelineState=353 translated=2671
+native_refused=18`; the frame was black 103/103.
+
+### 2026-12-04 evidence files
+
+- **[CBV upload lifetime and submit refresh (#563)](evidence/2026-12-04/2026-12-04-cbv-upload-lifetime.md)**:
+  the one-upload-per-(title, size, host handle) rule is documented, and a loader test
+  refreshes the same upload across two simulated submits, updating the bytes and
+  keeping the zeroed tail; refresh is wired at both queue submit entries.
+- **[Offline CI gates batch (#564, #565, #567, #568, #569, #574)](evidence/2026-12-04/2026-12-04-ci-offline-gates-batch.md)**:
+  17 Python self-test files pass, status-check and wall-lookup exit 0, and the
+  strict-joins and diagnostics shader tests pass; the frame-compare test now fails by
+  name when a pinned interpreter is missing instead of skipping.
+- **[Console slot call-site scan (#750, claim #784)](evidence/2026-12-04/2026-12-04-console-slot-scan.md)**:
+  `--all` ranks 160 console slot candidates, joins 66 loader vtable entries, keeps the
+  three anchors at 57/86/142, and reports 5342 ambiguous displacements without
+  guessing a slot; the slot-scan self-test passes.
+- **[Full console view-descriptor width and field table (#558)](evidence/2026-12-04/2026-12-04-console-view-descriptors.md)**:
+  the SRV/UAV/RTV/DSV width matrix is documented and pinned by a named loader test;
+  RTAS remains UNKNOWN at 5 words against the 6-word PC struct, and code-derived rows
+  are labelled separately from the observed buffer SRV/UAV runs.
+- **[CPP-THROW and terminate triage (#749, claim #778)](evidence/2026-12-04/2026-12-04-cpp-throw-triage.md)**:
+  triage parses the `CPP-THROW` records and the terminate `int3`; run-124 is a
+  `_com_error` `E_OUTOFMEMORY`, run-143u terminates at
+  `game_scarlett_master.exe+0x2219650` after `D3D12-ALLOC2 size=2490368`, and 24
+  triage tests pass.
+- **[Fake-host call-order baseline for the d3d12_xs split (Slice 0, #453, claim #713)](evidence/2026-12-04/2026-12-04-d3d12-xs-call-order-slice0.md)**:
+  29 fake-host callbacks are instrumented test-only; the baseline has 83 `FAKECALL`
+  lines, 91 test-ok lines, 0 failures and SHA-256
+  `e0dae1e0eeba041ec9829ccb91ee6750cbfc5955ec5145ffbd0c3b0e985532b9`; the full
+  loader suite is 235 lib plus 3 integration plus 1 example (239), all passing.
+- **[d3d12_xs.rs mechanical split plan (#453, claim #713)](evidence/2026-12-04/2026-12-04-d3d12-xs-split-plan.md)**:
+  all 709 top-level items are mapped to a destination module, the 15,880-line base
+  file and the 235/91 test counts are pinned, and source and tests are untouched;
+  fmt, clippy, the loader suite and the evidence index pass.
+- **[Dashboard push retry after concurrent merges](evidence/2026-12-04/2026-12-04-dashboard-push-retry.md)**:
+  a rejected dashboard push is rebased onto the new master and the retry succeeds;
+  the observed non-fast-forward failure is reproduced and cleared.
+- **[Nightly dashboard refreshes STATUS counters (#648)](evidence/2026-12-04/2026-12-04-dashboard-status-refresh.md)**:
+  a synthetic newer report updated STATUS presents 22 to 73 and draws 0 to 220 and
+  re-rendered the README; with no newer report the tool made no counter changes and
+  all three files stayed byte-identical.
+- **[Remove the dead loader record/submit slice (#463)](evidence/2026-12-04/2026-12-04-dead-recorder-removal.md)**:
+  the dead record/submit slice is deleted; `cargo test -p riptide-loader` passes 232
+  unit tests (236 across targets) after removing 27 dead tests, and fmt, clippy and
+  the reference search pass.
+- **[Fresh-device bisect of the run-224 depth-UAV rejection (#448, claim #732)](evidence/2026-12-04/2026-12-04-depth-uav-probe.md)**:
+  on an RTX 5080 the exact run-224 case is rejected with `0x887A0001` and the device
+  does not survive (`0x887A0005`); a mismatched view format and the resource's
+  missing UAV access are each sufficient, while the colour view control and the depth
+  resource without a view survive.
+- **[DXBC version/size/PSV0 mutations on native Windows D3D12 (#583, claim #730)](evidence/2026-12-04/2026-12-04-dxbc-psv0-host-mutations.md)**:
+  native D3D12 accepts the valid controls, the too-small DXIL `SizeInUint32`, stale
+  PSV0 and an oversized outer size; it returns `E_FAIL` for outer version 2.0, a
+  too-large DXIL `SizeInUint32`, a truncated outer size and stale DXIL part sizes;
+  no case removed the device.
+- **[Network-free DXIL validator gate (#671)](evidence/2026-12-04/2026-12-04-dxil-validate-synthetic.md)**:
+  a missing archive is a named SKIP, a synthetic archive reaches the validator
+  success path through a test-only checksum override, and a wrong checksum still
+  exits 2; curl is never called.
+- **[Offline DXIL validator gate tests (#570, claim #615)](evidence/2026-12-04/2026-12-04-dxil-validator-offline-gates.md)**:
+  both offline gate tests exited 0; hosted Windows is not yet verified.
+- **[Changed-only evidence contract (#566)](evidence/2026-12-04/2026-12-04-evidence-check-changed.md)**:
+  the self-test passes, including the unchanged legacy skip, added and modified
+  invalid entries failing by name, a modified valid entry passing, and an unknown
+  base exiting 2.
+- **[GPU draw through a shader-visible descriptor table (#757, claim #776)](evidence/2026-12-04/2026-12-04-gpu-descriptor-table-draw.md)**:
+  an indexed triangle samples a synthetic 2x2 RGBA8 texture through a shader-visible
+  SRV heap and a root descriptor table; all 4096 readback pixels match the expected
+  image (BLAKE3 equal), including exact red, green, blue and yellow quadrants.
+- **[Graphics-stage PSV0 resource checks (#748, claim #780)](evidence/2026-12-04/2026-12-04-graphics-psv0-resources.md)**:
+  9 PSV0 integration tests pass with 0 failed; stage tags and resources are checked
+  for Vs/Ps/Gs/Hs/Ds/Ms/As, V0 keeps the no-stage rule, and the compute tests still
+  pass.
+- **[Bound HLE wide and narrow string walks (#591)](evidence/2026-12-04/2026-12-04-hle-string-bounds.md)**:
+  shared `wide_text` and `narrow_text` helpers stop at 4096 units and refuse a
+  missing NUL; the Windows-target build and clippy pass, and the HLE tests are
+  `cfg(windows)` so Windows CI executes them.
+- **[Checked title array spans before HLE slicing (#589)](evidence/2026-12-04/2026-12-04-hle-title-spans.md)**:
+  `title_span` checks overflow and the whole readable committed span before slicing;
+  tests cover XMem free/copy and the active root-constant/rect slices, the
+  Windows-target build and clippy pass, and Windows CI executes the tests.
+- **[Direct hostile-pointer coverage for the loader probes (#521, claim #709)](evidence/2026-12-04/2026-12-04-hostile-probe-coverage.md)**:
+  direct tests for `list_heaps`, `list_pipeline` and `list_probe_slot` assert the
+  shared guard's named refusal, no fault and no host call; 262 loader library tests
+  pass (up from 259).
+- **[Root-signature version and parameter-kind census (#562)](evidence/2026-12-04/2026-12-04-root-signature-census.md)**:
+  the only committed RTS0 fixture is version 1 with one constant block, one SRV root
+  descriptor and two UAV root descriptors; no version 3 entry exists, and synthetic
+  tests cover versions 1, 2 and unsupported 3.
+- **[Workspace rustdoc gate (#575)](evidence/2026-12-04/2026-12-04-rustdoc-gate.md)**:
+  the workspace documents with warnings denied; six public docs that linked private
+  items in `riptide-shader` now use code spans, and CI runs the gate.
+- **[Texture layout validation errors (#595, claim #616)](evidence/2026-12-04/2026-12-04-texture-layout-errors.md)**:
+  RED showed 25 unit tests passing and five failing; GREEN showed 31 unit tests and
+  11 integration tests passing.
+- **[Synthetic PE fixtures for the tool tests (#573)](evidence/2026-12-04/2026-12-04-tool-synthetic-fixtures.md)**:
+  the shared fixture now carries `.text`, `.pdata` and the IAT thunk; 8 new
+  assertions cover wall-probe, slot-scan and all four tls-boundary-check outcomes.
+- **[Atomic XMem model free and backing removal (#520)](evidence/2026-12-04/2026-12-04-xmem-free-lock.md)**:
+  a `PHYSICAL_OPS` guard spans the model free and backing removal, an allocate now
+  waits for that window, the regression test is added, and the Windows-target build
+  and clippy pass.
+- **[XMem LowMemory profile and statistics (#578)](evidence/2026-12-04/2026-12-04-xmem-low-memory-profile.md)**:
+  `RIPTIDE_XMEM_PROFILE` selects Default/LowMemory once and logs `MEM-PROFILE`;
+  working-set statistics use `AddressSpace::usage()` and the selected cap; transfer
+  rounds to 2 MiB and refuses more than the used span; tests cover both profiles and
+  transfer, and a live Windows run is still pending.
+- **[Journal and NEXT backfill for runs 139-144 and the 2026-12-04 evidence (#751, claim #788)](evidence/2026-12-04/2026-12-04-journal-next-backfill.md)**:
+  the backfill's own record of the 26 pre-existing source files, the measured run
+  entries (with runs 140-141 named as unmeasured), and the status-check and strict
+  evidence-index commands.
+- **[Correction: the "interactive player-select" runs 471-477 were our non-advancing reading stream](evidence/2026-12-03/2026-12-03-present-target-instruments.md)**:
+  `GetNextReading` always returned `S_OK` with the same reading and
+  `GetSequenceNumber` was always 0, so the title's 392M-call drain never
+  terminated and the frame stayed in the apparent "interactive" loop
+  (`presents` ~700, `stage=Ms 0`). Run 478's fixed stream removed the drain and
+  the title matched the no-input baseline (`presents=162`, `stage=Ms 2930`); the
+  player-select-loop conclusion is withdrawn and the runs are kept.
+- **[Run 480 300 s default: finite PSO precompile then a flat black steady loop; Run 481 frame probe](evidence/2026-12-03/2026-12-03-present-target-instruments.md)**:
+  the `Ms` precompile is done by ~90 s (`Ms` 18 -> 2,930; graphics 50,608 ->
+  58,020) and the title then runs 1,837 presents / 19,499 draws / 1,764
+  dispatches with every present black, `MESH-BIND=0`, no `Game State`; the
+  90 s frame probe target (160) was not reached (154 presents) and the Run 480
+  frame-180 chain rules out refused PSO, degenerate counts, clear-after and the
+  general present-source mismatch, leaving viewport/scissor and a black sampled
+  texture/vertex colour as the next measurement.
+- **[Run 487/488: content streaming is active; the late window hammers QAPI.Query and never binds Ms](evidence/2026-12-03/2026-12-03-present-target-instruments.md)**:
+  the uncapped aggregates withdraw the "world read never issued" conclusion —
+  9,767 DStorage enqueues / 407.6 MB, 24,267 plain `ReadFile`, 7,305 resources
+  (1,684 textures), largest request 18.4 MB. The late-window census hammers
+  `QAPI.Query` (+2,773 in 70..110 s) while `Bind.Ms`, `DrawMeshTasks` and
+  `DispatchMesh` are 0; the first call after the last content read is one
+  `Fence.GetCompletedValue` returning value 426 (no error), and `Queue.Wait`
+  (E_NOTIMPL) is never called.

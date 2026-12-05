@@ -342,6 +342,12 @@ pub const CLAIMS: &[SignatureClaim] = &[
         checked_by: "HANDLE CreateFileW(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE); forwarded to host; hand-checked 2026-12-02",
     },
     SignatureClaim {
+        function: "ReadFile",
+        arity: 5,
+        convention: Convention::System,
+        checked_by: "BOOL ReadFile(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED); forwarded to host and logged for the content chain; hand-checked 2026-12-05",
+    },
+    SignatureClaim {
         function: "GetFileAttributesW",
         arity: 1,
         convention: Convention::System,

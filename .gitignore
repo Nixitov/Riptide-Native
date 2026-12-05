@@ -42,6 +42,9 @@
 *.bin
 *.hsh
 *.dxil
+# The plane pass's own offline-compiled shaders (the reference's HLSL, not
+# game data). Everything else stays ignored.
+!/crates/riptide-loader/assets/plane-pass/*.dxil
 *.cso
 frame.bin
 capture-*/

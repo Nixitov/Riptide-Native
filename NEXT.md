@@ -3,7 +3,7 @@
 Read this first. It answers "what do I do next" in under a minute. Rewritten at the
 end of every work session.
 
-**Updated:** 2026-12-03.
+**Updated:** 2026-12-04.
 
 ## Process (non-negotiable)
 
@@ -20,20 +20,12 @@ compaction, and load the skill named there for the current slice.
   (or `gh issue list --state open --json number,title,labels`) and inspect every
   issue labelled `claim` **or titled `[claim] ...`**. Do not start a slice/file claimed
   by someone else; open a claim issue before a new slice and keep its status current.
-  The protocol is pinned in #12; **#51/#57/#61/#63/#66 are closed**; our active claim is
-
-  **#77 writer plan / converter for `xbox.TypedLoad.i32`** (the writer port is contributor
-
-  claim **#91**; the converter is ours), and **#56 wire the submit recorder + first live
-
-  submit** stays blocked on #77 and the downstream order. Contributors own **#14 Slot 41**,
-
+  The protocol is pinned in #12; **#51/#57/#61/#63/#66 are closed**. The active claim
+  for this pass is **#788** (journal/NEXT backfill for #751); the run-144 allocation
+  fix needs its own claim before it starts. Contributors own **#14 Slot 41**,
   **#15 Proton launcher**, **#16 runner self-AV**, **#19 DStorage (#4)**, **#60 submit
-
   recorder** (merged), **#69/#70/#71/#74 shader front-end prep**, **#88/#89/#90 draw /
-
   ExecuteIndirect / census**, and the PSO builder **#44**; do not take them. #52 stays
-
   blocked.
 - One title instance; check `public-v082/tools/game.lock`; launch only through
   `tools/run-bounded.ps1`. No game data in the repository.
@@ -115,18 +107,15 @@ Bind-only: **31 HLE / 463 host / 72 title / 21 missing**, 21 traps. Tests: 76.
 
 ## One next action
 
-**#57/#61/#63 are in: the upload is refused, the dump is deleted, the console
-root-signature flags are masked, and console compute-PSO slot 62 creates real host
-PSOs.** The desc carries `flags=0x03000000` (bits 24-25); the loader drops
-`0xff000000` on a copy (the translator's `CONSOLE_FLAGS`) and forwards to the host
-serializer. The breakpad host is refused by name (`NET-REFUSE ... count=1`), the log
-has no `HTTP Return code`/`result:`/`WinHttpReadData`, and the launcher prints
-`DUMPS removed=1` with an empty `temp`. Slot 62 decodes the console compute desc
-prefix, ignores the extension list (`pipeline.rs:695-708`), builds
-`riptide-render::pso::ComputePipelineDesc`, and creates the host PSO through
-`ID3D12Device::CreateComputePipelineState`. Runs 90/92 create **48 real host PSOs**.
-ADR 0024/0025; evidence `docs/evidence/2026-12-02/2026-12-02-upload-and-root-sig.md`
-and `2026-12-02-compute-pso-slot62.md`.
+**Resolve the run-144 dimension>1 allocation with a named-deviation descriptor patch
+first.** Run 144a-c shows the terminal is not a refused `VirtualAlloc` and not the
+`+0x45` flag: the title asks its own `0xd49400000` pool for `size=0x260000` /
+`align=0x10000`, the last free block is `0x2baa0`, the allocator returns
+`0xffffffff`, and the title raises at `0x2219620` (`0x2219650`). Set `+0xd & 4` for
+this resource so its 2.5 MiB is taken through `XMemVirtualAlloc`, and record the
+deviation with its removal condition. If the patch changes observable behavior,
+fall back to the title resource-free path to reclaim pool VA. Do not patch the flag
+without the deviation record. The black frame and #854 stay separate.
 
 **#66 is in: the 49th shader is classified and the host no longer aborts.** It is
 `XboxBvhBuilder+0x2c1b0` (38,248 B, blake3 `5e68767498c57eb6`), a valid `dxil-ms-xb2`
@@ -434,6 +423,14 @@ stay named misses.
 No slot 41, no storage (#19/#24/#25), no #31/#34/#37; no fake session, no 2 MiB split,
 no renderer change, no blind resume. Keep the first-chance VEH first and
 `RIPTIDE_VIEW_EQUALITY=1` for new views; no bind copy, 0 draws.
+Evidence:
+[run 144a-c](https://github.com/Nixitov/Riptide-Native/blob/9a105d41dd637975a3cc39da51bdc3df36fc5e57/docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md#run-144a-c-the-dim1-heap-is-the-0xd49400000-pool-and-it-is-full),
+[run 143](https://github.com/Nixitov/Riptide-Native/blob/9a105d41dd637975a3cc39da51bdc3df36fc5e57/docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md#run-143g-the-user-data-5-deferral-clears-the-e_notimpl),
+[run 142](docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md#live-run-142-526-clears-and-the-mesh-psos-are-created),
+[run 139](docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md#live-run-139-the-real-irreducible-set-is-19-and-526-is-reached).
+Run 144c recorded `pso=60676 presents=103 draws=307 SetPipelineState=353
+translated=2671 native_refused=18`; the frame was black 103/103. This docs pass is
+claim #788; the allocation fix needs its own claim before code.
 
 ## Acceptance
 
