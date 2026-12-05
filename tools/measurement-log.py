@@ -331,6 +331,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", metavar="FILE", nargs="?", type=Path,
                         help="JSONL file (default: the plan's synthetic example)")
+    parser.add_argument("--allow-empty", action="store_true",
+                        help="allow a supplied JSONL file with no rows")
     parser.add_argument("--fps", action="store_true",
                         help="print the derived per-sample rate p10/p50/max view")
     args = parser.parse_args()
@@ -353,6 +355,8 @@ def main():
     if failures:
         print(*failures, sep="\n", file=sys.stderr)
         return 1
+    if args.file is not None and not args.allow_empty and not (measurements or synthetic):
+        parser.exit(1, f"{args.file}:1: no_rows: expected at least one JSONL row\n")
     print(f"rows: {measurements + synthetic}; measurement rows: {measurements}; "
           f"synthetic rows: {synthetic} (not evidence)")
     if args.fps:
