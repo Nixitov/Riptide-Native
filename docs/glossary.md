@@ -152,6 +152,30 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Example.** `docs/evidence/2026-12-04/2026-12-04-gpu-descriptor-table-draw.md:4,9-14` draws through a real root descriptor table.
 
+### Descriptor heap
+
+**Definition.** A descriptor heap is the D3D12 allocation that holds descriptor slots and yields the CPU and GPU handles a view is written through and a draw binds; the console heap here is virtual, with the title's placement as its CPU shadow.
+
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:9766-9799`; `docs/decisions/0017-descriptor-heap.md:1,27,62`.
+
+**Example.** `docs/evidence/2026-12-02/2026-12-02-loader-live-29.md:1,19-33` records the title's 1,245,184-slot shader-visible heap and the 1,000,000-slot host cap.
+
+### Directly indexed heap
+
+**Definition.** A directly indexed heap is the root-signature form in which a shader reads a descriptor from the CBV/SRV/UAV or sampler heap at an index it computes, so the layout carries the heap's 32-bit address instead of a table range.
+
+**Source.** `crates/riptide-shader/src/native.rs:363-366,377-378`; `crates/riptide-shader/src/emit/shader.rs:16-19`; `docs/evidence/2026-12-03/2026-12-03-native-graphics-pso-created.md:29-31` (root-signature flags `0x0c00`).
+
+**Example.** `docs/evidence/2026-12-03/2026-12-03-native-shader-bind-and-dispatch.md:58-60` binds both heaps directly indexed and has the shader index the same heap.
+
+### Bindless
+
+**Definition.** Bindless is the heap-indexed access pattern of SM 6.6 dynamic resources, where a shader picks a view from a descriptor heap at an index it computes and the host readies the whole heap instead of binding one table range per draw.
+
+**Source.** `crates/riptide-shader/src/emit/shader.rs:16-30`; `crates/riptide-shader/src/resource.rs:2600-2630`.
+
+**Example.** `crates/riptide-shader/src/emit/shader.rs:30` names the full bindless heap buffer sweep that a shader with computed heap indices asks the host to run.
+
 ## Shaders and containers
 
 ### DXBC
@@ -203,6 +227,102 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 **Example.** `docs/evidence/2026-12-03/2026-12-03-pso-family-native-fssm.md:35-51` shows `entry 2 kind=0x07` in a console container.
 
 **UNVERIFIED.** Issue #990 does not say whether `v2` means PSV0 runtime-info V2 or the outer DXBC version 2.0, which the host rejects (`docs/evidence/2026-12-04/2026-12-04-dxbc-psv0-host-mutations.md:163`). Both candidates are recorded; this entry does not choose one.
+
+### GFX10
+
+**Definition.** GFX10 is the AMD RDNA instruction-set generation of the console GPU (RDNA2, GFX10.3 in this tree), whose machine code FSSM wraps and `riptide-shader` decodes and translates.
+
+**Source.** `crates/riptide-texture/src/lib.rs:1`; `crates/riptide-shader/src/native.rs:1-2,175`; `crates/riptide-shader/src/gfx10/mod.rs:1-15`.
+
+**Example.** `docs/evidence/2026-12-03/2026-12-03-native-shader-vertical-slice.md:31-32` decodes an FSSM/GFX10 program to IR and emits PC DXIL.
+
+### SGPR
+
+**Definition.** An SGPR is a GFX10 scalar register, one value shared by the wave, and it carries root parameters, descriptor addresses, compute group ids and scalar-memory addresses.
+
+**Source.** `crates/riptide-shader/src/resource.rs:4-7`; `crates/riptide-shader/src/native.rs:22,153-160`; `crates/riptide-shader/src/io.rs:22-23`.
+
+**Example.** `docs/evidence/2026-12-02/2026-12-02-translator-shader-compile.md:195-198` records that root parameters arrive in user SGPRs.
+
+### VGPR
+
+**Definition.** A VGPR is a GFX10 vector register, one value per lane, and it holds shader data, per-lane addresses and the thread id within a compute group.
+
+**Source.** `crates/riptide-shader/src/native.rs:168-169,500-502`; `crates/riptide-shader/src/io.rs:4-5,63-66`; `crates/riptide-shader/src/emit/lower.rs:13471-13473`.
+
+**Example.** `docs/evidence/2026-12-02/2026-12-02-translator-shader-compile.md:53` lists the VGPR bound of a decoded native program.
+
+### SMEM
+
+**Definition.** SMEM is the GFX10 scalar-memory encoding, whose `s_load`, `s_store` and `s_buffer` instructions address memory through an SGPR base plus an SGPR offset and an immediate offset, uniformly across the wave.
+
+**Source.** `crates/riptide-shader/src/gfx10/mod.rs:14`; `crates/riptide-shader/src/gfx10/fields.rs:64-71`; `crates/riptide-shader/src/resource.rs:147-149,301-315,1106-1129`.
+
+**Example.** `crates/riptide-shader/src/resource.rs:2971-2996` traces an `s_load_dwordx4` into a scalar address and a loaded descriptor.
+
+### FLAT address
+
+**Definition.** A FLAT address is the 64-bit per-lane address a GFX10 `global_*` memory instruction builds from a VGPR pair, or from an SGPR base plus a VGPR offset, with an 11-bit immediate offset.
+
+**Source.** `crates/riptide-shader/src/gfx10/fields.rs:408-438`; `crates/riptide-shader/src/resource.rs:901-944`.
+
+**Example.** `crates/riptide-shader/src/gfx10/mod.rs:410-422` shows a `flat_load_dword` whose 11-bit unsigned offset ignores bit 11.
+
+### Export (`exp mrt<n>`, `exp pos0`, `exp param<n>`)
+
+**Definition.** An export is the GFX10 `exp` instruction that writes a shader result to one target: `exp mrt<n>` writes render target n, `exp pos0` the clip position and `exp param<n>` output parameter n.
+
+**Source.** `crates/riptide-shader/src/gfx10/fields.rs:440-451`; `crates/riptide-shader/src/io.rs:8-17,430-448`.
+
+**Example.** `crates/riptide-shader/src/native.rs:1043-1056` patches MRT1 with the code for `exp mrt1 v0-v3 done`.
+
+### Interpolated attribute
+
+**Definition.** An interpolated attribute is a pixel-shader input whose value `v_interp_p1` and `v_interp_p2` evaluate from a vertex output with barycentric weights, as opposed to a flat or per-vertex value.
+
+**Source.** `crates/riptide-shader/src/io.rs:1-8,128-146`; `crates/riptide-shader/src/native.rs:33-37,215-229`.
+
+**Example.** `crates/riptide-shader/src/io.rs:313-326` refuses an interpolation whose attribute the stage data does not list.
+
+### Opaque lane mask
+
+**Definition.** An opaque lane mask is a lane mask the structure pass cannot see into, such as a loaded mask or an EXEC write it does not follow, and lowering refuses it when it cannot test the lane's own bit.
+
+**Source.** `crates/riptide-shader/src/structure.rs:47-50`; `crates/riptide-shader/src/emit/lower.rs:4784-4806`.
+
+**Example.** `crates/riptide-shader/src/emit/lower.rs:4794,4805` stops with "an opaque lane mask".
+
+### Typed root view
+
+**Definition.** A typed root view is a root descriptor whose view is not one of the raw CBV, SRV or UAV forms the translator binds, so lowering refuses it by name instead of assuming a format.
+
+**Source.** `crates/riptide-shader/src/emit/lower.rs:8513-8545`; `crates/riptide-shader/src/emit/shader.rs:87-94`.
+
+**Example.** `crates/riptide-shader/src/emit/lower.rs:8544` stops with "a typed root view".
+
+### Compressed export
+
+**Definition.** A compressed export is an `exp` with the compression bit set, carrying two 16-bit values per dword instead of one 32-bit value per channel.
+
+**Source.** `crates/riptide-shader/src/gfx10/fields.rs:440-451`; `crates/riptide-shader/src/io.rs:171-180,450-460`.
+
+**Example.** `crates/riptide-shader/src/emit/lower.rs:13510-13517` refuses one with "a compressed export".
+
+### s_bfm_b64
+
+**Definition.** `s_bfm_b64` is the GFX10 scalar opcode that the decoder sizes as a 64-bit destination with two 32-bit sources; **UNVERIFIED:** the checkout has no lowering or test for it, so what it computes is not established here.
+
+**Source.** `crates/riptide-shader/src/gfx10/opcodes.rs:64`; `crates/riptide-shader/src/gfx10/fields.rs:785-796`.
+
+**Example.** `crates/riptide-shader/src/gfx10/opcodes.rs:64` lists it between `s_bfm_b32` and `s_mul_i32`.
+
+### s_bfe_u32
+
+**Definition.** `s_bfe_u32` is the GFX10 scalar bit-field extract instruction that reads an unsigned field from a 32-bit source, with the offset in bits 0-4 and the width in bits 16-22 of its second operand.
+
+**Source.** `crates/riptide-shader/src/emit/lower.rs:7153-7159`; `crates/riptide-shader/src/gfx10/opcodes.rs:66`.
+
+**Example.** `crates/riptide-shader/src/resource.rs:1528-1532` recognizes the upscaler's `s_bfe_u32` with literal `0x000e0010` (offset 16, width 14).
 
 ### PSO precompile
 
