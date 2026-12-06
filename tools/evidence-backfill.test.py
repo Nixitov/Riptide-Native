@@ -1,12 +1,15 @@
 """Self-tests for tools/evidence-backfill.py. Run with python tools/evidence-backfill.test.py.
 
 The fixtures are synthetic and live in a temporary directory. They cover the
-three cases the report must distinguish:
+cases the report must distinguish:
 
 - a file whose body states its command, so the candidate is reported;
 - a file that states nothing, so no candidate is invented;
 - a file whose body date differs from its path date, so the date is reported
-  as ambiguous and never proposed as a value.
+  as ambiguous and never proposed as a value;
+- result sentences that state an outcome without a leading count;
+- prose and code that must not become result or command candidates;
+- a text fence whose data line starts with an executable name.
 
 The last test runs the CLI and proves that --report writes nothing.
 """
@@ -50,6 +53,53 @@ DATE_AMBIGUOUS = """\
 # Run 93, 2026-12-05
 
 The run happened on 2026-12-05.
+"""
+
+RESULT_FORMS = """\
+# Outcome forms
+
+Both tests passed in the final run.
+
+```text
+test synthetic_40_bit_layout_reports_mappings_holes_and_out_of_range_pages ... ok
+```
+"""
+
+PROSE_AND_CODE = """\
+# Not candidates
+
+passed to the thread by `0x5caba6c`. The consumer can batch lists.
+
+result = suite['run_scatter'](fixture.raw, rows)
+
+```sh
+result = suite['run_scatter'](fixture.raw, rows)
+```
+"""
+
+TEXT_FENCE_NODE = """\
+# Host table
+
+```text
+node mask           0                           0
+```
+"""
+
+PROMPTED_TEXT_COMMAND = """\
+# Transcript
+
+```text
+$ cargo test -p riptide-mem
+```
+"""
+
+CONSOLE_RESULT = """\
+# Console
+
+```console
+running 1 test
+test console_output ... ok
+```
 """
 
 
@@ -101,6 +151,54 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine WINEDEBUG=-all cargo test -p ript
             "cargo test -p riptide-render",
         )
         self.assertEqual(candidate.line, 4)
+
+    def test_result_sentences_without_a_count_are_reported(self):
+        report = _mod.analyze_text(
+            RESULT_FORMS, "docs/evidence/2026-12-06/result-forms.md"
+        )
+
+        candidates = report.candidates["result"]
+        self.assertEqual(
+            [candidate.value for candidate in candidates],
+            [
+                "Both tests passed in the final run.",
+                "test synthetic_40_bit_layout_reports_mappings_holes_and_out_of_range_pages ... ok",
+            ],
+        )
+        self.assertEqual([candidate.line for candidate in candidates], [3, 6])
+
+    def test_prose_and_code_are_not_result_candidates(self):
+        report = _mod.analyze_text(
+            PROSE_AND_CODE, "docs/evidence/2026-12-06/prose-and-code.md"
+        )
+
+        self.assertNotIn("result", report.candidates)
+        self.assertNotIn("command", report.candidates)
+
+    def test_text_fence_node_line_is_not_a_command(self):
+        report = _mod.analyze_text(
+            TEXT_FENCE_NODE, "docs/evidence/2026-12-06/text-fence-node.md"
+        )
+
+        self.assertNotIn("command", report.candidates)
+
+    def test_prompted_command_in_a_text_fence_is_still_reported(self):
+        report = _mod.analyze_text(
+            PROMPTED_TEXT_COMMAND, "docs/evidence/2026-12-06/prompted-text-command.md"
+        )
+
+        candidate = report.candidates["command"][0]
+        self.assertEqual(candidate.value, "cargo test -p riptide-mem")
+        self.assertEqual(candidate.line, 4)
+
+    def test_console_test_line_is_reported(self):
+        report = _mod.analyze_text(
+            CONSOLE_RESULT, "docs/evidence/2026-12-06/console-result.md"
+        )
+
+        candidate = report.candidates["result"][0]
+        self.assertEqual(candidate.value, "test console_output ... ok")
+        self.assertEqual(candidate.line, 5)
 
     def test_file_that_states_nothing_has_no_candidates(self):
         report = _mod.analyze_text(

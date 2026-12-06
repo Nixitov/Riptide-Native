@@ -39,7 +39,58 @@ RESULT_HEADER_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?result\s*:")
 RESULT_HEADING_RE = re.compile(
     r"(?im)^\s*#{1,6}\s*(?:result|first failure|conclusion)\b"
 )
-FENCE_RE = re.compile(r"(?ms)^```[^\r\n]*\r?\n(.*?)^```")
+FENCE_RE = re.compile(r"(?ms)^```([^\r\n]*)\r?\n(.*?)^```")
+
+# Fences that hold code or shell commands, never program output. Result
+# detection skips them: an assignment or a status word in code is not a
+# stated outcome. A console transcript is output and stays eligible.
+SHELL_FENCES = frozenset(
+    {
+        "bash",
+        "bat",
+        "cmd",
+        "console",
+        "fish",
+        "ksh",
+        "powershell",
+        "ps1",
+        "pwsh",
+        "shell",
+        "sh",
+        "terminal",
+        "zsh",
+    }
+)
+CODE_FENCES = (SHELL_FENCES - {"console", "terminal"}) | frozenset(
+    {
+        "c",
+        "c++",
+        "csharp",
+        "cs",
+        "go",
+        "hlsl",
+        "hpp",
+        "java",
+        "javascript",
+        "js",
+        "json",
+        "llvm",
+        "py",
+        "python",
+        "rs",
+        "rust",
+        "toml",
+        "ts",
+        "typescript",
+        "yaml",
+        "yml",
+    }
+)
+
+# A text fence holds data, not a transcript. A line beginning with an
+# executable name is a command outside a shell fence only when it carries a
+# shell prompt.
+PROMPT_RE = re.compile(r"(?i)^\s*(?:\$\s+|PS>)")
 
 # A fenced line that starts with an executable is a command, not output.
 COMMAND_RE = re.compile(
@@ -72,16 +123,20 @@ HOST_EXCLUDE_RE = re.compile(
 RESULT_RE = re.compile(
     r"(?i)(?:"
     r"test result:\s*(?:ok|FAILED)"
+    r"|^\s*test\s+\S+.*\.\.\.\s*ok\b"
+    r"|\bboth tests? passed\b"
     r"|\b\d+ passed\b"
     r"|\b\d+ tests?\b.{0,40}\bpass(?:ed|es)?\b"
     r"|\bpass(?:ed|es)?\b.{0,40}\b\d+ tests?\b"
     r"|\bexit(?:ed)? (?:status )?0\b"
     r"|\bexit 0\b"
-    r"|^\s*(?:[-*]\s*)?result\s*[:=]"
+    r"|^\s*(?:[-*]\s*)?result\s*:"
     r"|^\s*#{1,6}\s*(?:result|first failure|conclusion)\b"
     r")"
 )
-RESULT_LINE_RE = re.compile(r"(?i)^\s*(?:[-*]\s*)?(?:GREEN|PASS(?:ED)?)\b")
+RESULT_LINE_RE = re.compile(
+    r"(?i)^\s*(?:[-*]\s*)?(?:GREEN|PASS(?:ED)?)(?:\s*\([^)]*\))?\s*(?::|$)"
+)
 
 
 @dataclass(frozen=True)
@@ -124,7 +179,18 @@ def _line_of(text: str, offset: int) -> int:
 
 
 def _has_nonempty_fence(text: str) -> bool:
-    return any(match.group(1).strip() for match in FENCE_RE.finditer(text))
+    return any(match.group(2).strip() for match in FENCE_RE.finditer(text))
+
+
+def _code_fence_lines(text: str) -> set[int]:
+    """Line numbers inside code or command fences, which are never results."""
+    lines: set[int] = set()
+    for match in FENCE_RE.finditer(text):
+        if match.group(1).strip().lower() not in CODE_FENCES:
+            continue
+        start = _line_of(text, match.start(2))
+        lines.update(range(start, start + len(match.group(2).splitlines())))
+    return lines
 
 
 def _first_heading(text: str) -> tuple[int, str]:
@@ -137,10 +203,13 @@ def _first_heading(text: str) -> tuple[int, str]:
 def _fenced_commands(text: str) -> list[Candidate]:
     found: list[Candidate] = []
     for match in FENCE_RE.finditer(text):
-        start = _line_of(text, match.start(1))
-        for offset, line in enumerate(match.group(1).splitlines()):
+        language = match.group(1).strip().lower()
+        start = _line_of(text, match.start(2))
+        for offset, line in enumerate(match.group(2).splitlines()):
             stripped = line.strip()
             if stripped.startswith("#"):
+                continue
+            if language not in SHELL_FENCES and not PROMPT_RE.match(stripped):
                 continue
             if COMMAND_RE.match(stripped):
                 value = re.sub(r"^(?:\$\s+|PS>\s*)", "", stripped)
@@ -163,9 +232,12 @@ def _host_candidates(text: str) -> list[Candidate]:
 
 def _result_candidates(text: str) -> list[Candidate]:
     found: list[Candidate] = []
+    code_lines = _code_fence_lines(text)
     for index, line in enumerate(_lines(text), 1):
         stripped = line.strip()
         if not stripped or stripped.startswith(("```", "|")):
+            continue
+        if index in code_lines:
             continue
         if COMMAND_RE.match(stripped) and not RESULT_RE.search(stripped):
             continue
