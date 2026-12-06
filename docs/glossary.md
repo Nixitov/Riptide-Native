@@ -242,6 +242,86 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Example.** `crates/riptide-shader/src/emit/shader.rs:30` names the full bindless heap buffer sweep that a shader with computed heap indices asks the host to run.
 
+## Descriptor placement and handles
+
+The vocabulary of the console descriptor heap's placement and its two handle kinds. Three invariants hold across these entries:
+
+1. A placed resource is created at its **console VA**; `xmem::reserve_placement` must reserve the whole declared range, and a later allocation inside it is a collision the loader must refuse or relocate (`crates/riptide-loader/src/hle/xmem.rs`).
+2. `commit_range` backs only the pages the range actually owns; a mirror that reads past `shadow.backed` reads another allocation (`mirror_table_range`; the stop is `crates/riptide-loader/src/hle/xmem.rs:1178-1189,1268-1277`, and `view_handle` enforces the same bound at `crates/riptide-loader/src/hle/d3d12_xs.rs:3191-3211`).
+3. The CPU handle is where the title writes and reads descriptors; the GPU handle is the host heap's, and the table offset is computed from the GPU start (`BindingState::record_table`, `crates/riptide-loader/src/hle/native_bind.rs:392-404`). Run 524 crashed with a null vtable when the CPU handle was moved to a private shadow, so the two cannot be swapped (issue #1087).
+
+### Console VA
+
+**Definition.** The console VA is the address the title uses in its own console address space, printed as `va=` or `title_va`, and for a placed descriptor heap it is also the CPU handle the title writes through; the loader keeps it as the heap record's `start` while the host object has a different address.
+
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:9814-9821` (a placed heap has a console shadow start and a distinct host start); `:10061-10080` (the CPU handle is the placement VA); `:10345-10352` (a placed heap's `start` is `placement.address`).
+
+**Example.** The `DESC-TABLE-CELL` line records the placed heap at `start=0x39fc0000` and the host at `host_start=0x19e86cd0000` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:295-296`).
+
+### Host VA
+
+**Definition.** The host VA is the PC virtual address of the loader's host allocation for a console object, printed as `host=`, `host_cpu` or `host_start`; host D3D12 and the loader dereference it, and it is distinct from the console VA whenever the heap is placed.
+
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:9814-9821` (the console shadow start and the host start are separate fields); `:10083-10113` (the GPU handle comes from the host heap and the CPU handle may differ); `:10343-10354` (`host_start` is the host CPU handle).
+
+**Example.** Run 75 logs `host_cpu=0x18c06ff0000` for the table cell whose console shadow is at `0x1f35dea0` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:308-311`).
+
+### Placement
+
+**Definition.** A placement is the address and size the title supplies after the console descriptor-heap description to say where the heap lives in its address space; a placed resource is one created at that console address, and the loader commits host backing over the placement and returns the placement address as the CPU handle.
+
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:10220-10240` (the placement follows the description and `placed` requires its size to match); `:10300-10356` (commit, then `start = placement.address`); `crates/riptide-loader/src/hle/xmem.rs:1120-1136` (commit the placement range).
+
+**Example.** The `DESC-TABLE-CELL` line records the heap at `start=0x39fc0000`, the placement, with the host at `host_start=0x19e86cd0000` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:295-296`).
+
+### Placement record
+
+**Definition.** A placement record is the `PlacementShadow` that `commit_range` returns: `logical` is the declared placement size and `backed` is the part of the range the placement allocation actually owns and has committed, and the heap registry turns `backed` into `shadow_count` so the descriptor shadow stops before a foreign allocation.
+
+**Source.** `crates/riptide-loader/src/hle/xmem.rs:1120-1136` (the type and the rule that only the contiguous part owned by the placement allocation is writable shadow); `:1268-1277` (the record returned); `crates/riptide-loader/src/hle/d3d12_xs.rs:10357-10371` (`shadow_count` from `shadow.backed`).
+
+**Example.** The `DESC-TABLE-CELL` line records `shadow_backed_end=0x3a9c0000` for the placement at `0x39fc0000`, so the record backs 10 MiB of the logical range (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:295-298`).
+
+### Reservation
+
+**Definition.** A reservation is the loader's record of a host range it has reserved for the title, `Reservation { size, placeholder }` in `RESERVATIONS`; `XMemVirtualAlloc` creates it, a 64 KiB placeholder is the reservation that a later physical-page mapping replaces, and a repeat call over the same base takes the placeholder-replacement path instead of treating the overlap as an error.
+
+**Source.** `crates/riptide-loader/src/hle/xmem.rs:58-68` (the reservation record and map); `:303-316` (`model_reserve`, where an overlap is the placeholder path); `:438-538` (`XMemVirtualAlloc` maps the console bits to `MEM_RESERVE_PLACEHOLDER` and records the range).
+
+**Example.** `a_mapped_physical_page_is_writeable` reserves a 64 KiB placeholder, maps one physical page over it and writes through the returned title address (`crates/riptide-loader/src/hle/xmem.rs:1592-1618`).
+
+### Committed backing
+
+**Definition.** Committed backing is the part of a placement's logical range that is committed and owned by the placement allocation; `commit_range` counts it into `PlacementShadow.backed`, stops at the first region whose `AllocationBase` is not the placement start, and a placement with zero backing is refused because the title would write into unbacked pages.
+
+**Source.** `crates/riptide-loader/src/hle/xmem.rs:1126-1136` (only the owned contiguous part is writable shadow); `:1178-1189` (a foreign allocation stops the count); `:1268-1277` (`backed` is capped and returned); `crates/riptide-loader/src/hle/d3d12_xs.rs:10313-10336` (zero backing fails and the watch covers `backed`).
+
+**Example.** The `DESC-TABLE-CELL` line records the placement's backed shadow ending at `0x3a9c0000`, and the title cell at `0x3ab1dea0` is in a committed region with a different allocation base, so it belongs to another allocation (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:295-302`).
+
+### Page pool
+
+**Definition.** A page pool is the console `RegisterPagePool` table entry `(base, pages)` with a 64 KiB page size; `register` requires a non-zero, 64 KiB-aligned range wholly inside the modeled GPU VA, refuses an overlap with a live pool, returns a 1-based handle, and the placed-resource path uses the table to decide whether an address is inside a pool.
+
+**Source.** `crates/riptide-loader/src/hle/page_pool.rs:1-24` (the table and `PagePool`); `:67-96` (`register` validates and stores); `crates/riptide-loader/src/hle/d3d12_xs.rs:4580-4645` (`RegisterPagePool` and `UnregisterPagePool`).
+
+**Example.** Run 142's last five textures take the `D3D12-PAGE-POOL committed ... outside every registered pool` fallback because their ranges are not in a registered pool (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:1757-1763`).
+
+### On-demand placed resource
+
+**Definition.** An on-demand placed resource is a console resource the title placed itself and never created through `CreatePlacedResourceX`: when a view first names it, the loader reads the 14-dword resource record, creates the host resource from that record (placed at the console address, or committed for a zero-address texture), and logs `DESC-PLACED-RESOURCE created` as a named deviation until the title's creator call is implemented.
+
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:4385-4435` (the record, the on-demand create and the log); `:4395-4402` (the title placed it and did not call the creator).
+
+**Example.** Run 78 logs `DESC-PLACED-RESOURCE created address=0x1fabde20 ... (on demand from the resource record ...)` when the bound SRV first resolves the 128-byte buffer (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:393-398`).
+
+### CPU vs GPU descriptor handle
+
+**Definition.** The CPU descriptor handle is the address the title writes and reads descriptors through, which for a placed heap is the console placement address; the GPU descriptor handle is the host heap's shader-visible address from `GetGPUDescriptorHandleForHeapStart`; `BindingState::record_table` subtracts the GPU start from a bound table handle, so the table offset never uses the CPU handle.
+
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:10061-10080` (the CPU handle is the placement VA); `:10083-10113` (the GPU handle comes from the host heap and may differ); `crates/riptide-loader/src/hle/native_bind.rs:392-404` (`record_table` subtracts the heap start); `crates/riptide-loader/src/hle/d3d12_xs.rs:8358-8360` (`set_heap_start` receives the GPU start).
+
+**Example.** Run 64 used the host CPU start as the heap start and produced `offset=0x5658ffb82dea0`, which does not fit 32 bits; Run 66 used the GPU start `0x5678a01000000` and the table offset became `0xb5dea0` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:108-137`).
+
 ## Shaders and containers
 
 ### DXBC
