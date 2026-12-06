@@ -1,6 +1,8 @@
 """Self-tests for tools/status-refresh.py. Run with python3 tools/status-refresh.test.py."""
 
 import importlib.util
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,6 +43,9 @@ def report(path: Path, pso="absent", presents=22, draws=0):
         f"# Run\n\n## Counters\n\n- pso={pso}\n- presents={presents}\n- draws={draws}\n",
         encoding="utf-8",
     )
+
+
+EMPTY_LAST = "# Run\n\n## Counters\n\n- presents=22\n\n## Counters\n"
 
 
 class UpdateTest(unittest.TestCase):
@@ -109,6 +114,153 @@ class UpdateTest(unittest.TestCase):
             self.assertEqual(status.read_text(encoding="utf-8"), STATUS)
             self.assertEqual(readme.read_text(encoding="utf-8"), STATUS)
             self.assertFalse(svg.exists())
+
+    def test_check_fails_when_no_counter_is_comparable(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            status = root / "STATUS.md"
+            status.write_text(STATUS, encoding="utf-8")
+            evidence = root / "evidence"
+            report(
+                evidence / "2026-12-03" / "run.md",
+                pso="absent",
+                presents="absent",
+                draws="absent",
+            )
+            readme = root / "README.md"
+            readme.write_text(STATUS, encoding="utf-8")
+            svg = root / "docs/status.svg"
+            with self.assertRaisesRegex(ValueError, r"no comparable counters in .*run\.md"):
+                mod.refresh(status, evidence, readme, svg, "2026-12-03", True)
+
+    def test_check_cli_fails_when_no_counter_is_comparable(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            status = root / "STATUS.md"
+            status.write_text(STATUS, encoding="utf-8")
+            evidence = root / "evidence"
+            report(
+                evidence / "2026-12-03" / "run.md",
+                pso="absent",
+                presents="absent",
+                draws="absent",
+            )
+            readme = root / "README.md"
+            readme.write_text(STATUS, encoding="utf-8")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS / "status-refresh.py"),
+                    "--status",
+                    str(status),
+                    "--evidence",
+                    str(evidence),
+                    "--readme",
+                    str(readme),
+                    "--svg",
+                    str(root / "docs/status.svg"),
+                    "--snapshot-date",
+                    "2026-12-03",
+                    "--check",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("no comparable counters", result.stderr)
+
+    def test_refresh_writes_nothing_when_no_counter_is_comparable(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            status = root / "STATUS.md"
+            status_bytes = STATUS.encode("utf-8")
+            status.write_bytes(status_bytes)
+            evidence = root / "evidence"
+            report(
+                evidence / "2026-12-03" / "run.md",
+                pso="absent",
+                presents="absent",
+                draws="absent",
+            )
+            readme = root / "README.md"
+            readme_bytes = STATUS.encode("utf-8")
+            readme.write_bytes(readme_bytes)
+            svg = root / "docs/status.svg"
+            with self.assertRaisesRegex(ValueError, r"no comparable counters in .*run\.md"):
+                mod.refresh(status, evidence, readme, svg, "2026-12-03", False)
+            self.assertEqual(status.read_bytes(), status_bytes)
+            self.assertEqual(readme.read_bytes(), readme_bytes)
+            self.assertFalse(svg.exists())
+
+    def test_check_fails_when_last_counters_block_is_empty(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            status = root / "STATUS.md"
+            status.write_text(STATUS, encoding="utf-8")
+            evidence = root / "evidence"
+            report(evidence / "2026-12-01" / "old.md", presents=22)
+            newest = evidence / "2026-12-03" / "run.md"
+            newest.parent.mkdir(parents=True)
+            newest.write_text(EMPTY_LAST, encoding="utf-8")
+            readme = root / "README.md"
+            readme.write_text(STATUS, encoding="utf-8")
+            svg = root / "docs/status.svg"
+            with self.assertRaisesRegex(ValueError, r"no comparable counters in .*run\.md"):
+                mod.refresh(status, evidence, readme, svg, "2026-12-03", True)
+
+    def test_refresh_writes_nothing_when_last_counters_block_is_empty(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            status = root / "STATUS.md"
+            status_bytes = STATUS.encode("utf-8")
+            status.write_bytes(status_bytes)
+            evidence = root / "evidence"
+            report(evidence / "2026-12-01" / "old.md", presents=22)
+            newest = evidence / "2026-12-03" / "run.md"
+            newest.parent.mkdir(parents=True)
+            newest.write_text(EMPTY_LAST, encoding="utf-8")
+            readme = root / "README.md"
+            readme_bytes = STATUS.encode("utf-8")
+            readme.write_bytes(readme_bytes)
+            svg = root / "docs/status.svg"
+            with self.assertRaisesRegex(ValueError, r"no comparable counters in .*run\.md"):
+                mod.refresh(status, evidence, readme, svg, "2026-12-03", False)
+            self.assertEqual(status.read_bytes(), status_bytes)
+            self.assertEqual(readme.read_bytes(), readme_bytes)
+            self.assertFalse(svg.exists())
+
+    def test_explicit_empty_last_block_is_no_comparable(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            status = root / "STATUS.md"
+            status.write_text(STATUS, encoding="utf-8")
+            evidence = root / "evidence"
+            report(evidence / "2026-12-03" / "numeric.md", presents=22)
+            newest = evidence / "2026-12-03" / "empty.md"
+            newest.write_text(EMPTY_LAST, encoding="utf-8")
+            readme = root / "README.md"
+            readme.write_text(STATUS, encoding="utf-8")
+            svg = root / "docs/status.svg"
+            with self.assertRaisesRegex(ValueError, r"no comparable counters in .*empty\.md"):
+                mod.refresh(status, evidence, readme, svg, "2026-12-03", True, str(newest))
+
+    def test_explicit_report_resolves_same_date_tie(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            status = root / "STATUS.md"
+            status.write_text(STATUS, encoding="utf-8")
+            evidence = root / "evidence"
+            report(evidence / "2026-12-03" / "first.md", presents=22)
+            second = evidence / "2026-12-03" / "second.md"
+            report(second, presents=0)
+            readme = root / "README.md"
+            readme.write_text(STATUS, encoding="utf-8")
+            svg = root / "docs/status.svg"
+            with self.assertRaisesRegex(ValueError, r"same-date tie"):
+                mod.refresh(status, evidence, readme, svg, "2026-12-03", True)
+            changes = mod.refresh(status, evidence, readme, svg, "2026-12-03", True, str(second))
+            self.assertEqual(changes, [])
 
 
 if __name__ == "__main__":
