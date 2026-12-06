@@ -244,6 +244,22 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Example.** `docs/evidence/2026-12-03/2026-12-03-native-depth-format-53-and-skipped-views.md:15` selects the host format for a DSV.
 
+### Clear (ClearRenderTargetView / ClearDepthStencilView)
+
+**Definition.** Clear is the command-list method that writes one value over a bound render target or depth-stencil target: `ClearRenderTargetView` is host list slot 48 and is reached from console list slot 52, while `ClearDepthStencilView` is host list slot 47 and the tree defines and pins that host slot but has no console-list handler for it. For a render-target clear the loader resolves the title's RTV CPU handle through `view_handle` to the host descriptor heap, reads the four floats at the colour pointer, validates the rects, and transitions the resource to `RENDER_TARGET` once; it then records `ClearRenderTargetView` on the open host list with the host handle, that colour array, the rect count and the rect pointer, and the list runs the clear at submission, logging `D3D12-LIST ClearRenderTargetView ... color=[...]` (the tree has no `D3D12-CLEAR` line). A clear to `[0,0,0,0]` writes zero bytes over its target, so a present copied from that target reads `nonzero=0` even when draws ran; a draw changes the present only if it writes the present plane after the clear or its result is copied into that plane (see [nonzero](#nonzero--plane_nonzero)).
+
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:621-622` (host list slots 47 and 48), `:8943-8946` (console list slot 52 and the CPU-handle rule), `:8961-8985` (the RTV registry and the colour array), `:9029-9095` (the one-time barrier, the host call at `:9083-9088` and the log at `:9092-9095`), `:9574` (console slot 52 maps the handler), `:14176-14177` (the host slot pin). Microsoft, [ID3D12GraphicsCommandList::ClearRenderTargetView](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-clearrendertargetview), updated 2024-02-22, accessed 2026-12-06.
+
+**Example.** Run 120 logs `D3D12-LIST ClearRenderTargetView barrier resource=0x... 0x0 -> 0x4` and `handle=0x... host_handle=0x... resource=0x... color=[0.000,0.000,0.000,0.000] rects=0` (`docs/evidence/2026-12-03/2026-12-03-native-clear-rtv-and-reset-wall.md:32-33`); Run 480 records `draws=19499` and 1,837 presents with `nonzero=0` (`docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5,30-34`).
+
+### Present plane
+
+**Definition.** The present plane is the title's swapchain buffer for `Queue.PresentX`: the resource named by `D3D12-PRESENT plane wrapper=<wrapper> host=<host> dim=<dimension> width=<width> height=<height> format=<format> flags=<flags>`, which the loader resolves from the present prefix's first resource through `host_view_resource`, creates the hidden host swapchain at that size and format, and, when the plane matches it, copies into the back buffer before presenting. It is distinct from an offscreen colour target, a separate resource with its own host allocation that a pass draws into: a pass writing an offscreen target does not change the present plane unless something copies or composites that target into the plane. `plane_hash` is computed over this plane's readback, and `plane_nonzero` would count the same bytes, not an offscreen target's; the run-counter entries [plane_hash](#plane_hash), [nonzero / plane_nonzero](#nonzero--plane_nonzero) and [equal](#equal) define those fields.
+
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:6046-6064` (the plane prefix, the host resolve and the log line), `:6077-6091` (the swapchain description and creation), `:6111-6124` (the copy into the back buffer), `:5947-5967` (the plane readback and the hashes).
+
+**Example.** Run 157 logs `D3D12-PRESENT plane wrapper=0x2a24a0b18f0 host=0x2a22e5fd0a0 dim=3 width=3840 height=2160 format=28 flags=0x300005` and its copied present reads `nonzero=0 equal=true hash=0x7f2c361deb0f2325 plane_hash=0x7f2c361deb0f2325` over 33,177,600 bytes (`docs/evidence/2026-12-03/2026-12-03-native-present-image-copy.md:15,56`). Run 90 resolves the present plane and the offscreen as distinct host resources, the offscreen a third title resource with its own title VA (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:629-645`).
+
 ### SRV
 
 **Definition.** A shader resource view is the descriptor that binds a resource for reads by a shader.
