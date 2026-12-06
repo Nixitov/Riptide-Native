@@ -24,7 +24,7 @@ Usage: run-bounded-proton.sh --exe PATH --cache DIR --prefix DIR [options]
   --gpu-filter NAME Set VKD3D_FILTER_DEVICE_NAME
   --headless        Use xvfb-run
   --no-sandbox      Disable Bubblewrap; hide UDisks from Wine instead
-  --selftest        Run the offline pack-location self-test
+  --selftest        Run the offline pack- and dump-location self-test
   --help            Show this help
 
 Set CARGO_TARGET_DIR to change the build directory.
@@ -89,6 +89,26 @@ guard_pack_path() {
     # letting the loader resolve the caller's relative path against that cwd.
     RIPTIDE_NATIVE_PACK=$(win_path "$pack")
     export RIPTIDE_NATIVE_PACK
+}
+
+# Dumped shader containers are game-derived. Refuse a path inside the checkout
+# before the lock, while leaving an outside path or unset variable unchanged.
+guard_shader_dump_path() {
+    local dump=${RIPTIDE_SHADER_DUMP-}
+    [[ -n $dump ]] || return 0
+    if [[ $dump == [A-Za-z]:* && $dump != [Zz]:* ]] || [[ ${dump:0:2} == '\\' ]]; then
+        return 0
+    fi
+    dump=${dump//\\//}
+    if [[ $dump == [Zz]:* ]]; then
+        dump=${dump:2}
+        dump=${dump#/}
+        dump=/$dump
+    fi
+    [[ $dump == /* ]] || dump=$repo/$dump
+    dump=$(realpath -m -- "$dump")
+    [[ $dump != "$repo" && $dump != "$repo/"* ]] ||
+        fail 8 'RIPTIDE_SHADER_DUMP inside repo: choose a path outside the checkout; dumped containers are game-derived'
 }
 
 # shellcheck disable=SC2329
@@ -179,6 +199,70 @@ pack_selftest() {
     expect_accepted_preserved 'C:\packs\outside.hsh' 'non-Z drive pack'
     expect_accepted_preserved '\\server\share\pack.hsh' 'UNC pack'
     expect_accepted_missing 'missing pack'
+
+    run_dump_guard() {
+        (
+            if [[ -n ${1+x} ]]; then
+                RIPTIDE_SHADER_DUMP=$1
+            else
+                unset RIPTIDE_SHADER_DUMP
+            fi
+            : >"$tmp/dump-after"
+            guard_shader_dump_path || exit $?
+            if [[ -n ${RIPTIDE_SHADER_DUMP+x} ]]; then
+                printf 'SET:%s\n' "$RIPTIDE_SHADER_DUMP" >"$tmp/dump-after"
+            else
+                printf 'UNSET\n' >"$tmp/dump-after"
+            fi
+            : >"$lock"
+        ) >"$out" 2>&1
+    }
+
+    expect_dump_refused() {
+        local path=$1 label=$2
+        if run_dump_guard "$path"; then
+            selftest_fail "$label: expected exit 8, got 0: $(<"$out")"
+        else
+            rc=$?
+        fi
+        [[ $rc == 8 ]] || selftest_fail "$label: expected exit 8, got $rc: $(<"$out")"
+        grep -q 'RIPTIDE_SHADER_DUMP inside repo' "$out" ||
+            selftest_fail "$label: refusal did not name RIPTIDE_SHADER_DUMP: $(<"$out")"
+        [[ ! -e $lock ]] || selftest_fail "$label: refusal took the lock"
+        rm -f -- "$lock"
+    }
+
+    expect_dump_accepted() {
+        local path=$1 label=$2
+        rc=0
+        run_dump_guard "$path" || rc=$?
+        [[ $rc == 0 ]] || selftest_fail "$label: expected acceptance, got exit $rc: $(<"$out")"
+        [[ -e $lock ]] || selftest_fail "$label: accepted path did not reach the lock"
+        [[ $(<"$tmp/dump-after") == "SET:$path" ]] ||
+            selftest_fail "$label: dump path was changed: $(<"$tmp/dump-after") != SET:$path"
+        rm -f -- "$lock"
+    }
+
+    expect_dump_unset() {
+        local label=$1
+        rc=0
+        run_dump_guard || rc=$?
+        [[ $rc == 0 ]] || selftest_fail "$label: expected acceptance, got exit $rc: $(<"$out")"
+        [[ -e $lock ]] || selftest_fail "$label: unset dump did not reach the lock"
+        [[ $(<"$tmp/dump-after") == 'UNSET' ]] ||
+            selftest_fail "$label: unset dump became $(<"$tmp/dump-after")"
+        rm -f -- "$lock"
+    }
+
+    expect_dump_refused "$repo/target/selftest-dump" 'absolute in-repo dump'
+    expect_dump_refused 'target/selftest-dump' 'relative in-repo dump'
+    expect_dump_refused "$repo" 'repository root as dump'
+    expect_dump_refused "$zwindows" 'Z: in-repo dump'
+    expect_dump_accepted "$tmp/dump" 'outside dump'
+    expect_dump_accepted "$repo-outside/dump" 'sibling dump with repository prefix'
+    expect_dump_accepted 'C:\dumps\outside' 'non-Z drive dump'
+    expect_dump_accepted '\\server\share\dump' 'UNC dump'
+    expect_dump_unset 'unset dump'
     printf 'PASS run-bounded-proton self-test\n'
 }
 
@@ -212,6 +296,7 @@ lock="$(realpath -m -- "$(dirname -- "$lock")")/$(basename -- "$lock")"
 [[ $cache != "$repo" && $cache != "$repo/"* ]] || fail 8 'cache inside repo: refusing to write derived data there'
 [[ $prefix != "$repo" && $prefix != "$repo/"* ]] || fail 2 'prefix must be outside the checkout'
 guard_pack_path
+guard_shader_dump_path
 [[ $lock != "$repo/"* && $lock != "$cache/"* ]] || fail 2 'lock must be outside the checkout and cache'
 [[ $cache != "$prefix" && $cache != "$prefix/"* && $prefix != "$cache/"* ]] ||
     fail 2 'cache and prefix must be separate directories'
