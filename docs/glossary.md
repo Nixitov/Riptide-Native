@@ -324,6 +324,38 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Example.** `crates/riptide-shader/src/emit/shader.rs:30` names the full bindless heap buffer sweep that a shader with computed heap indices asks the host to run.
 
+### Input layout
+
+**Definition.** A `D3D12_INPUT_LAYOUT_DESC` describes the vertex shader's inputs with one element per semantic, each with `SemanticName`, `SemanticIndex`, `Format`, `InputSlot`, `AlignedByteOffset`, `InputSlotClass` and `InstanceDataStepRate`.
+
+**Source.** The loader decodes kind 12 into `InputElementDesc` values, copies them into `HostInputElementDesc` records and passes their pointer and count as `HostInputLayoutDesc` in `HostGraphicsPipelineDesc.input_layout` to host `CreateGraphicsPipelineState` (`crates/riptide-loader/src/hle/d3d12_xs.rs:2017-2033,2042-2070,2194-2206,2226-2230,2247-2251,2260-2262,2644-2674,2706-2711,2724-2725`). The kind-12 dump reads the stream's `InputLayoutDesc` and `InputElement` structures (`crates/riptide-loader/src/hle/d3d12_xs.rs:2843-2849,2877-2885,2896-2912`). Issue #1136 reports that an unbound or zero vertex attribute makes a passthrough or tint pixel shader output black (or zero) with no API error, with the draw still counted, the target still covered, and the result detectable only by reading back the target or the attribute. Run 534 is **UNVERIFIED** in this tree, where the `ps=1983` trace and readback are from Run 116 (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:912,914-915,925-933`). [Issue #1136](https://github.com/Nixitov/Riptide-Native/issues/1136).
+
+**Example.** The `DRAW-STATE` layout places `POSITION0`, `COLOR0` and `TEXCOORD0` at byte offsets 0, 12 and 16 in slot 0 (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:576-579,594-597`).
+
+### Semantic / semantic index
+
+**Definition.** The `SemanticName` and `SemanticIndex` pair identifies which vertex shader input a layout element supplies, and a pixel shader input fed by a vertex shader output must match that output on both fields, which the container's `ISG1` input row carries as a name reference and a [semantic index](#semantic-index).
+
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:2666-2668` copies the name and index separately, and `crates/riptide-shader/src/emit/container.rs:6-10,67-75,98-114` describes stage linkage by semantic and writes the name offset and index.
+
+**Example.** The packed-signature test represents `TEXCOORD0` and `TEXCOORD1` with the same name `TEXCOORD` and indices 0 and 1 respectively (`crates/riptide-shader/src/emit/lower.rs:14506-14516,14556-14564`).
+
+### Vertex stream (input slot)
+
+**Definition.** A vertex stream is the vertex-buffer binding selected by a layout element's `InputSlot`, with D3D12 reading per-vertex data for `class=0` and `step=0`, or per-instance data for `class=1` where `step=` gives the number of instances that share a record before the buffer advances.
+
+**Source.** The layout dump prints `slot=`, `class=` and `step=` from the corresponding element fields (`crates/riptide-loader/src/hle/d3d12_xs.rs:2877-2885`), and the render PSO builder requires a zero step rate for per-vertex data (`crates/riptide-render/src/pso.rs:251-260`). Microsoft, [D3D12_INPUT_CLASSIFICATION](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_input_classification) and [D3D12_INPUT_ELEMENT_DESC](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_input_element_desc).
+
+**Example.** The pack-coverage report's `POSITION index=0 format=6 slot=0 offset=0 class=0 step=0` describes a per-vertex position at byte offset 0 in vertex-buffer slot 0 (`docs/evidence/2026-12-03/2026-12-03-native-pack-coverage.md:37-39`).
+
+### Index buffer
+
+**Definition.** An index buffer holds the 16-bit or 32-bit unsigned indices that an indexed draw (`DrawIndexedInstanced` in D3D12) reads to select vertices from the separate vertex streams.
+
+**Source.** The loader probes the title's `IASetIndexBuffer` slot, and its `DrawIndexedInstanced` handler counts the call and returns `E_NOTIMPL` (`docs/evidence/2026-12-03/2026-12-03-native-draw-gate.md:44-46`, `crates/riptide-loader/src/hle/d3d12_xs.rs:8026-8039,9532-9533,9554-9557`). Host binding for the title's index buffer is **UNVERIFIED** in this tree. Microsoft, [DrawIndexedInstanced](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-drawindexedinstanced) and [Direct3D 12.0 format support](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/hardware-support-for-direct3d-12-0-formats).
+
+**Example.** The host GPU descriptor-table test binds a six-byte `DXGI_FORMAT_R16_UINT` index-buffer view and issues `DrawIndexedInstanced(3, 1, 0, 0, 0)` (`crates/riptide-render/tests/gpu_descriptor_table.rs:865-870`).
+
 ## Descriptor placement and handles
 
 The vocabulary of the console descriptor heap's placement and its two handle kinds. Three invariants hold across these entries:
