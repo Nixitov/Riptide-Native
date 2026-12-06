@@ -19,14 +19,16 @@ compaction.
 
 ## Claims
 
-No work without a claim. The public signal is a GitHub issue labelled `claim`; it is
-the only thing that stops two sessions from analysing the same slice. The protocol is
-pinned in issue #12.
+No work without a claim. A claim is a GitHub issue labelled `claim`, titled
+`[claim] ...`, or carrying an assignee, as defined in
+[`tools/claim_state.py`](tools/claim_state.py); it is the only thing that stops two
+sessions from analysing the same slice. The protocol is pinned in issue #12.
 
 - **At the start of every turn, read the open claims:**
-  `gh issue list --state open --json number,title,labels` and inspect every issue whose
-  labels include `claim` **or** whose title starts with `[claim]`. `tools/claims.ps1`
-  prints the same table and adds the missing `claim` label to a title-only claim.
+  `gh issue list --state open --json number,title,labels,assignees` and inspect every
+  issue labelled `claim`, titled `[claim] ...`, or carrying an assignee.
+  `tools/claims.ps1` prints the same table and adds the missing `claim` label to a
+  title-only claim.
 - **Before a new slice, open a claim issue** titled `[claim] <scope>`, labelled `claim`,
   with Owner, Status, Scope, Files, Acceptance, Stop condition and Related. Put the
   claim number in `NEXT.md`.

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Flag an open claim whose parent issue or PR is already closed or merged.
 
-A claim is an open issue labelled `claim` or titled `[claim] ...`. Its parent is
+A claim is an open issue labelled `claim`, titled `[claim] ...`, or carrying an
+assignee; `tools/claim_state.py` defines that rule. Its parent is
 any issue or PR number it names in the title or body: `#123`, `Closes #123`,
 `Refs #123` or a bare `#123` in prose. A closed or merged parent makes the
 claim STALE: the slice landed but the claim was left open. An open parent is
@@ -28,6 +29,8 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+
+from claim_state import is_claimed, normalize_names
 
 DEFAULT_REPO = "Nixitov/Riptide-Native"
 
@@ -57,23 +60,13 @@ REFERENCE_RE = re.compile(r"#([0-9]+)")
 CROSS_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+")
 
 
-def _names(values) -> tuple[str, ...]:
-    names = []
-    for value in values or ():
-        if isinstance(value, dict):
-            value = value.get("name") or value.get("login") or ""
-        value = str(value).strip().lstrip("@")
-        if value:
-            names.append(value)
-    return tuple(names)
-
-
 @dataclass(frozen=True)
 class Claim:
     number: int
     title: str = ""
     body: str = ""
     labels: tuple[str, ...] = ()
+    assignees: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -105,13 +98,13 @@ def claim_from_payload(payload: dict) -> Claim:
         number=int(payload["number"]),
         title=str(payload.get("title") or ""),
         body=str(payload.get("body") or ""),
-        labels=_names(payload.get("labels")),
+        labels=normalize_names(payload.get("labels")),
+        assignees=normalize_names(payload.get("assignees")),
     )
 
 
 def is_claim(claim: Claim) -> bool:
-    labels = {label.casefold() for label in claim.labels}
-    return "claim" in labels or claim.title.strip().casefold().startswith("[claim]")
+    return is_claimed(claim.labels, claim.title, claim.assignees)
 
 
 def _strip_code(text: str) -> str:
