@@ -54,6 +54,15 @@ jobs:
         shell: pwsh
         run: ./tools/run-bounded.tests.ps1
 
+      - name: Self-test citation-check
+        run: python tools/citation-check.test.py
+
+      # docs/citation-allowlist.txt holds the seven branch-relative references
+      # from research/483-pso-gap; a listed reference that stops failing fails
+      # as stale, so the list can only shrink (#1062, #500).
+      - name: Check the documentation citations
+        run: python tools/citation-check.py
+
       # New and modified entries meet the strict contract; unchanged legacy notes
       # are not rewritten (#566).
       - name: Check changed evidence entries

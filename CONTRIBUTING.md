@@ -141,6 +141,15 @@ Every claim in a document, commit or PR needs one of:
 - a log path plus the exact command and date that produced it,
 - a primary external source (URL and date) for an API fact.
 
+The `path:line` references are mechanical where they can be:
+`python tools/citation-check.py` checks `path:line` and `path:line-line` citations in
+`docs/specs/instructions/INDEX.md`, `docs/glossary.md` and `docs/plans/*.md`. A path
+that does not exist, a line past the end of the file, and a blank single-line target
+are named errors; `--path <file>` checks one file. It exits 1 on an unlisted problem
+and on a stale allowlist entry. `docs/citation-allowlist.txt` holds the known
+branch-relative references; `--write-allowlist` regenerates it, and the list can only
+shrink. It does not judge whether the cited line says the right thing.
+
 A claim that something never happens also needs the
 [capped-log rule](docs/agent-process.md): an uncapped aggregate over the whole window,
 not the absence of lines in a capped trace.

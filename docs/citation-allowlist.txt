@@ -1,0 +1,7 @@
+docs/plans/N2-register-page-pool.md:9: crates/riptide-loader/src/hle/d3d12_xs.rs:20802-20803
+docs/plans/N4-N5-ahead-of-time.md:43: crates/riptide-render/src/swapchain/tests.rs:378-455
+docs/plans/gameinput-provider.md:195: docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:9216
+docs/plans/gameinput-provider.md:217: docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:9179-9216
+docs/plans/gameinput-provider.md:306: docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:9179-9216
+docs/plans/gameinput-provider.md:322: docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:9537-9575
+docs/plans/gameinput-provider.md:325: docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:9593-9604
