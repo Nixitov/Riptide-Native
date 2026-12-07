@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Check the STATUS counters against the latest wall report.
+"""Check the STATUS counters against the newest wall report.
 
 The wall report is the newest file under docs/evidence whose body carries a
-"## Counters" block (the block tools/run-wall.py writes). Every counter the
-report states is compared with the matching line of the STATUS progress block,
-so a hand-edited STATUS cannot drift away from the run it describes.
+"## Counters" block (the block tools/run-wall.py writes). Only the last such
+block in a report is read: a key missing from it is not borrowed from an
+earlier block. Every counter the report states is compared with the matching
+line of the STATUS progress block, so a hand-edited STATUS cannot drift away
+from the run it describes.
 
-A counter the report records as `absent` made no claim about that number and is
-skipped: the report only speaks for the counters it measured.
+Two reports that share the newest date are ambiguous; pass `--report <path>`
+to name the one to use. An empty last block is authoritative for its report,
+so it is not replaced by an older report with counters. A counter the report
+records as `absent` made no claim about that number and is skipped. A report
+that leaves every counter unmeasured is unusable input, not agreement.
 
 Run with no arguments in the repository root; exit 1 on drift, 2 on unusable
 input.
@@ -29,6 +34,7 @@ COUNTERS = (("psos", "pso"), ("presents", "presents"), ("draws", "draws"))
 
 DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 COUNTER_LINE_RE = re.compile(r"^- ([A-Za-z0-9_ -]+)=(\S+)\s*$")
+COUNTER_VALUE_RE = re.compile(r"^-?\d+$")
 
 
 def _load_progress():
@@ -39,14 +45,21 @@ def _load_progress():
     return module
 
 
-def counters_of(text: str) -> dict:
-    """Counters from the first `## Counters` block, or {} when there is none."""
-    counters = {}
+def counters_of(text: str) -> dict | None:
+    """Counters from the last `## Counters` block.
+
+    Returns None when there is no heading, and {} when the last heading has no
+    parsable counters. The empty dict keeps that report authoritative: it must
+    not fall back to an older report that still has counters.
+    """
+    counters = None
     inside = False
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("## "):
             inside = stripped.lower() == "## counters"
+            if inside:
+                counters = {}
             continue
         if not inside:
             continue
@@ -64,44 +77,80 @@ def report_date(path: Path, root: Path) -> str:
     return ""
 
 
-def latest_report(root: Path) -> tuple[Path, dict] | None:
-    best = None
+def latest_report(root: Path, report: str | None = None) -> tuple[Path, dict] | None:
+    """Return the report and its Counters, or None when there is no report.
+
+    An explicit report bypasses the same-date check. Otherwise only the newest
+    dated report is used; when several reports share that date the choice is
+    ambiguous and ValueError names the candidates.
+    """
+    if report is not None:
+        path = Path(report)
+        counters = counters_of(path.read_text(encoding="utf-8", errors="replace"))
+        if counters is None:
+            raise ValueError(f"no wall report in {path}")
+        return path, counters
+
+    newest_date = None
+    candidates = []
     for path in sorted(root.rglob("*.md")):
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         counters = counters_of(text)
-        if not counters:
+        if counters is None:
             continue
-        key = (report_date(path, root), str(path))
-        if best is None or key > best[0]:
-            best = (key, path, counters)
-    if best is None:
+        date = report_date(path, root)
+        if newest_date is None or date > newest_date:
+            newest_date = date
+            candidates = [(path, counters)]
+        elif date == newest_date:
+            candidates.append((path, counters))
+    if not candidates:
         return None
-    return best[1], best[2]
+    if len(candidates) > 1:
+        names = ", ".join(str(path) for path, _ in candidates)
+        raise ValueError(
+            f"same-date tie on {newest_date or 'undated reports'}: {names}; "
+            "pass --report <path>"
+        )
+    return candidates[0]
 
 
-def compare(progress: dict, counters: dict, report: Path) -> list[str]:
+def counter_value(counters: dict, report_name: str) -> int | None:
+    raw = counters.get(report_name)
+    if raw is None or not COUNTER_VALUE_RE.match(raw):
+        return None
+    return int(raw)
+
+
+def compare(progress: dict, counters: dict, report: Path) -> tuple[list[str], int]:
     errors = []
+    compared = 0
     for status_name, report_name in COUNTERS:
-        raw = counters.get(report_name)
-        if raw is None or not raw.lstrip("-").isdigit():
+        expected = counter_value(counters, report_name)
+        if expected is None:
             continue
-        expected = int(raw)
+        compared += 1
         actual = progress[status_name]
         if actual != expected:
             errors.append(
                 f"{report}: {report_name}={expected} but STATUS.md says "
                 f"{status_name}={actual}"
             )
-    return errors
+    return errors, compared
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--status", default=str(DEFAULT_STATUS))
     parser.add_argument("--evidence", default=str(DEFAULT_EVIDENCE))
+    parser.add_argument(
+        "--report",
+        default=None,
+        help="use this report instead of the newest one (resolves a same-date tie)",
+    )
     args = parser.parse_args()
 
     progress_mod = _load_progress()
@@ -112,13 +161,20 @@ def main() -> int:
         return 2
 
     root = Path(args.evidence)
-    found = latest_report(root)
+    try:
+        found = latest_report(root, args.report)
+    except (OSError, ValueError) as exc:
+        print(f"status-check: {exc}", file=sys.stderr)
+        return 2
     if found is None:
         print(f"status-check: no wall report under {root}", file=sys.stderr)
         return 2
     report, counters = found
 
-    errors = compare(progress, counters, report)
+    errors, compared = compare(progress, counters, report)
+    if compared == 0:
+        print(f"status-check: no comparable counters in {report}", file=sys.stderr)
+        return 2
     for error in errors:
         print(f"status-check: {error}", file=sys.stderr)
     if errors:
