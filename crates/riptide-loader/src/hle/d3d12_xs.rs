@@ -24259,7 +24259,11 @@ fn placed_view_target(
         return false;
     }
     match want {
-        Some(want) if want.dimension != 1 => {
+        // A buffer record needs a buffer at least as large: a view of a
+        // texture left at the address (run story-5) is an invalid call. A
+        // larger buffer is kept so views of one buffer do not multiply it.
+        Some(want) if want.dimension == 1 => have.dimension == 1 && have.width >= want.width,
+        Some(want) => {
             have.dimension == want.dimension
                 && have.width == want.width
                 && have.height == want.height
@@ -24267,7 +24271,7 @@ fn placed_view_target(
                 && have.mip_levels == want.mip_levels
                 && have.format == want.format
         }
-        _ => true,
+        None => true,
     }
 }
 
@@ -32402,6 +32406,27 @@ mod tests {
             Some(&record)
         ));
         assert!(!placed_view_target(0, &buffer, 0, Some(&record)));
+        // Run story-5: an 832-byte buffer record at 0xb6f6ef800 resolved to a
+        // 16x4 texture left at that address; a raw buffer view of a texture
+        // removed the device.
+        let old_texture = texture_record(16, 4, 10, 1);
+        let mut buffer_record = buffer;
+        buffer_record.width = 832;
+        assert!(!placed_view_target(
+            0x000b_6f6e_f800,
+            &old_texture,
+            0x000b_6f6e_f800,
+            Some(&buffer_record)
+        ));
+        // A smaller buffer at the address is not the record's either.
+        let mut small = buffer;
+        small.width = 104;
+        assert!(!placed_view_target(
+            0x000b_6f6e_f800,
+            &small,
+            0x000b_6f6e_f800,
+            Some(&buffer_record)
+        ));
     }
 
     #[test]
