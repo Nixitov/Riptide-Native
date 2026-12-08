@@ -811,6 +811,17 @@ pub fn note_gpu_writes(bytes: u64) {
     GPU_WRITES.fetch_add(bytes, Ordering::Relaxed);
 }
 
+/// Whether an active watch owns `address`'s page. A protection fault on such a
+/// page belongs to the watch handler, not to the lazy xmem restore.
+pub(crate) fn watches_page(address: u64) -> bool {
+    let page = address & !(PAGE - 1);
+    WATCHES.iter().chain(SLOT_WATCHES.iter()).any(|slot| {
+        slot.active.load(Ordering::Acquire)
+            && page.wrapping_sub(slot.base.load(Ordering::Acquire))
+                < slot.len.load(Ordering::Acquire)
+    })
+}
+
 /// The cumulative first-touch counts over every active watch.
 pub fn counts() -> (u64, u64) {
     let mut reads = 0;

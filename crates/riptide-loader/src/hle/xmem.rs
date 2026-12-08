@@ -29,9 +29,12 @@ use windows_sys::Win32::System::Memory::{
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2,
-    VirtualFree, VirtualQuery, VirtualQueryEx,
+    VirtualFree, VirtualProtect, VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+#[cfg(test)]
+use windows_sys::Win32::System::Memory::{MEM_PRIVATE, PAGE_EXECUTE_READ, PAGE_READONLY};
 
 use super::{HleExport, HleModule};
 
@@ -624,6 +627,36 @@ fn lazy_model_label(model: riptide_mem::PageState) -> &'static str {
     }
 }
 
+/// What a write fault on a committed mapped page does about its protection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LazyProtectAction {
+    /// The page is committed and mapped but not writable: restore `PAGE_READWRITE`.
+    Protect,
+    /// The page already carries `PAGE_READWRITE`; a write fault here is not ours.
+    AlreadyWritable,
+    /// A released model, a non-section host page, or an uncommitted view.
+    Refuse,
+}
+
+fn lazy_protect_action(
+    model: riptide_mem::PageState,
+    host_state: u32,
+    host_type: u32,
+    protect: u32,
+) -> LazyProtectAction {
+    if matches!(model, riptide_mem::PageState::Free) {
+        return LazyProtectAction::Refuse;
+    }
+    if host_state != MEM_COMMIT || host_type != MEM_MAPPED {
+        return LazyProtectAction::Refuse;
+    }
+    if protect & PAGE_READWRITE == PAGE_READWRITE {
+        LazyProtectAction::AlreadyWritable
+    } else {
+        LazyProtectAction::Protect
+    }
+}
+
 /// Whether an `XMemVirtualAlloc` request can be backed lazily: a fresh
 /// reserve+commit whose base the host chooses, not a placeholder replace and
 /// not a commit at a fixed address.
@@ -682,6 +715,18 @@ fn lazy_mapped_forget(start: u64, size: u64) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .retain(|&page, _| page < start || page >= end);
+    lazy_protect_attempts()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|&page, _| page < start || page >= end);
+}
+
+/// Protect attempts per page. A page that keeps losing write access stops
+/// being repaired after three, so a title protect/flush loop cannot spin here.
+static LAZY_PROTECT_ATTEMPTS: OnceLock<Mutex<HashMap<u64, u32>>> = OnceLock::new();
+
+fn lazy_protect_attempts() -> &'static Mutex<HashMap<u64, u32>> {
+    LAZY_PROTECT_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Commit one lazily reserved page: its host page and its model backing, then
@@ -798,14 +843,17 @@ fn note_lazy_mapped_resume(
     let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_multiple_of(1024) {
         eprintln!(
-            "XMEM-LAZY-MAPPED-RESUME model={model} host_state={:#x} host_type={:#x} page={page:#x} agreement={agreement} n={n}",
-            host.State, host.Type
+            "XMEM-LAZY-MAPPED-RESUME model={model} host_state={:#x} host_type={:#x} protect={:#x} page={page:#x} agreement={agreement} n={n}",
+            host.State, host.Type, host.Protect
         );
     }
 }
 
 /// Log a fault on a page this layer reserved but could not commit.
 fn note_lazy_unhandled(page: u64) {
+    if super::resource_watch::watches_page(page) {
+        return;
+    }
     let anonymous = lazy_ranges()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -823,10 +871,11 @@ fn note_lazy_unhandled(page: u64) {
     let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_multiple_of(1024) {
         eprintln!(
-            "XMEM-LAZY-UNHANDLED address={page:#x} model={} host_state={:#x} host_type={:#x} n={n}",
+            "XMEM-LAZY-UNHANDLED address={page:#x} model={} host_state={:#x} host_type={:#x} protect={:#x} n={n}",
             lazy_model_label(query_page(page)),
             info.map_or(0, |host| host.State),
             info.map_or(0, |host| host.Type),
+            info.map_or(0, |host| host.Protect),
         );
     }
 }
@@ -865,6 +914,65 @@ fn commit_lazy_mapped_page(page: u64) -> bool {
     true
 }
 
+/// Restore write access to a model-backed, committed section view that the
+/// title (or a host call) left read-only. Only the page's protection changes.
+/// A watched page is left to the watch handler, and a page repaired three times
+/// is refused so a protect/flush loop cannot spin.
+fn lazy_protect_page(page: u64) -> bool {
+    if super::resource_watch::watches_page(page) {
+        return false;
+    }
+    let Some(info) = host_state(page as usize) else {
+        return false;
+    };
+    if lazy_protect_action(query_page(page), info.State, info.Type, info.Protect)
+        != LazyProtectAction::Protect
+    {
+        return false;
+    }
+    {
+        let mut attempts = lazy_protect_attempts()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let count = attempts.entry(page).or_insert(0);
+        if *count >= 3 {
+            if *count == 3 {
+                eprintln!(
+                    "XMEM-LAZY-PROTECT-GIVEUP address={page:#x} protect={:#x} attempts={count}",
+                    info.Protect
+                );
+                *count = 4;
+            }
+            return false;
+        }
+        *count += 1;
+    }
+    let mut old = 0u32;
+    // SAFETY: `page` is the base of a committed section view this process placed.
+    let changed = unsafe { VirtualProtect(page as *mut c_void, PAGE, PAGE_READWRITE, &mut old) };
+    crate::hle::region_cache::bump();
+    if changed == 0 {
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        LOGGED.get_or_init(|| {
+            eprintln!(
+                "XMEM-LAZY-PROTECT failed address={page:#x} protect={:#x} error={:?}",
+                info.Protect,
+                std::io::Error::last_os_error()
+            );
+        });
+        return false;
+    }
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_multiple_of(1024) {
+        eprintln!(
+            "XMEM-LAZY-PROTECT address={page:#x} protect={:#x} -> 0x04 n={n}",
+            old
+        );
+    }
+    true
+}
+
 /// A fault handler entry: commit `address`'s page when it is a lazily reserved
 /// anonymous page or a reserved section view. False for every other address, so
 /// the default AV behaviour stays.
@@ -873,7 +981,7 @@ pub(crate) fn lazy_commit(address: u64) -> bool {
         return false;
     }
     let page = lazy_page_base(address);
-    if commit_lazy_mapped_page(page) || commit_lazy_page(page) {
+    if commit_lazy_mapped_page(page) || commit_lazy_page(page) || lazy_protect_page(page) {
         return true;
     }
     note_lazy_unhandled(page);
@@ -1067,6 +1175,59 @@ mod lazy_tests {
             lazy_mapped_action(riptide_mem::PageState::Free),
             LazyMappedAction::Refuse,
             "a released page is a real fault"
+        );
+    }
+
+    #[test]
+    fn a_committed_mapped_page_without_write_access_is_protected() {
+        let mapped = riptide_mem::PageState::Mapped {
+            physical: PageNumber::from_frame(16).unwrap(),
+        };
+        let committed = riptide_mem::PageState::Committed {
+            backing: 7,
+            offset: 0,
+        };
+        for model in [mapped, committed, riptide_mem::PageState::Reserved] {
+            assert_eq!(
+                lazy_protect_action(model, MEM_COMMIT, MEM_MAPPED, PAGE_READONLY),
+                LazyProtectAction::Protect
+            );
+            assert_eq!(
+                lazy_protect_action(model, MEM_COMMIT, MEM_MAPPED, PAGE_EXECUTE_READ),
+                LazyProtectAction::Protect
+            );
+            assert_eq!(
+                lazy_protect_action(model, MEM_COMMIT, MEM_MAPPED, PAGE_NOACCESS),
+                LazyProtectAction::Protect
+            );
+            assert_eq!(
+                lazy_protect_action(model, MEM_COMMIT, MEM_MAPPED, PAGE_READWRITE),
+                LazyProtectAction::AlreadyWritable
+            );
+        }
+    }
+
+    #[test]
+    fn a_free_model_or_a_reserved_host_page_is_not_protected() {
+        let mapped = riptide_mem::PageState::Mapped {
+            physical: PageNumber::from_frame(16).unwrap(),
+        };
+        assert_eq!(
+            lazy_protect_action(
+                riptide_mem::PageState::Free,
+                MEM_COMMIT,
+                MEM_MAPPED,
+                PAGE_READONLY
+            ),
+            LazyProtectAction::Refuse
+        );
+        assert_eq!(
+            lazy_protect_action(mapped, MEM_COMMIT, MEM_PRIVATE, PAGE_READONLY),
+            LazyProtectAction::Refuse
+        );
+        assert_eq!(
+            lazy_protect_action(mapped, MEM_RESERVE, MEM_MAPPED, PAGE_READONLY),
+            LazyProtectAction::Refuse
         );
     }
 }
@@ -2387,6 +2548,10 @@ mod tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
+        lazy_protect_attempts()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
         guard
     }
 
@@ -2800,6 +2965,118 @@ mod tests {
         }
         let after = host_state(at as usize).expect("VirtualQuery");
         assert_eq!(after.State, MEM_COMMIT);
+        // SAFETY: the view above and the section handle.
+        unsafe {
+            VirtualFree(at, 0, MEM_RELEASE);
+            CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn a_model_mapped_page_made_readonly_is_written_again_but_only_thrice() {
+        let _guard = setup();
+        let mut count = 1usize;
+        let mut frame = 0usize;
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, &mut frame), 1);
+        let at = xmem_virtual_alloc(
+            std::ptr::null_mut(),
+            PAGE,
+            PAGES_64K | MEM_RESERVE,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!at.is_null(), "a 64 KiB placeholder");
+        let section = create_section(PAGE);
+        assert!(!section.is_null() && section != INVALID_HANDLE_VALUE);
+        // SAFETY: the section and the placeholder above.
+        let view = unsafe {
+            MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                at,
+                0,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view.Value, at);
+        assert!(model_map(
+            at as usize,
+            &[PageNumber::from_frame(frame as u64).unwrap()]
+        ));
+        assert!(commit_mapped_host_page(at as u64));
+        for expected in 1..=3 {
+            let mut old = 0u32;
+            // SAFETY: the view above, one page this test owns.
+            let changed = unsafe { VirtualProtect(at, PAGE, PAGE_READONLY, &mut old) };
+            assert_ne!(changed, 0);
+            assert!(
+                lazy_protect_page(at as u64),
+                "attempt {expected} restores write access"
+            );
+            let info = host_state(at as usize).expect("VirtualQuery");
+            assert_eq!(info.Protect & 0xFF, PAGE_READWRITE);
+        }
+        let mut old = 0u32;
+        // SAFETY: as above; the fourth attempt is refused, not looped.
+        let changed = unsafe { VirtualProtect(at, PAGE, PAGE_READONLY, &mut old) };
+        assert_ne!(changed, 0);
+        assert!(!lazy_protect_page(at as u64), "gives up after three");
+        let info = host_state(at as usize).expect("VirtualQuery");
+        assert_eq!(info.Protect & 0xFF, PAGE_READONLY);
+        // SAFETY: the view above and the section handle.
+        unsafe {
+            VirtualFree(at, 0, MEM_RELEASE);
+            CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn a_readonly_mapped_view_with_a_free_model_is_not_protected() {
+        let _guard = setup();
+        // SAFETY: a one-page placeholder this test owns.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null_mut(),
+                PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!at.is_null(), "placeholder VirtualAlloc2 failed");
+        let section = create_section(PAGE);
+        assert!(!section.is_null() && section != INVALID_HANDLE_VALUE);
+        // SAFETY: the section and the placeholder above.
+        let view = unsafe {
+            MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                at,
+                0,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view.Value, at);
+        assert!(commit_mapped_host_page(at as u64));
+        let mut old = 0u32;
+        // SAFETY: the view above, one page this test owns.
+        assert_ne!(
+            unsafe { VirtualProtect(at, PAGE, PAGE_READONLY, &mut old) },
+            0
+        );
+        assert!(!lazy_protect_page(at as u64));
+        let info = host_state(at as usize).expect("VirtualQuery");
+        assert_eq!(info.Protect & 0xFF, PAGE_READONLY, "free stays untouched");
         // SAFETY: the view above and the section handle.
         unsafe {
             VirtualFree(at, 0, MEM_RELEASE);
