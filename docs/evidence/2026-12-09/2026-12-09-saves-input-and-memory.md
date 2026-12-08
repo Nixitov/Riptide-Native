@@ -92,10 +92,29 @@ Host GPU resources reached 19.7 GB cumulative while loading, and the machine hit
 `Riptide native.cmd` on the Desktop runs `play-native.ps1` with live input,
 `S:` storage, `RIPTIDE_PAGE_POOL=1` and `RIPTIDE_LAZY_XMEM=1`.
 
+## The black loading artwork (diagnosed, not fixed)
+
+`RIPTIDE_DRAW_DIAG=1200` (run `diag-a`) names every draw in the loading window
+with its viewport, shader and bound textures. Result: every draw is present
+(~660 per frame, none skipped for a missing PSO), each covering the full
+3840x2160 viewport, and every bound texture is either
+
+- `console`: the descriptor cell is still in the Xbox format and was copied
+  verbatim into the host heap (`RIPTIDE_DRAW_DIAG` flag; the same cells print
+  `DESC-TABLE-WINDOW-RES ... no-resource`), so the GPU samples the bytes as a
+  descriptor and gets nothing, or
+- `empty`: a host resource exists but no bytes were ever written into it.
+
+The UI text draws use cells our own translated path wrote (`uploaded`), which
+is why text is visible while the artwork is black. Fixing this needs console
+descriptor translation for table cells the title writes itself, and the source
+of the `empty` textures (the texture-fill pass, possibly among the 663
+`slot67` compute misses recorded before frame 60). Neither is a small patch;
+both are recorded here for the next session.
+
 ## Open
 
-- Loading screens render black artwork (the dark letterbox shape is right; the
-  character images are missing).
+- Loading screens render black artwork: see above for the measured cause.
 - Game play is not reached yet: loading ends at the memory guard (frame ~1571)
   or a later crash.
 - 4K, ray tracing and max quality are still to do.
