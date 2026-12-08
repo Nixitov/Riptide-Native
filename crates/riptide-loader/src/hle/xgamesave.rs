@@ -18,7 +18,7 @@ use std::time::UNIX_EPOCH;
 
 use super::xasync::{
     AsyncBlock, E_INVALIDARG, OP_BEGIN, OP_CLEANUP, OP_DO_WORK, OP_GET_RESULT, ProviderData,
-    XAsyncBegin, XAsyncComplete, XAsyncGetResult, XAsyncSchedule, finished,
+    XAsyncBegin, XAsyncComplete, XAsyncGetResult, XAsyncSchedule, finished, finished_with,
 };
 use super::xgameruntime::{Guid, Methods, Object, add_ref, missing};
 
@@ -663,39 +663,39 @@ pub const INTERFACES: &[(Guid, Guid, &Object)] = &[(XGAMESAVE_CLASS, XGAMESAVE_I
 // The async read slots write caller buffers; they are left to `missing` so a
 // capture names the first one the title needs.
 static VTABLE: Methods<33> = Methods([
-    query_interface as *const (),       // 0  QueryInterface
-    add_ref as *const (),               // 1  AddRef
-    add_ref as *const (),               // 2  Release
-    save_init as *const (),             // 3  XGameSaveInitializeProvider
-    save_init_async as *const (),       // 4  ...Async
-    save_init_result as *const (),      // 5  ...Result
-    save_close_provider as *const (),   // 6  XGameSaveCloseProvider
-    save_quota as *const (),            // 7  XGameSaveGetRemainingQuota
-    missing::<8> as *const (),          // 8  ...Async
-    missing::<9> as *const (),          // 9  ...Result
-    save_delete_container as *const (), // 10 XGameSaveDeleteContainer
-    missing::<11> as *const (),         // 11 ...Async
-    missing::<12> as *const (),         // 12 ...Result
-    save_container_info as *const (),   // 13 XGameSaveGetContainerInfo
-    save_enum_containers as *const (),  // 14 XGameSaveEnumerateContainerInfo
-    missing::<15> as *const (),         // 15 ...ByName
-    save_create_container as *const (), // 16 XGameSaveCreateContainer
-    save_close_container as *const (),  // 17 XGameSaveCloseContainer
-    save_enum_blobs as *const (),       // 18 XGameSaveEnumerateBlobInfo
-    missing::<19> as *const (),         // 19 ...ByName
-    save_read_blobs as *const (),       // 20 XGameSaveReadBlobData
-    missing::<21> as *const (),         // 21 ...Async
-    missing::<22> as *const (),         // 22 ...Result
-    save_create_update as *const (),    // 23 XGameSaveCreateUpdate
-    save_close_update as *const (),     // 24 XGameSaveCloseUpdate
-    save_write as *const (),            // 25 XGameSaveSubmitBlobWrite
-    save_delete_blob as *const (),      // 26 XGameSaveSubmitBlobDelete
-    save_submit as *const (),           // 27 XGameSaveSubmitUpdate
-    save_submit_async as *const (),     // 28 ...Async
-    save_submit_result as *const (),    // 29 ...Result
-    missing::<30> as *const (),         // 30 XGameSaveFilesGetFolderWithUiAsync (2)
-    missing::<31> as *const (),         // 31 ...Result (2)
-    missing::<32> as *const (),         // 32 XGameSaveFilesGetRemainingQuota (2)
+    query_interface as *const (),         // 0  QueryInterface
+    add_ref as *const (),                 // 1  AddRef
+    add_ref as *const (),                 // 2  Release
+    save_init as *const (),               // 3  XGameSaveInitializeProvider
+    save_init_async as *const (),         // 4  ...Async
+    save_init_result as *const (),        // 5  ...Result
+    save_close_provider as *const (),     // 6  XGameSaveCloseProvider
+    save_quota as *const (),              // 7  XGameSaveGetRemainingQuota
+    missing::<8> as *const (),            // 8  ...Async
+    missing::<9> as *const (),            // 9  ...Result
+    save_delete_container as *const (),   // 10 XGameSaveDeleteContainer
+    missing::<11> as *const (),           // 11 ...Async
+    missing::<12> as *const (),           // 12 ...Result
+    save_container_info as *const (),     // 13 XGameSaveGetContainerInfo
+    save_enum_containers as *const (),    // 14 XGameSaveEnumerateContainerInfo
+    missing::<15> as *const (),           // 15 ...ByName
+    save_create_container as *const (),   // 16 XGameSaveCreateContainer
+    save_close_container as *const (),    // 17 XGameSaveCloseContainer
+    save_enum_blobs as *const (),         // 18 XGameSaveEnumerateBlobInfo
+    save_enum_blobs_by_name as *const (), // 19 ...ByName
+    save_read_blobs as *const (),         // 20 XGameSaveReadBlobData
+    save_read_blobs_async as *const (),   // 21 ...Async
+    save_read_blobs_result as *const (),  // 22 ...Result
+    save_create_update as *const (),      // 23 XGameSaveCreateUpdate
+    save_close_update as *const (),       // 24 XGameSaveCloseUpdate
+    save_write as *const (),              // 25 XGameSaveSubmitBlobWrite
+    save_delete_blob as *const (),        // 26 XGameSaveSubmitBlobDelete
+    save_submit as *const (),             // 27 XGameSaveSubmitUpdate
+    save_submit_async as *const (),       // 28 ...Async
+    save_submit_result as *const (),      // 29 ...Result
+    missing::<30> as *const (),           // 30 XGameSaveFilesGetFolderWithUiAsync (2)
+    missing::<31> as *const (),           // 31 ...Result (2)
+    missing::<32> as *const (),           // 32 XGameSaveFilesGetRemainingQuota (2)
 ]);
 
 // ---- slot 20: reading stored blobs ----
@@ -738,77 +738,240 @@ extern "system" fn save_read_blobs(
         return E_FAIL;
     };
 
-    let mut blobs = Vec::new();
-    // A missing or unreadable file both read as "not stored": the offline
-    // store has no separate transient-I/O answer for the title.
-    if names.is_null() {
-        let mut files = blob_files(&dir);
-        files.sort_by(|a, b| a.1.cmp(&b.1));
-        for (path, name, _, _) in files {
-            let Ok(bytes) = std::fs::read(path) else {
-                return E_GS_BLOB_NOT_FOUND;
-            };
-            blobs.push(ReadBlob { name, bytes });
-        }
+    let requested = if names.is_null() {
+        None
     } else {
         // SAFETY: the caller passes an array of `*count` NUL-terminated names.
-        let names = unsafe { std::slice::from_raw_parts(names, *count as usize) };
-        for &name in names {
+        match unsafe { caller_names(names, *count) } {
+            Ok(names) => Some(names),
+            Err(hr) => return hr,
+        }
+    };
+    let blobs = match read_blob_list(&dir, requested) {
+        Ok(blobs) => blobs,
+        Err(hr) => return hr,
+    };
+    let packed = pack_blobs(&blobs, out as usize);
+    if out.is_null() || size < packed.len() {
+        return E_GS_PROVIDED_BUFFER_TOO_SMALL;
+    }
+    // SAFETY: `out` is the caller's writable buffer of at least `size` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(packed.as_ptr(), out, packed.len()) };
+    // SAFETY: checked non-null.
+    unsafe { *count = blobs.len() as u32 };
+    S_OK
+}
+
+/// Copies the caller's `count` names out of its array.
+///
+/// # Safety
+/// `names` points to `count` pointers, each null or NUL-terminated.
+unsafe fn caller_names(names: *const *const c_char, count: u32) -> Result<Vec<Vec<u8>>, HResult> {
+    // SAFETY: per the contract.
+    let names = unsafe { std::slice::from_raw_parts(names, count as usize) };
+    names
+        .iter()
+        .map(|&name| {
             if name.is_null() {
-                return E_POINTER;
+                return Err(E_POINTER);
             }
-            // SAFETY: checked non-null; the caller passes a NUL-terminated name.
-            let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
-            let Ok(bytes) = std::fs::read(dir.join(encode(name))) else {
-                return E_GS_BLOB_NOT_FOUND;
-            };
-            blobs.push(ReadBlob {
-                name: name.to_vec(),
-                bytes,
-            });
+            // SAFETY: checked non-null; NUL-terminated per the contract.
+            Ok(unsafe { std::ffi::CStr::from_ptr(name) }
+                .to_bytes()
+                .to_vec())
+        })
+        .collect()
+}
+
+/// The named blobs, or every blob in name order for `None`. A missing or
+/// unreadable file both read as "not stored": the offline store has no
+/// separate transient-I/O answer for the title.
+fn read_blob_list(dir: &Path, names: Option<Vec<Vec<u8>>>) -> Result<Vec<ReadBlob>, HResult> {
+    let mut blobs = Vec::new();
+    match names {
+        None => {
+            let mut files = blob_files(dir);
+            files.sort_by(|a, b| a.1.cmp(&b.1));
+            for (path, name, _, _) in files {
+                let bytes = std::fs::read(path).map_err(|_| E_GS_BLOB_NOT_FOUND)?;
+                blobs.push(ReadBlob { name, bytes });
+            }
+        }
+        Some(names) => {
+            for name in names {
+                let bytes =
+                    std::fs::read(dir.join(encode(&name))).map_err(|_| E_GS_BLOB_NOT_FOUND)?;
+                blobs.push(ReadBlob { name, bytes });
+            }
         }
     }
+    Ok(blobs)
+}
 
-    // The GDK buffer holds the entry array, then each name with its NUL and
-    // each payload, packed with no padding.
-    let entries = blobs.len().saturating_mul(std::mem::size_of::<Blob>());
+/// The GDK buffer: the entry array, then each name with its NUL and each
+/// payload, packed with no padding. Entry pointers are `base` plus the offset.
+fn pack_blobs(blobs: &[ReadBlob], base: usize) -> Vec<u8> {
+    let entries = blobs.len() * std::mem::size_of::<Blob>();
     let payload = blobs
         .iter()
         .map(|blob| blob.name.len() + 1 + blob.bytes.len())
         .sum::<usize>();
-    let need = entries.saturating_add(payload);
-    if out.is_null() || size < need {
-        return E_GS_PROVIDED_BUFFER_TOO_SMALL;
-    }
-
+    let mut out = vec![0u8; entries + payload];
     let mut at = entries;
     for (index, blob) in blobs.iter().enumerate() {
-        // SAFETY: `need` covers every byte written, and `out` is the caller's
-        // writable buffer.
-        unsafe {
-            let name = out.add(at).cast::<c_char>();
-            std::ptr::copy_nonoverlapping(blob.name.as_ptr(), name.cast::<u8>(), blob.name.len());
-            *name.add(blob.name.len()) = 0;
-            at += blob.name.len() + 1;
-            let data = out.add(at);
-            std::ptr::copy_nonoverlapping(blob.bytes.as_ptr(), data, blob.bytes.len());
-            at += blob.bytes.len();
-            let entry = Blob {
-                info: BlobInfo {
-                    name: name as *const c_char,
-                    size: blob.bytes.len() as u32,
-                },
-                data,
-            };
-            std::ptr::write_unaligned(
-                out.add(index * std::mem::size_of::<Blob>()).cast::<Blob>(),
-                entry,
-            );
+        let name_at = at;
+        out[at..at + blob.name.len()].copy_from_slice(&blob.name);
+        at += blob.name.len() + 1;
+        let data_at = at;
+        out[at..at + blob.bytes.len()].copy_from_slice(&blob.bytes);
+        at += blob.bytes.len();
+        let entry = &mut out[index * 24..index * 24 + 24];
+        entry[0..8].copy_from_slice(&(base.wrapping_add(name_at) as u64).to_le_bytes());
+        entry[8..12].copy_from_slice(&(blob.bytes.len() as u32).to_le_bytes());
+        entry[16..24].copy_from_slice(&(base.wrapping_add(data_at) as u64).to_le_bytes());
+    }
+    out
+}
+
+/// Rebases a buffer packed at base 0 onto `base`; returns the entry count
+/// (the first name sits right after the entry array).
+fn relocate_blobs(buffer: &mut [u8], base: usize) -> u32 {
+    if buffer.len() < 24 {
+        return 0;
+    }
+    let first_name = u64::from_le_bytes(buffer[0..8].try_into().unwrap_or_default()) as usize;
+    let count = first_name / 24;
+    for index in 0..count {
+        for field in [0usize, 16] {
+            let at = index * 24 + field;
+            let offset = u64::from_le_bytes(buffer[at..at + 8].try_into().unwrap_or_default());
+            buffer[at..at + 8].copy_from_slice(&(base as u64).wrapping_add(offset).to_le_bytes());
         }
     }
-    // SAFETY: checked non-null.
-    unsafe { *count = blobs.len() as u32 };
+    count as u32
+}
+
+// ---- slots 19, 21, 22: by-name enumeration and the async read ----
+
+/// `XGameSaveEnumerateBlobInfoByName`: the blobs whose name starts with the
+/// prefix (a null prefix matches every blob).
+extern "system" fn save_enum_blobs_by_name(
+    _: *const Object,
+    container: usize,
+    prefix: *const c_char,
+    context: *mut c_void,
+    callback: Option<BlobInfoCallback>,
+) -> HResult {
+    let Some(callback) = callback else {
+        return E_POINTER;
+    };
+    let Some(Some(dir)) = with_handle(container, |handle| match handle {
+        Handle::Container { dir } => Some(dir.clone()),
+        _ => None,
+    }) else {
+        return E_FAIL;
+    };
+    let prefix = if prefix.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: the caller passes a NUL-terminated prefix.
+        unsafe { std::ffi::CStr::from_ptr(prefix) }
+            .to_bytes()
+            .to_vec()
+    };
+    for (_, name, size, _) in blob_files(&dir) {
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let cname = cstr(&name);
+        let info = BlobInfo {
+            name: cname.as_ptr(),
+            size: size as u32,
+        };
+        // The callback is the title's and the pointer lives for the call;
+        // a false return stops the enumeration.
+        if callback(&info, context) == 0 {
+            break;
+        }
+    }
     S_OK
+}
+
+/// Identity of the async read's result.
+static READ_ID: u8 = 0;
+fn read_identity() -> *const c_void {
+    &READ_ID as *const u8 as *const c_void
+}
+
+/// `XGameSaveReadBlobDataAsync`: the blobs are read now (the names are the
+/// caller's and need not outlive the call) and packed at base 0; the result
+/// call rebases them onto the caller's buffer.
+extern "system" fn save_read_blobs_async(
+    _: *const Object,
+    container: usize,
+    names: *const *const c_char,
+    count: u32,
+    block: *mut AsyncBlock,
+) -> HResult {
+    if block.is_null() {
+        return E_POINTER;
+    }
+    let Some(Some(dir)) = with_handle(container, |handle| match handle {
+        Handle::Container { dir } => Some(dir.clone()),
+        _ => None,
+    }) else {
+        return E_FAIL;
+    };
+    let requested = if names.is_null() || count == 0 {
+        None
+    } else {
+        // SAFETY: the caller passes an array of `count` NUL-terminated names.
+        match unsafe { caller_names(names, count) } {
+            Ok(names) => Some(names),
+            Err(hr) => return hr,
+        }
+    };
+    let result = read_blob_list(&dir, requested).map(|blobs| pack_blobs(&blobs, 0));
+    eprintln!(
+        "XGAMESAVE read-async names={count} -> {}",
+        match &result {
+            Ok(bytes) => format!("ok bytes={}", bytes.len()),
+            Err(hr) => format!("hr={hr:#x}"),
+        }
+    );
+    finished_with(block, read_identity(), result)
+}
+
+extern "system" fn save_read_blobs_result(
+    _: *const Object,
+    block: *mut AsyncBlock,
+    size: usize,
+    buffer: *mut c_void,
+    blobs: *mut *mut Blob,
+    count: *mut u32,
+) -> HResult {
+    if blobs.is_null() || count.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: checked non-null.
+    unsafe {
+        *blobs = std::ptr::null_mut();
+        *count = 0;
+    }
+    let mut used = 0usize;
+    let hr = XAsyncGetResult(block, read_identity(), size, buffer, &mut used);
+    if hr < 0 || used == 0 || buffer.is_null() {
+        return hr;
+    }
+    // SAFETY: the result call wrote `used` bytes into the caller's buffer.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), used) };
+    let found = relocate_blobs(bytes, buffer as usize);
+    // SAFETY: checked non-null.
+    unsafe {
+        *blobs = buffer.cast::<Blob>();
+        *count = found;
+    }
+    hr
 }
 
 #[cfg(test)]
@@ -900,6 +1063,162 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    type ReadAsync = extern "system" fn(
+        *const Object,
+        usize,
+        *const *const c_char,
+        u32,
+        *mut AsyncBlock,
+    ) -> HResult;
+    type ReadResult = extern "system" fn(
+        *const Object,
+        *mut AsyncBlock,
+        usize,
+        *mut c_void,
+        *mut *mut Blob,
+        *mut u32,
+    ) -> HResult;
+    type EnumByName = extern "system" fn(
+        *const Object,
+        usize,
+        *const c_char,
+        *mut c_void,
+        Option<BlobInfoCallback>,
+    ) -> HResult;
+
+    fn new_provider() -> usize {
+        let mut provider = 0usize;
+        assert_eq!(
+            save_init(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                &mut provider
+            ),
+            S_OK
+        );
+        provider
+    }
+
+    #[test]
+    fn read_blob_data_async_hands_back_named_blobs_in_the_callers_buffer() {
+        with_store("read-async", |_| {
+            let provider = new_provider();
+            let container = open_container(provider, b"Player");
+            write_blobs(
+                container,
+                &[
+                    (b"Save Game Data", b"data-bytes"),
+                    (b"Save Game Header", b"hdr"),
+                ],
+            );
+            let names = [cstr(b"Save Game Header"), cstr(b"Save Game Data")];
+            let pointers: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+            let read_async: ReadAsync = crate::hle::xgameruntime::method(&OBJECT, 21 * 8);
+            let read_result: ReadResult = crate::hle::xgameruntime::method(&OBJECT, 22 * 8);
+            // SAFETY: an all-zero block is what the title passes for a new call.
+            let mut block: AsyncBlock = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                read_async(&OBJECT, container, pointers.as_ptr(), 2, &mut block),
+                S_OK
+            );
+            assert_eq!(crate::hle::xasync::XAsyncGetStatus(&mut block, true), S_OK);
+            let mut size = 0usize;
+            assert_eq!(
+                crate::hle::xasync::XAsyncGetResultSize(&mut block, &mut size),
+                S_OK
+            );
+            assert_eq!(size, 2 * 24 + (17 + 3) + (15 + 10));
+            let mut buffer = vec![0u8; size];
+            let mut blobs: *mut Blob = std::ptr::null_mut();
+            let mut count = 0u32;
+            assert_eq!(
+                read_result(
+                    &OBJECT,
+                    &mut block,
+                    size,
+                    buffer.as_mut_ptr().cast(),
+                    &mut blobs,
+                    &mut count
+                ),
+                S_OK
+            );
+            assert_eq!(count, 2);
+            assert_eq!(blobs.cast::<u8>(), buffer.as_mut_ptr());
+            assert_eq!(
+                packed_entries(buffer.as_ptr(), count),
+                vec![
+                    (b"Save Game Header".to_vec(), b"hdr".to_vec()),
+                    (b"Save Game Data".to_vec(), b"data-bytes".to_vec()),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn read_blob_data_async_reports_a_missing_blob_through_the_block() {
+        with_store("read-async-missing", |_| {
+            let provider = new_provider();
+            let container = open_container(provider, b"Player");
+            let name = cstr(b"absent");
+            let pointers = [name.as_ptr()];
+            let read_async: ReadAsync = crate::hle::xgameruntime::method(&OBJECT, 21 * 8);
+            // SAFETY: an all-zero block is what the title passes for a new call.
+            let mut block: AsyncBlock = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                read_async(&OBJECT, container, pointers.as_ptr(), 1, &mut block),
+                S_OK
+            );
+            assert_eq!(
+                crate::hle::xasync::XAsyncGetStatus(&mut block, true),
+                E_GS_BLOB_NOT_FOUND
+            );
+        });
+    }
+
+    #[test]
+    fn enumerate_blob_info_by_name_keeps_only_the_prefix() {
+        extern "system" fn collect(info: *const BlobInfo, context: *mut c_void) -> u8 {
+            // SAFETY: the test passes a Vec as context; the info lives for the call.
+            unsafe {
+                let names = &mut *context.cast::<Vec<Vec<u8>>>();
+                names.push(std::ffi::CStr::from_ptr((*info).name).to_bytes().to_vec());
+            }
+            1
+        }
+        with_store("enum-by-name", |_| {
+            let provider = new_provider();
+            let container = open_container(provider, b"Player");
+            write_blobs(
+                container,
+                &[
+                    (b"Save Game Data", b"a"),
+                    (b"Save Game Header", b"b"),
+                    (b"Other", b"c"),
+                ],
+            );
+            let by_name: EnumByName = crate::hle::xgameruntime::method(&OBJECT, 19 * 8);
+            let prefix = cstr(b"Save Game");
+            let mut names: Vec<Vec<u8>> = Vec::new();
+            assert_eq!(
+                by_name(
+                    &OBJECT,
+                    container,
+                    prefix.as_ptr(),
+                    (&mut names as *mut Vec<Vec<u8>>).cast(),
+                    Some(collect)
+                ),
+                S_OK
+            );
+            names.sort();
+            assert_eq!(
+                names,
+                vec![b"Save Game Data".to_vec(), b"Save Game Header".to_vec()]
+            );
+        });
     }
 
     #[test]
