@@ -6364,6 +6364,24 @@ mod windows_impl {
         let temp_root = cache.join("temp");
         let _mounts = riptide_loader::mounts::mount_fixed(title_dir, &temp_root)
             .context("mounting G: (package) and T: (temp) for the title")?;
+        // Persistent local storage (`RIPTIDE_STORAGE`): S:, outside the cache
+        // the runner clears, so the title's settings survive between boots.
+        let _storage = if std::env::var_os("RIPTIDE_STORAGE").is_some() {
+            let local = std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let root = riptide_loader::mounts::storage_root(
+                std::env::var_os("RIPTIDE_STORAGE_DIR"),
+                &local,
+            );
+            eprintln!("STORAGE mount S: -> {}", root.display());
+            Some(
+                riptide_loader::mounts::mount_storage(&root)
+                    .context("mounting S: (persistent local storage)")?,
+            )
+        } else {
+            None
+        };
 
         let main = Arc::new(main);
         // SAFETY: imports are bound, the image is mapped, and this is the one

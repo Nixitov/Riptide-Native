@@ -38,8 +38,9 @@ pub static OBJECT: Object = Object::new("persistent local storage", &VTABLE);
 pub const INTERFACES: &[(Guid, Guid, &Object)] =
     &[(PROVIDER, IID, &OBJECT), (PROVIDER, IID_2026, &OBJECT)];
 
-/// The drive root the title may write to; `T:` is the loader's temp mount.
-const PATH: &[u8] = b"T:\\\0";
+/// The drive root the title may write to: `S:`, which the runner mounts on a
+/// folder outside its cache (`mounts::storage_root`), so it outlives a run.
+const PATH: &[u8] = b"S:\\\0";
 /// The storage quota, and therefore the "space" the title sees.
 const QUOTA: u64 = 64 * 1024 * 1024 * 1024;
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
@@ -209,7 +210,9 @@ mod tests {
     #[test]
     fn the_path_is_a_drive_root_and_the_quota_is_whole() {
         assert!(PATH.ends_with(&[0]));
-        assert!(PATH.starts_with(b"T:"));
+        // Persistent storage outlives a run: it is its own drive, not the
+        // per-run temp drive `T:` that the runner clears at every start.
+        assert!(PATH.starts_with(b"S:"));
         let space = space();
         assert_eq!(space.total, QUOTA);
         assert_eq!(space.used, 0);

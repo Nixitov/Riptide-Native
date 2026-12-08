@@ -11,7 +11,7 @@
 //! error: the translator falls back to rewriting paths in its file HLE, which is a
 //! later step here. Silently continuing would make the title read the wrong folder.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GetLastError};
@@ -211,9 +211,44 @@ pub fn mount_fixed(package: &Path, temp: &Path) -> Result<Mounts> {
     Ok(mounted)
 }
 
+/// The persistent-local-storage root: `RIPTIDE_STORAGE_DIR` when set, else
+/// `<local app data>\riptide\storage`. It must not live under a run's cache,
+/// which the runner clears, or the title's settings never survive a boot.
+pub fn storage_root(setting: Option<std::ffi::OsString>, local_app_data: &Path) -> PathBuf {
+    match setting {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => local_app_data.join("riptide").join("storage"),
+    }
+}
+
+/// Mounts `S:` (persistent local storage) at `root`.
+pub fn mount_storage(root: &Path) -> Result<Mounts> {
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("creating storage root {}", root.display()))?;
+    mount_at('S', root)?;
+    Ok(Mounts { letters: vec!['S'] })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_storage_root_is_the_setting_or_local_app_data() {
+        let local = Path::new(r"C:\Users\someone\AppData\Local");
+        assert_eq!(
+            storage_root(None, local),
+            local.join("riptide").join("storage")
+        );
+        assert_eq!(
+            storage_root(Some(r"D:\keep".into()), local),
+            PathBuf::from(r"D:\keep")
+        );
+        assert_eq!(
+            storage_root(Some("".into()), local),
+            local.join("riptide").join("storage")
+        );
+    }
 
     // DOS device definitions live in this logon session's local namespace, so
     // tests in this binary that mount the same letter must not run in parallel.

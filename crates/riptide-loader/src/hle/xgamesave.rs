@@ -397,7 +397,12 @@ fn emit_container(dir: &Path, name: &[u8], context: *mut c_void, callback: Conta
         needs_sync: 0,
     };
     // The callback is the title's and the pointers live for the call.
-    let _ = callback(&info, context);
+    let keep = callback(&info, context);
+    eprintln!(
+        "XGAMESAVE container-info name={} blobs={} bytes={total} mtime={last_modified_time} keep={keep}",
+        String::from_utf8_lossy(name),
+        blobs.len()
+    );
 }
 
 extern "system" fn save_enum_containers(
@@ -430,9 +435,14 @@ extern "system" fn save_create_container(
         return E_INVALIDARG_HR;
     }
     let dir = root().join(encode(name));
+    let existed = dir.is_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         return E_FAIL;
     }
+    eprintln!(
+        "XGAMESAVE open-container name={} existed={existed}",
+        String::from_utf8_lossy(name)
+    );
     let handle = register(Handle::Container { dir });
     // SAFETY: checked non-null.
     unsafe { *out = handle };
@@ -468,7 +478,14 @@ extern "system" fn save_enum_blobs(
             size: size as u32,
         };
         // The callback is the title's and the pointer lives for the call.
-        let _ = callback(&info, context);
+        let keep = callback(&info, context);
+        eprintln!(
+            "XGAMESAVE enum-blob container={} name={} size={size} keep={keep}",
+            dir.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            String::from_utf8_lossy(&name)
+        );
     }
     S_OK
 }
@@ -747,11 +764,32 @@ extern "system" fn save_read_blobs(
             Err(hr) => return hr,
         }
     };
+    let requested_names = requested.as_ref().map(|names| {
+        names
+            .iter()
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect::<Vec<_>>()
+    });
     let blobs = match read_blob_list(&dir, requested) {
         Ok(blobs) => blobs,
-        Err(hr) => return hr,
+        Err(hr) => {
+            eprintln!(
+                "XGAMESAVE read-sync container={} names={requested_names:?} -> hr={hr:#x}",
+                dir.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            );
+            return hr;
+        }
     };
     let packed = pack_blobs(&blobs, out as usize);
+    eprintln!(
+        "XGAMESAVE read-sync container={} names={requested_names:?} need={} size={size}",
+        dir.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        packed.len()
+    );
     if out.is_null() || size < packed.len() {
         return E_GS_PROVIDED_BUFFER_TOO_SMALL;
     }
@@ -890,7 +928,13 @@ extern "system" fn save_enum_blobs_by_name(
         };
         // The callback is the title's and the pointer lives for the call;
         // a false return stops the enumeration.
-        if callback(&info, context) == 0 {
+        let keep = callback(&info, context);
+        eprintln!(
+            "XGAMESAVE enum-blob-by-name prefix={} name={} size={size} keep={keep}",
+            String::from_utf8_lossy(&prefix),
+            String::from_utf8_lossy(&name)
+        );
+        if keep == 0 {
             break;
         }
     }
@@ -933,7 +977,10 @@ extern "system" fn save_read_blobs_async(
     };
     let result = read_blob_list(&dir, requested).map(|blobs| pack_blobs(&blobs, 0));
     eprintln!(
-        "XGAMESAVE read-async names={count} -> {}",
+        "XGAMESAVE read-async container={} names={count} -> {}",
+        dir.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
         match &result {
             Ok(bytes) => format!("ok bytes={}", bytes.len()),
             Err(hr) => format!("hr={hr:#x}"),
