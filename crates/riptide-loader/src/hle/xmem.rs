@@ -594,10 +594,34 @@ fn lazy_mapped_host_page(state: u32, page_type: u32) -> bool {
     state == MEM_RESERVE && page_type == MEM_MAPPED
 }
 
-/// A page the model maps whose host section view is still uncommitted.
-fn lazy_mapped_page(model: riptide_mem::PageState, host_state: u32, host_type: u32) -> bool {
-    matches!(model, riptide_mem::PageState::Mapped { .. })
-        && lazy_mapped_host_page(host_state, host_type)
+/// What a fault on a reserved section view does for each model state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LazyMappedAction {
+    /// Host commit only: the model already gives the page a backing.
+    Commit,
+    /// Host commit, then make a `Reserved` model name the parked physical page.
+    Remap,
+    /// The model released the page; a stale view stays a real fault.
+    Refuse,
+}
+
+fn lazy_mapped_action(model: riptide_mem::PageState) -> LazyMappedAction {
+    match model {
+        riptide_mem::PageState::Mapped { .. } | riptide_mem::PageState::Committed { .. } => {
+            LazyMappedAction::Commit
+        }
+        riptide_mem::PageState::Reserved => LazyMappedAction::Remap,
+        riptide_mem::PageState::Free => LazyMappedAction::Refuse,
+    }
+}
+
+fn lazy_model_label(model: riptide_mem::PageState) -> &'static str {
+    match model {
+        riptide_mem::PageState::Mapped { .. } => "mapped",
+        riptide_mem::PageState::Committed { .. } => "committed",
+        riptide_mem::PageState::Reserved => "reserved",
+        riptide_mem::PageState::Free => "free",
+    }
 }
 
 /// Whether an `XMemVirtualAlloc` request can be backed lazily: a fresh
@@ -638,6 +662,26 @@ static LAZY_RANGES: OnceLock<Mutex<LazyRanges>> = OnceLock::new();
 
 fn lazy_ranges() -> &'static Mutex<LazyRanges> {
     LAZY_RANGES.get_or_init(|| Mutex::new(LazyRanges::default()))
+}
+
+/// Page -> physical page for every view the lazy map path placed. The model
+/// normally holds the same mapping; this is what lets a fault whose model state
+/// was lost name the physical page again.
+static LAZY_MAPPED: OnceLock<Mutex<HashMap<u64, PageNumber>>> = OnceLock::new();
+
+fn lazy_mapped() -> &'static Mutex<HashMap<u64, PageNumber>> {
+    LAZY_MAPPED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lazy_mapped_forget(start: u64, size: u64) {
+    if size == 0 {
+        return;
+    }
+    let end = start.saturating_add(size);
+    lazy_mapped()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|&page, _| page < start || page >= end);
 }
 
 /// Commit one lazily reserved page: its host page and its model backing, then
@@ -711,27 +755,129 @@ fn commit_mapped_host_page(page: u64) -> bool {
     true
 }
 
-/// Commit a lazily mapped page when the model maps it and its host view is
-/// still a reserved `SEC_RESERVE` section page.
+/// Make a `Reserved` model agree with a host view we just committed. Prefer
+/// re-mapping the physical page parked for this VA; fall back to an ordinary
+/// model commit when that page is gone.
+fn lazy_agree_model(page: u64) -> &'static str {
+    let parked = lazy_mapped()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&page)
+        .copied();
+    if let Some(number) = parked {
+        let present = {
+            let map = physical();
+            map.pages.contains_key(&(number.frame() as usize))
+        };
+        if present && model_map(page as usize, &[number]) {
+            note_mapping("XMEM-LAZY-MAPPED-RESUME", page, PAGE as u64, page);
+            return "remap";
+        }
+    }
+    {
+        let mut space = space();
+        if let Err(error) = space.commit(page..page + PAGE as u64)
+            && !matches!(error, riptide_mem::MemError::AlreadyCommitted(_))
+        {
+            tracing::error!(?error, page, "xmem: lazy resume commit rejected");
+        }
+    }
+    note_mapping("XMEM-LAZY-MAPPED-RESUME", page, PAGE as u64, page);
+    "commit"
+}
+
+/// Log the first resumes where the model did not already map the page, then
+/// every 1024th, so a model/host split stays visible.
+fn note_lazy_mapped_resume(
+    model: &'static str,
+    host: &MEMORY_BASIC_INFORMATION,
+    agreement: &str,
+    page: u64,
+) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_multiple_of(1024) {
+        eprintln!(
+            "XMEM-LAZY-MAPPED-RESUME model={model} host_state={:#x} host_type={:#x} page={page:#x} agreement={agreement} n={n}",
+            host.State, host.Type
+        );
+    }
+}
+
+/// Log a fault on a page this layer reserved but could not commit.
+fn note_lazy_unhandled(page: u64) {
+    let anonymous = lazy_ranges()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(page);
+    let parked = lazy_mapped()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains_key(&page);
+    let info = host_state(page as usize);
+    let mapped_view = info.is_some_and(|host| lazy_mapped_host_page(host.State, host.Type));
+    if !(anonymous || parked || mapped_view) {
+        return;
+    }
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_multiple_of(1024) {
+        eprintln!(
+            "XMEM-LAZY-UNHANDLED address={page:#x} model={} host_state={:#x} host_type={:#x} n={n}",
+            lazy_model_label(query_page(page)),
+            info.map_or(0, |host| host.State),
+            info.map_or(0, |host| host.Type),
+        );
+    }
+}
+
+/// Commit a fault on a reserved section view. A `Reserved` model is the case a
+/// lost/never-made model mapping leaves behind: the view is live, so the host
+/// page must still be committed and the model made to agree. A released
+/// (`Free`) page stays a real fault.
 fn commit_lazy_mapped_page(page: u64) -> bool {
     let Some(info) = host_state(page as usize) else {
         return false;
     };
-    if !lazy_mapped_page(query_page(page), info.State, info.Type) {
+    if !lazy_mapped_host_page(info.State, info.Type) {
         return false;
     }
-    commit_mapped_host_page(page)
+    let model = query_page(page);
+    let action = lazy_mapped_action(model);
+    if action == LazyMappedAction::Refuse {
+        return false;
+    }
+    if !commit_mapped_host_page(page) {
+        return false;
+    }
+    match action {
+        LazyMappedAction::Remap => {
+            let agreement = lazy_agree_model(page);
+            note_lazy_mapped_resume(lazy_model_label(model), &info, agreement, page);
+        }
+        // A committed model over a still-reserved view is a split worth naming;
+        // a mapped model is the normal path and stays quiet.
+        LazyMappedAction::Commit if matches!(model, riptide_mem::PageState::Committed { .. }) => {
+            note_lazy_mapped_resume(lazy_model_label(model), &info, "commit", page);
+        }
+        LazyMappedAction::Commit | LazyMappedAction::Refuse => {}
+    }
+    true
 }
 
 /// A fault handler entry: commit `address`'s page when it is a lazily reserved
-/// anonymous page or a lazily mapped section page. False for every other
-/// address, so the default AV behaviour stays.
+/// anonymous page or a reserved section view. False for every other address, so
+/// the default AV behaviour stays.
 pub(crate) fn lazy_commit(address: u64) -> bool {
     if !lazy_xmem_enabled() || address == 0 {
         return false;
     }
     let page = lazy_page_base(address);
-    commit_lazy_mapped_page(page) || commit_lazy_page(page)
+    if commit_lazy_mapped_page(page) || commit_lazy_page(page) {
+        return true;
+    }
+    note_lazy_unhandled(page);
+    false
 }
 
 /// Commit every lazily backed page in `[address, address + bytes)`. Used before
@@ -747,7 +893,7 @@ pub(crate) fn ensure_committed(address: u64, bytes: u64) -> u64 {
     let mut committed = 0;
     let mut page = start;
     while page < end {
-        if commit_lazy_page(page) || commit_lazy_mapped_page(page) {
+        if commit_lazy_mapped_page(page) || commit_lazy_page(page) {
             committed += PAGE as u64;
         }
         page = page.saturating_add(PAGE as u64);
@@ -771,7 +917,8 @@ fn lazy_uncommitted_page(address: u64, bytes: u64) -> Option<u64> {
             return Some(page);
         }
         if let Some(info) = host_state(page as usize)
-            && lazy_mapped_page(query_page(page), info.State, info.Type)
+            && lazy_mapped_host_page(info.State, info.Type)
+            && lazy_mapped_action(query_page(page)) != LazyMappedAction::Refuse
         {
             return Some(page);
         }
@@ -879,22 +1026,48 @@ mod lazy_tests {
     }
 
     #[test]
-    fn a_lazy_mapped_page_is_one_the_model_maps() {
+    fn a_mapped_host_page_is_serviced_for_every_model_state_but_free() {
         let mapped = riptide_mem::PageState::Mapped {
             physical: PageNumber::from_frame(16).unwrap(),
         };
-        assert!(lazy_mapped_page(mapped, MEM_RESERVE, MEM_MAPPED));
-        assert!(!lazy_mapped_page(mapped, MEM_COMMIT, MEM_MAPPED));
-        assert!(!lazy_mapped_page(
-            riptide_mem::PageState::Reserved,
-            MEM_RESERVE,
-            MEM_MAPPED
-        ));
-        assert!(!lazy_mapped_page(
-            riptide_mem::PageState::Free,
-            MEM_RESERVE,
-            MEM_MAPPED
-        ));
+        assert_eq!(lazy_mapped_action(mapped), LazyMappedAction::Commit);
+        assert_eq!(
+            lazy_mapped_action(riptide_mem::PageState::Reserved),
+            LazyMappedAction::Remap
+        );
+        assert_eq!(
+            lazy_mapped_action(riptide_mem::PageState::Committed {
+                backing: 7,
+                offset: 0,
+            }),
+            LazyMappedAction::Commit
+        );
+        assert_eq!(
+            lazy_mapped_action(riptide_mem::PageState::Free),
+            LazyMappedAction::Refuse
+        );
+    }
+
+    #[test]
+    fn a_lazy_mapped_page_is_one_the_model_does_not_free() {
+        let mapped = riptide_mem::PageState::Mapped {
+            physical: PageNumber::from_frame(16).unwrap(),
+        };
+        assert_ne!(
+            lazy_mapped_action(mapped),
+            LazyMappedAction::Refuse,
+            "a mapped page is serviced"
+        );
+        assert_ne!(
+            lazy_mapped_action(riptide_mem::PageState::Reserved),
+            LazyMappedAction::Refuse,
+            "a reserved model is serviced"
+        );
+        assert_eq!(
+            lazy_mapped_action(riptide_mem::PageState::Free),
+            LazyMappedAction::Refuse,
+            "a released page is a real fault"
+        );
     }
 }
 
@@ -1095,6 +1268,7 @@ extern "system" fn xmem_free_default(address: *mut c_void, attributes: u64) {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .forget(address as u64, reserved.size as u64);
+            lazy_mapped_forget(address as u64, reserved.size as u64);
             crate::hle::region_cache::forget(address as u64);
             crate::hle::d3d12_xs::title_pages_replaced(
                 address as u64,
@@ -1348,6 +1522,7 @@ fn unmap_frames(address: u64, count: u32) -> Result<(), String> {
         return Ok(());
     }
     let _ = space().unmap(address, count as usize);
+    lazy_mapped_forget(address, u64::from(count).saturating_mul(PAGE as u64));
     crate::hle::region_cache::forget(address);
     crate::hle::d3d12_xs::title_pages_replaced(
         address,
@@ -1361,13 +1536,12 @@ fn unmap_frames(address: u64, count: u32) -> Result<(), String> {
     if unmapped == 0 {
         // An absent view is not a failure: the model's unmap above is the
         // real state and the console's kind 2 may cover pages never viewed.
-        // A live mapped view is a failure; `pool_state`'s text cannot decide
-        // it ("unmapped" contains "mapped", and a live view reports
-        // `type=0x40000`), so ask the host state directly.
+        // A live mapped view is a failure, committed or still reserved (the
+        // lazy path maps SEC_RESERVE pages uncommitted).
         let Some(info) = host_state(address as usize) else {
             return Ok(());
         };
-        if info.State == MEM_COMMIT && info.Type == MEM_MAPPED {
+        if info.Type == MEM_MAPPED {
             return Err(format!(
                 "UnmapViewOfFile2 at {address:#x} failed (state={:#x} protect={:#x} type={:#x})",
                 info.State, info.Protect, info.Type
@@ -1621,6 +1795,18 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void
         // range now because the title writes through it (DirectStorage first).
         if lazy_xmem_enabled() {
             super::resource_watch::install_handler();
+            // Park the physical page for each view placed. If `model_map`
+            // below fails (or a later unmap loses the model state), the fault
+            // handler can name this page again.
+            let mut parked = lazy_mapped()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for offset in 0..run {
+                parked.insert(
+                    address as u64 + (index + offset) as u64 * PAGE as u64,
+                    numbers[index + offset],
+                );
+            }
         } else {
             // SAFETY: `at` is the view just mapped, `run * PAGE` bytes long.
             let committed = unsafe { VirtualAlloc(at, run * PAGE, MEM_COMMIT, PAGE_READWRITE) };
@@ -2197,6 +2383,10 @@ mod tests {
         *space() = AddressSpace::new();
         physical().pages.clear();
         reservations().clear();
+        lazy_mapped()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
         guard
     }
 
@@ -2453,11 +2643,12 @@ mod tests {
             &[PageNumber::from_frame(frame as u64).unwrap()]
         ));
         let before = host_state(at as usize).expect("VirtualQuery");
-        assert!(lazy_mapped_page(
-            query_page(at as u64),
-            before.State,
-            before.Type
-        ));
+        assert!(lazy_mapped_host_page(before.State, before.Type));
+        assert_eq!(
+            lazy_mapped_action(query_page(at as u64)),
+            LazyMappedAction::Commit,
+            "a mapped model is serviced by a host commit"
+        );
         assert!(commit_lazy_mapped_page(at as u64));
         let after = host_state(at as usize).expect("VirtualQuery");
         assert_eq!(after.State, MEM_COMMIT);
@@ -2465,6 +2656,152 @@ mod tests {
         unsafe {
             (at as *mut u8).write(0x5A);
             assert_eq!((at as *const u8).read(), 0x5A);
+            VirtualFree(at, 0, MEM_RELEASE);
+            CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn a_reserved_model_on_a_reserved_mapped_host_is_committed() {
+        let _guard = setup();
+        // A placeholder with a model reservation but no model mapping: the
+        // exact mismatch the frame-1320 write hit.
+        let at = xmem_virtual_alloc(
+            std::ptr::null_mut(),
+            PAGE,
+            PAGES_64K | MEM_RESERVE,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!at.is_null(), "a 64 KiB placeholder");
+        assert_eq!(query_page(at as u64), riptide_mem::PageState::Reserved);
+        let section = create_section(PAGE);
+        assert!(!section.is_null() && section != INVALID_HANDLE_VALUE);
+        // SAFETY: the section and the placeholder above.
+        let view = unsafe {
+            MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                at,
+                0,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view.Value, at);
+        let before = host_state(at as usize).expect("VirtualQuery");
+        assert!(lazy_mapped_host_page(before.State, before.Type));
+        assert!(commit_lazy_mapped_page(at as u64));
+        let after = host_state(at as usize).expect("VirtualQuery");
+        assert_eq!(after.State, MEM_COMMIT);
+        assert!(matches!(
+            query_page(at as u64),
+            riptide_mem::PageState::Committed { .. }
+        ));
+        // SAFETY: the view above, one page this test owns.
+        unsafe {
+            (at as *mut u8).write(0x5A);
+            assert_eq!((at as *const u8).read(), 0x5A);
+            VirtualFree(at, 0, MEM_RELEASE);
+            CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn a_reserved_mapped_view_with_a_free_model_is_not_committed() {
+        let _guard = setup();
+        // SAFETY: a one-page placeholder this test owns.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null_mut(),
+                PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!at.is_null(), "placeholder VirtualAlloc2 failed");
+        let section = create_section(PAGE);
+        assert!(!section.is_null() && section != INVALID_HANDLE_VALUE);
+        // SAFETY: the section and the placeholder above.
+        let view = unsafe {
+            MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                at,
+                0,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view.Value, at);
+        assert_eq!(query_page(at as u64), riptide_mem::PageState::Free);
+        assert!(!commit_lazy_mapped_page(at as u64));
+        let after = host_state(at as usize).expect("VirtualQuery");
+        assert_eq!(after.State, MEM_RESERVE, "the free model stays uncommitted");
+        // SAFETY: the view above and the section handle.
+        unsafe {
+            VirtualFree(at, 0, MEM_RELEASE);
+            CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn a_reserved_model_is_remapped_to_its_parked_physical_page() {
+        let _guard = setup();
+        let mut count = 1usize;
+        let mut frame = 0usize;
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, &mut frame), 1);
+        let at = xmem_virtual_alloc(
+            std::ptr::null_mut(),
+            PAGE,
+            PAGES_64K | MEM_RESERVE,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!at.is_null(), "a 64 KiB placeholder");
+        let section = create_section(PAGE);
+        assert!(!section.is_null() && section != INVALID_HANDLE_VALUE);
+        // SAFETY: the section and the placeholder above.
+        let view = unsafe {
+            MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                at,
+                0,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view.Value, at);
+        let number = PageNumber::from_frame(frame as u64).unwrap();
+        lazy_mapped()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(at as u64, number);
+        assert_eq!(query_page(at as u64), riptide_mem::PageState::Reserved);
+        assert!(commit_lazy_mapped_page(at as u64));
+        match query_page(at as u64) {
+            riptide_mem::PageState::Mapped { physical } => {
+                assert_eq!(physical, number, "the model maps the parked frame");
+            }
+            other => panic!("model state after resume is {other:?}"),
+        }
+        let after = host_state(at as usize).expect("VirtualQuery");
+        assert_eq!(after.State, MEM_COMMIT);
+        // SAFETY: the view above and the section handle.
+        unsafe {
             VirtualFree(at, 0, MEM_RELEASE);
             CloseHandle(section);
         }
