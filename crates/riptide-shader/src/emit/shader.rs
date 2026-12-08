@@ -525,11 +525,7 @@ impl Shader {
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
-        let limit = if bounded {
-            0
-        } else {
-            VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
-        };
+        let limit = if bounded { 0 } else { view_heap_limit() };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
