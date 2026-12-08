@@ -24243,6 +24243,11 @@ fn unregister_resource(pointer: *mut ResourceObject) {
         .retain(|&entry| entry != pointer as usize);
 }
 
+/// `RIPTIDE_RESOURCE_WATCH=1` arms the per-resource CPU-touch watch.
+fn resource_watch_requested(setting: Option<&str>) -> bool {
+    setting.is_some_and(|value| value.trim() == "1")
+}
+
 /// Whether a registered resource at `placed` with description `have` is the
 /// texture a placed view's record `want` names at `address`. The title reuses
 /// placed memory for other textures (a 2560x1440 BC6H and later a 2048-wide
@@ -26213,7 +26218,12 @@ fn create_gpu_local_resource(
     };
     let page = crate::hle::xmem::query_page(address);
     eprintln!("D3D12-RESOURCE watch page va={address:#x} state={page:?}");
-    let watched = crate::hle::resource_watch::watch_or_pend(address, watch_len);
+    // The resource watch only observes (ADR 0016 slice 1), but it leaves guard
+    // and read-only protections on title pages: run story-6 crashed on a title
+    // write to the GPU-VA alias of a watched vertex buffer that the handler
+    // declined. It is armed only on request.
+    let watched = resource_watch_requested(std::env::var("RIPTIDE_RESOURCE_WATCH").ok().as_deref())
+        && crate::hle::resource_watch::watch_or_pend(address, watch_len);
     if !watched {
         eprintln!(
             "RESOURCE-WATCH pending va={address:#x} bytes={watch_len} (pages are not committed yet; armed on XMemMapPhysicalPages)"
@@ -32491,6 +32501,14 @@ mod tests {
         words[7] = stride;
         words[8] = flags;
         words
+    }
+
+    #[test]
+    fn the_resource_watch_is_armed_only_on_request() {
+        assert!(!resource_watch_requested(None));
+        assert!(!resource_watch_requested(Some("0")));
+        assert!(!resource_watch_requested(Some("")));
+        assert!(resource_watch_requested(Some("1")));
     }
 
     #[test]
