@@ -1648,6 +1648,7 @@ extern "system" fn create_committed_resource(
         0,
         out,
         false,
+        0,
     )
 }
 
@@ -8868,7 +8869,7 @@ fn create_view_impl(
         && std::env::var_os("RIPTIDE_SKIP_86_SRV").is_some()
         && !resource.is_null()
         && unsafe { (*resource).desc.format == 86 };
-    let host_resource = if skip_86_srv
+    let mut host_resource = if skip_86_srv
         || ((label == "Device.CreateShaderResourceView"
             || label == "Device.CreateDepthStencilView")
             && !resource.is_null()
@@ -8943,7 +8944,7 @@ fn create_view_impl(
         }
     }
     let title_format = source_words[0];
-    let (host_words, host_count) = match widen_view_desc(
+    let (mut host_words, host_count) = match widen_view_desc(
         label,
         &source_words[..source_len],
         resource_host_format,
@@ -8958,6 +8959,23 @@ fn create_view_impl(
             return 0;
         }
     };
+    // A pooled buffer placement starts part-way into its page; its view starts
+    // there too. When the view's element size cannot express the offset, give
+    // this wrapper a private backing rather than read the page from byte 0.
+    if let Some(offset) = pooled_page_offset(resource)
+        && let Err(reason) = offset_buffer_first_element(&mut host_words[..host_count], offset)
+    {
+        if page_materialize(resource, reason) {
+            host_resource = unsafe { (*resource).host };
+        } else {
+            eprintln!(
+                "D3D12-PAGE-POOL view-fallback {label} reason={reason} handle={handle:#x} -> null descriptor"
+            );
+            write_null_view(label, record, host_handle, handle);
+            VIEWS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+    }
     let host_desc = if desc.is_null() {
         desc
     } else if label == "Device.CreateShaderResourceView"
@@ -10221,6 +10239,33 @@ fn create_placed_view_impl(
             created.cast::<ResourceObject>()
         }
     };
+    // A pooled placement starts part-way into its page. Its view words can
+    // carry that offset only when the element size divides it; otherwise give
+    // the wrapper a private backing before any host view names it.
+    let mut pooled_width = None;
+    if let Some(offset) = pooled_page_offset(resource) {
+        // Probe the same words the host view gets, including the format
+        // stand-in, so the offset accepted here is the offset applied below.
+        let mut probe = view_words;
+        // SAFETY: the registry holds live resource objects.
+        probe[0] = host_view_format(
+            view_words[0],
+            host_resource_desc(unsafe { &(*resource).desc }).format,
+            true,
+        );
+        if offset_buffer_first_element(&mut probe[..9], offset).is_ok() {
+            pooled_width = Some(PAGE_BYTES);
+        } else if !page_materialize(resource, "offset-not-whole-elements") {
+            eprintln!(
+                "D3D12-PAGE-POOL view-fallback {label} reason=materialize-failed address={address:#x} handle={handle:#x} -> null descriptor"
+            );
+            let Some((host_handle, record)) = view_handle(label, handle) else {
+                return E_INVALIDARG as u32 as u64;
+            };
+            write_null_view(label, record, host_handle, handle);
+            return 0;
+        }
+    }
     // SAFETY: the registry holds live resource objects.
     let object = unsafe { &*resource };
     if object.host.is_null() {
@@ -10261,11 +10306,15 @@ fn create_placed_view_impl(
     );
     let mut host_view_words = view_words;
     host_view_words[0] = host_view_format(view_words[0], resource_host_format, true);
+    if let Some(offset) = pooled_page_offset(resource) {
+        // Cannot fail: the same words were probed above while still pooled.
+        let _ = offset_buffer_first_element(&mut host_view_words[..9], offset);
+    }
     if object.desc.dimension == 1 {
-        if let Err(reason) = clamp_buffer_view(&mut host_view_words, object.desc.width) {
+        let view_width = pooled_width.unwrap_or(object.desc.width);
+        if let Err(reason) = clamp_buffer_view(&mut host_view_words, view_width) {
             eprintln!(
-                "D3D12-VIEW {label} refused: {reason} view_words={view_words:?} width={} -> null view",
-                object.desc.width
+                "D3D12-VIEW {label} refused: {reason} view_words={view_words:?} width={view_width} -> null view"
             );
             write_null_view(label, record, host_handle, handle);
             return 0;
@@ -10275,8 +10324,8 @@ fn create_placed_view_impl(
             let count = CLAMPED.fetch_add(1, Ordering::Relaxed) + 1;
             if count <= 8 || count.is_multiple_of(1024) {
                 eprintln!(
-                    "D3D12-VIEW {label} buffer range clamped n={count} elements={} -> {} stride={} width={}",
-                    view_words[6], host_view_words[6], view_words[7], object.desc.width
+                    "D3D12-VIEW {label} buffer range clamped n={count} elements={} -> {} stride={} width={view_width}",
+                    view_words[6], host_view_words[6], view_words[7]
                 );
             }
         }
@@ -23123,8 +23172,29 @@ fn clamp_buffer_view(words: &mut [u32], width: u64) -> Result<(), &'static str> 
     if words.len() < 9 || words[1] != 1 {
         return Ok(());
     }
+    let element = buffer_view_element(words);
+    if element == 0 {
+        return Ok(());
+    }
+    let first = u64::from(words[4]) | (u64::from(words[5]) << 32);
+    let fits = (width / element).saturating_sub(first);
+    if fits == 0 {
+        return Err("no element fits in the buffer");
+    }
+    if u64::from(words[6]) > fits {
+        words[6] = fits as u32;
+    }
+    Ok(())
+}
+
+/// Bytes per element of a console buffer view description; 0 when the view is
+/// not a buffer or its format is unknown.
+fn buffer_view_element(words: &[u32]) -> u64 {
+    if words.len() < 9 || words[1] != 1 {
+        return 0;
+    }
     const RAW: u32 = 1;
-    let element = if words[7] != 0 {
+    if words[7] != 0 {
         u64::from(words[7])
     } else if words[8] & RAW != 0 {
         4
@@ -23142,18 +23212,9 @@ fn clamp_buffer_view(words: &mut [u32], width: u64) -> Result<(), &'static str> 
             48..=59 => 2,
             // R8, A8.
             60..=65 => 1,
-            _ => return Ok(()),
+            _ => 0,
         }
-    };
-    let first = u64::from(words[4]) | (u64::from(words[5]) << 32);
-    let fits = (width / element).saturating_sub(first);
-    if fits == 0 {
-        return Err("no element fits in the buffer");
     }
-    if u64::from(words[6]) > fits {
-        words[6] = fits as u32;
-    }
-    Ok(())
 }
 
 fn clamp_srv_range(
@@ -23666,6 +23727,10 @@ struct ResourceObject {
     /// Created by the loader for a placed-view record and never handed to the
     /// title; only such wrappers may be superseded and released.
     loader_owned: bool,
+    /// Nonzero when `host` is a console page backing shared with the other
+    /// placements on that page (`RIPTIDE_PAGE_POOL=1`); the value is the page
+    /// key. Such a wrapper must never release its host itself.
+    page_key: u64,
 }
 
 const _: () = assert!(std::mem::offset_of!(ResourceObject, desc) == 0x10);
@@ -25089,14 +25154,22 @@ fn supersede_loader_resources(address: u64, keep: *mut ResourceObject) {
     if victims.is_empty() {
         return;
     }
+    // Drop the pooled wrappers' page references before taking the queue: a
+    // page release pushes onto the same queue.
+    for &pointer in &victims {
+        unregister_resource(pointer);
+        if unsafe { (*pointer).page_key } != 0 {
+            detach_pooled_wrapper(pointer);
+        }
+    }
     let mut queue = superseded_resources()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     for pointer in victims {
-        unregister_resource(pointer);
         // SAFETY: the wrapper is live and now unregistered.
-        let (host, bytes) = unsafe { ((*pointer).host, (*pointer).host_bytes) };
-        if host.is_null() {
+        let (host, bytes, page_key) =
+            unsafe { ((*pointer).host, (*pointer).host_bytes, (*pointer).page_key) };
+        if page_key != 0 || host.is_null() {
             continue;
         }
         // SAFETY: clear the host pointer so nothing can release it twice. The
@@ -25133,6 +25206,491 @@ fn release_superseded_resources() {
             );
         }
     }
+}
+
+/// `RIPTIDE_PAGE_POOL=1`: every buffer placement that fits in one console
+/// 64 KiB page shares that page's single host backing, with the placement's
+/// page offset carried by its GPU address. Off by default.
+///
+/// The measured distribution (docs/plans/placed-buffer-pooling.md) is that the
+/// title places many 64 KiB buffers at nearby bases inside the same page, so
+/// they alias one page; one host backing per page reproduces that aliasing
+/// instead of reserving 64 KiB per placement.
+///
+/// CBVs stay on the per-cell upload path: a constant-buffer view carries a GPU
+/// VA the host requires to be 256-byte aligned, while the measured placements
+/// start at arbitrary 16-byte offsets, and the page backing has no per-submit
+/// content refresh yet.
+fn page_pool_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RIPTIDE_PAGE_POOL").is_some_and(|value| value == "1"))
+}
+
+/// The console page size a pooled buffer is keyed by.
+const PAGE_BYTES: u64 = 0x1_0000;
+
+/// The 64 KiB console page a title address belongs to.
+fn page_pool_key(title_address: u64) -> u64 {
+    title_address / PAGE_BYTES
+}
+
+/// The placement's byte offset inside its console page.
+fn page_pool_offset(title_address: u64) -> u64 {
+    title_address & (PAGE_BYTES - 1)
+}
+
+/// Whether a placement may share its page's host backing, and its offset.
+/// Anything else keeps today's private committed resource.
+fn page_pool_candidate(requested: &ResourceDesc, title_address: u64) -> Result<u64, &'static str> {
+    if title_address == 0 {
+        return Err("no-title-address");
+    }
+    if requested.dimension != 1 {
+        return Err("not-a-buffer");
+    }
+    if requested.format != 0 {
+        return Err("buffer-format");
+    }
+    let size = requested.width;
+    if size == 0 {
+        return Err("empty-buffer");
+    }
+    if size > PAGE_BYTES {
+        return Err("larger-than-a-page");
+    }
+    let offset = page_pool_offset(title_address);
+    if offset.saturating_add(size) > PAGE_BYTES {
+        return Err("crosses-page");
+    }
+    Ok(offset)
+}
+
+#[cfg(test)]
+mod page_pool_tests {
+    use super::*;
+
+    fn buffer(width: u64) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 1,
+            width,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            ..ResourceDesc::default()
+        }
+    }
+
+    #[test]
+    fn a_title_address_splits_into_a_page_key_and_an_offset() {
+        assert_eq!(page_pool_key(0x0001_2345_6789), 0x12345);
+        assert_eq!(page_pool_offset(0x0001_2345_6789), 0x6789);
+        assert_eq!(page_pool_key(0x000b_2ef5_0000), 0xb2ef5);
+        assert_eq!(page_pool_offset(0x000b_2ef5_0000), 0);
+        assert_eq!(page_pool_offset(0x000b_2ef5_d480), 0xd480);
+    }
+
+    #[test]
+    fn a_buffer_inside_one_page_is_a_candidate_with_its_offset() {
+        assert_eq!(
+            page_pool_candidate(&buffer(64), 0x000b_2ef5_d5c0),
+            Ok(0xd5c0)
+        );
+        assert_eq!(page_pool_candidate(&buffer(0x10000), 0x1234_0000), Ok(0));
+    }
+
+    #[test]
+    fn a_buffer_that_crosses_its_page_is_not_a_candidate() {
+        assert_eq!(
+            page_pool_candidate(&buffer(0x100), 0x1234_ffc0),
+            Err("crosses-page")
+        );
+        assert_eq!(
+            page_pool_candidate(&buffer(0x20000), 0x1234_0000),
+            Err("larger-than-a-page")
+        );
+    }
+
+    #[test]
+    fn a_texture_or_a_committed_resource_is_not_a_candidate() {
+        let mut texture = buffer(0x100);
+        texture.dimension = 4;
+        assert_eq!(
+            page_pool_candidate(&texture, 0x1234_0000),
+            Err("not-a-buffer")
+        );
+        assert_eq!(
+            page_pool_candidate(&buffer(0x100), 0),
+            Err("no-title-address")
+        );
+    }
+}
+
+/// The naming-cell count of a page backing: a page is released when its last
+/// placement is. Pure, so the refcount is tested without a device.
+#[derive(Default)]
+struct PageRefs {
+    refs: std::collections::HashMap<u64, u32>,
+}
+
+impl PageRefs {
+    /// One more placement on the page; returns the new count.
+    fn acquire(&mut self, key: u64) -> u32 {
+        let count = self.refs.entry(key).or_insert(0);
+        *count += 1;
+        *count
+    }
+
+    /// One placement gone; true when the page has no placement left.
+    fn release(&mut self, key: u64) -> bool {
+        match self.refs.get_mut(&key) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                self.refs.remove(&key);
+                true
+            }
+            None => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod page_refs_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_is_freed_only_when_its_last_placement_is_released() {
+        let mut refs = PageRefs::default();
+        assert_eq!(refs.acquire(7), 1);
+        assert_eq!(refs.acquire(7), 2);
+        assert!(!refs.release(7));
+        assert!(refs.release(7));
+        assert!(refs.release(7));
+    }
+}
+
+/// One host backing per console page: a 64 KiB committed buffer every
+/// placement on that page shares.
+struct PageBacking {
+    host: usize,
+    gpu: u64,
+    bytes: u64,
+    device: usize,
+    page: u64,
+}
+
+#[derive(Default)]
+struct PagePoolTable {
+    refs: PageRefs,
+    backings: std::collections::HashMap<u64, PageBacking>,
+}
+
+static PAGE_POOL_TABLE: OnceLock<Mutex<PagePoolTable>> = OnceLock::new();
+
+fn page_pool_table() -> &'static Mutex<PagePoolTable> {
+    PAGE_POOL_TABLE.get_or_init(|| Mutex::new(PagePoolTable::default()))
+}
+
+/// Take a reference to the page's backing, creating it on first use. `None`
+/// when the host refused the backing; the caller then keeps today's private
+/// resource.
+fn page_backing_acquire(
+    device: *mut DeviceObject,
+    page_key: u64,
+    class_label: &'static str,
+) -> Option<(usize, u64)> {
+    if device.is_null() {
+        return None;
+    }
+    // SAFETY: a live device.
+    let host_device = unsafe { (*device).host };
+    if host_device.is_null() {
+        return None;
+    }
+    let existing = {
+        let mut table = page_pool_table()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        table.refs.acquire(page_key);
+        table
+            .backings
+            .get(&page_key)
+            .map(|page| (page.host, page.gpu, page.device == host_device as usize))
+    };
+    if let Some((host, gpu, same_device)) = existing {
+        if same_device {
+            return Some((host, gpu));
+        }
+        page_backing_release(host_device, page_key);
+        return None;
+    }
+    let page_desc = ResourceDesc {
+        dimension: 1,
+        width: PAGE_BYTES,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        // A shared page must be able to back a UAV view even when the first
+        // placement on it was read-only: the flag only widens what is legal.
+        flags: 0x4,
+        ..ResourceDesc::default()
+    };
+    // SAFETY: a live device.
+    let created = create_host_backing(
+        unsafe { &*device },
+        &page_desc,
+        0xffff_ffff,
+        std::ptr::null(),
+    );
+    let Some((host, gpu, bytes, _alignment)) = created else {
+        // The reference is dropped with the failed acquire.
+        page_backing_release(host_device, page_key);
+        return None;
+    };
+    crate::hle::cpu_profile::note_host_resource_created(bytes);
+    RESOURCE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    let mut table = page_pool_table()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    table.backings.insert(
+        page_key,
+        PageBacking {
+            host: host as usize,
+            gpu,
+            bytes,
+            device: host_device as usize,
+            page: page_key,
+        },
+    );
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_multiple_of(1024) {
+        eprintln!(
+            "D3D12-PAGE-POOL backing n={n} page={page_key:#x} base={:#x} host={host:p} gpu={gpu:#x} bytes={bytes} class={class_label}",
+            page_key * PAGE_BYTES
+        );
+    }
+    Some((host as usize, gpu))
+}
+
+/// Drop one placement's reference to a page; the page's host resource joins
+/// the same two-submit-boundary aging as a superseded resource.
+fn page_backing_release(host_device: *mut c_void, page_key: u64) {
+    let backing = {
+        let mut table = page_pool_table()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !table.refs.release(page_key) {
+            return;
+        }
+        table.backings.remove(&page_key)
+    };
+    let Some(backing) = backing else {
+        return;
+    };
+    if backing.device != host_device as usize {
+        // A backing belongs to another device: keep it for that device's own
+        // placements instead of releasing a foreign resource.
+        page_pool_table()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .backings
+            .insert(backing.page, backing);
+        return;
+    }
+    superseded_resources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retired
+        .push(SupersededResource {
+            host: backing.host,
+            bytes: backing.bytes,
+            address: backing.page * PAGE_BYTES,
+            kind: "page",
+        });
+}
+
+/// The page offset of a pooled placement's view, or `None` for a private
+/// resource.
+fn pooled_page_offset(resource: *mut ResourceObject) -> Option<u64> {
+    if resource.is_null() {
+        return None;
+    }
+    // SAFETY: a live wrapper.
+    let (page_key, title_address) = unsafe { ((*resource).page_key, (*resource).title_address) };
+    (page_key != 0).then(|| page_pool_offset(title_address))
+}
+
+/// An unregistered pooled wrapper owns no host resource: drop its page
+/// reference (the page joins the aging queue) and clear its host so a later
+/// title `Release` only drops the Box. Its creation counted one live resource
+/// with no bytes.
+fn detach_pooled_wrapper(resource: *mut ResourceObject) {
+    if resource.is_null() {
+        return;
+    }
+    // SAFETY: a live wrapper.
+    let (page_key, device) = unsafe { ((*resource).page_key, (*resource).device) };
+    if page_key == 0 {
+        return;
+    }
+    unsafe {
+        (*resource).page_key = 0;
+        (*resource).host = std::ptr::null_mut();
+    }
+    if !device.is_null() {
+        // SAFETY: the device lives with its resources.
+        let host_device = unsafe { (*device).host };
+        page_backing_release(host_device, page_key);
+    }
+}
+
+/// Add a pooled placement's page offset to a console buffer view's
+/// `FirstElement` (word 4/5, in elements). `Err` when the view's element size
+/// cannot express the offset, which sends the wrapper to a private backing.
+fn offset_buffer_first_element(words: &mut [u32], offset: u64) -> Result<(), &'static str> {
+    let element = buffer_view_element(words);
+    if element == 0 || offset == 0 {
+        return Ok(());
+    }
+    if !offset.is_multiple_of(element) {
+        return Err("offset-not-whole-elements");
+    }
+    let first = u64::from(words[4]) | (u64::from(words[5]) << 32);
+    let first = first
+        .checked_add(offset / element)
+        .ok_or("first-element-overflow")?;
+    words[4] = first as u32;
+    words[5] = (first >> 32) as u32;
+    Ok(())
+}
+
+#[cfg(test)]
+mod buffer_view_offset_tests {
+    use super::*;
+
+    fn buffer_view(format: u32, stride: u32, first: u64) -> [u32; 9] {
+        [
+            format,
+            1,
+            0,
+            0,
+            first as u32,
+            (first >> 32) as u32,
+            0,
+            stride,
+            0,
+        ]
+    }
+
+    #[test]
+    fn a_raw_or_byte_sized_view_moves_by_the_offset_in_bytes() {
+        let mut view = buffer_view(60, 0, 0); // R8_UNORM, one byte
+        offset_buffer_first_element(&mut view, 0x40).expect("whole elements");
+        assert_eq!(u64::from(view[4]) | (u64::from(view[5]) << 32), 0x40);
+    }
+
+    #[test]
+    fn a_four_byte_view_moves_by_the_offset_in_elements() {
+        let mut view = buffer_view(41, 0, 8); // R32_TYPELESS, four bytes
+        offset_buffer_first_element(&mut view, 0x40).expect("whole elements");
+        assert_eq!(u64::from(view[4]) | (u64::from(view[5]) << 32), 24);
+    }
+
+    #[test]
+    fn a_structured_stride_that_does_not_divide_the_offset_is_refused() {
+        let mut view = buffer_view(0, 12, 0);
+        assert_eq!(
+            offset_buffer_first_element(&mut view, 16),
+            Err("offset-not-whole-elements")
+        );
+        assert_eq!(u64::from(view[4]) | (u64::from(view[5]) << 32), 0);
+    }
+
+    #[test]
+    fn a_texture_or_a_zero_offset_is_left_alone() {
+        let mut texture = [61, 4, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(offset_buffer_first_element(&mut texture, 0x40), Ok(()));
+        assert_eq!(texture[4], 0);
+        let mut view = buffer_view(60, 0, 0);
+        assert_eq!(offset_buffer_first_element(&mut view, 0), Ok(()));
+        assert_eq!(view[4], 0);
+    }
+}
+
+/// Log the first fallback for each reason, so a run names why a placement
+/// kept its private resource without flooding the log.
+fn log_page_pool_fallback(reason: &'static str, address: u64, desc: &ResourceDesc) {
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<&'static str>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !seen.insert(reason) {
+        return;
+    }
+    eprintln!(
+        "D3D12-PAGE-POOL fallback reason={reason} va={address:#x} dimension={} width={} height={} format={} flags={:#x}",
+        desc.dimension, desc.width, desc.height, desc.format, desc.flags
+    );
+}
+
+/// Give a pooled wrapper a private committed backing because a view cannot be
+/// expressed at its page offset. Releases the page reference it held.
+fn page_materialize(resource: *mut ResourceObject, reason: &'static str) -> bool {
+    if resource.is_null() {
+        return false;
+    }
+    // SAFETY: a live wrapper.
+    let (device, desc, address, page_key) = unsafe {
+        (
+            (*resource).device,
+            (*resource).desc,
+            (*resource).title_address,
+            (*resource).page_key,
+        )
+    };
+    if page_key == 0 || device.is_null() {
+        return false;
+    }
+    // SAFETY: the device lives with its resources.
+    let host_device = unsafe { (*device).host };
+    if host_device.is_null() {
+        return false;
+    }
+    // SAFETY: a live device.
+    let Some((host, gpu, bytes, _alignment)) =
+        create_host_backing(unsafe { &*device }, &desc, 0xffff_ffff, std::ptr::null())
+    else {
+        log_page_pool_fallback("materialize-failed", address, &desc);
+        return false;
+    };
+    crate::hle::cpu_profile::note_host_resource_created(bytes);
+    // SAFETY: no other borrow of this wrapper is live at this point.
+    unsafe {
+        (*resource).host = host;
+        (*resource).gpu_address = gpu;
+        (*resource).host_bytes = bytes;
+        (*resource).page_key = 0;
+    }
+    RESOURCE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    page_backing_release(host_device, page_key);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_multiple_of(1024) {
+        eprintln!(
+            "D3D12-PAGE-POOL materialized n={n} reason={reason} va={address:#x} host={host:p} gpu={gpu:#x} bytes={bytes}"
+        );
+    }
+    true
 }
 
 /// `RIPTIDE_RESOURCE_WATCH=1` arms the per-resource CPU-touch watch.
@@ -25460,14 +26018,22 @@ pub(crate) fn title_pages_replaced(start: u64, end: u64) {
     if victims.is_empty() {
         return;
     }
+    // Drop the pooled wrappers' page references before taking the queue: a
+    // page release pushes onto the same queue.
+    for &pointer in &victims {
+        unregister_resource(pointer);
+        if unsafe { (*pointer).page_key } != 0 {
+            detach_pooled_wrapper(pointer);
+        }
+    }
     let mut queue = superseded_resources()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     for pointer in victims {
-        unregister_resource(pointer);
         // SAFETY: the wrapper is live and now unregistered.
-        let (host, bytes) = unsafe { ((*pointer).host, (*pointer).host_bytes) };
-        if host.is_null() {
+        let (host, bytes, page_key) =
+            unsafe { ((*pointer).host, (*pointer).host_bytes, (*pointer).page_key) };
+        if page_key != 0 || host.is_null() {
             continue;
         }
         // SAFETY: clearing the host makes a later Release a no-op release.
@@ -25897,8 +26463,15 @@ extern "system" fn resource_release(this: *mut ResourceObject) -> u32 {
         // below, so a later cell overwrite must not resolve to it.
         forget_record_cells(this as usize);
         // SAFETY: the last reference releases the host resource and the wrapper.
-        let (host, title_address, host_bytes) =
-            unsafe { ((*this).host, (*this).title_address, (*this).host_bytes) };
+        let (host, title_address, host_bytes, page_key, device) = unsafe {
+            (
+                (*this).host,
+                (*this).title_address,
+                (*this).host_bytes,
+                (*this).page_key,
+                (*this).device,
+            )
+        };
         crate::hle::resource_watch::unwatch(title_address);
         // A released resource must not stay in the re-upload registry; the
         // host resource behind the shadow is about to be released.
@@ -25922,7 +26495,16 @@ extern "system" fn resource_release(this: *mut ResourceObject) -> u32 {
                 unsafe { host_release(twin.stencil as *mut c_void) };
             }
         }
-        if !host.is_null() {
+        if page_key != 0 {
+            // A pooled placement holds no host resource of its own: drop its
+            // page reference and let the page follow the aging queue. Its
+            // creation counted one live resource with zero bytes.
+            if !device.is_null() {
+                // SAFETY: the device lives with its resources.
+                let host_device = unsafe { (*device).host };
+                page_backing_release(host_device, page_key);
+            }
+        } else if !host.is_null() {
             if std::env::var_os("RIPTIDE_RETIRE_RESOURCES").is_some() {
                 retire_host_resource(host);
             } else {
@@ -27283,6 +27865,7 @@ fn finish_resource(
     host_bytes: u64,
     out: *mut *mut c_void,
     loader_owned: bool,
+    page_key: u64,
 ) -> i32 {
     let twin = create_depth_twin(this, &requested);
     let resource = Box::new(ResourceObject {
@@ -27296,13 +27879,17 @@ fn finish_resource(
         gpu_address,
         host_bytes,
         loader_owned,
+        page_key,
     });
     let pointer = Box::into_raw(resource);
     if let Some(twin) = twin {
         register_depth_twin(pointer, twin);
     }
     register_resource(pointer);
-    crate::hle::cpu_profile::note_host_resource_created(host_bytes);
+    // A pooled wrapper holds no host resource of its own; only the page does.
+    if page_key == 0 {
+        crate::hle::cpu_profile::note_host_resource_created(host_bytes);
+    }
     // SAFETY: checked non-null by the caller.
     unsafe { out.write(pointer as *mut c_void) };
     record_call(
@@ -27389,6 +27976,98 @@ fn create_gpu_local_resource(
         }
         return S_OK;
     }
+    if page_pool_enabled() {
+        match page_pool_candidate(requested, address) {
+            Ok(offset) => {
+                let page_key = page_pool_key(address);
+                if let Some((host, gpu)) = page_backing_acquire(this, page_key, class_label) {
+                    static LOGGED: AtomicU64 = AtomicU64::new(0);
+                    let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_multiple_of(1024) {
+                        eprintln!(
+                            "D3D12-PAGE-POOL placement n={n} va={address:#x} page={:#x} offset={offset:#x} width={} backing={host:#x} gpu={:#x} class={class_label}",
+                            page_key * PAGE_BYTES,
+                            gpu + offset,
+                            requested.width
+                        );
+                    }
+                    return finish_resource(
+                        this,
+                        address,
+                        *requested,
+                        host as *mut c_void,
+                        gpu + offset,
+                        0,
+                        out,
+                        loader_owned,
+                        page_key,
+                    );
+                }
+            }
+            Err(reason) => log_page_pool_fallback(reason, address, requested),
+        }
+    }
+    let Some((host_resource, gpu_address, info_size, info_alignment)) =
+        create_host_backing(device, requested, layout, clear)
+    else {
+        return refuse_backing(address, requested, "host refused the resource backing");
+    };
+
+    let watch_len = if requested.dimension == 1 && requested.width != 0 {
+        requested.width
+    } else {
+        info_size
+    };
+    let page = crate::hle::xmem::query_page(address);
+    eprintln!("D3D12-RESOURCE watch page va={address:#x} state={page:?}");
+    // The resource watch only observes (ADR 0016 slice 1), but it leaves guard
+    // and read-only protections on title pages: run story-6 crashed on a title
+    // write to the GPU-VA alias of a watched vertex buffer that the handler
+    // declined. It is armed only on request.
+    let watched = resource_watch_requested(std::env::var("RIPTIDE_RESOURCE_WATCH").ok().as_deref())
+        && crate::hle::resource_watch::watch_or_pend(address, watch_len);
+    if !watched {
+        eprintln!(
+            "RESOURCE-WATCH pending va={address:#x} bytes={watch_len} (pages are not committed yet; armed on XMemMapPhysicalPages)"
+        );
+    }
+    let created = RESOURCES_GPU_LOCAL.fetch_add(1, Ordering::Relaxed) + 1;
+    RESOURCE_BYTES.fetch_add(info_size, Ordering::Relaxed);
+    eprintln!(
+        "D3D12-RESOURCE backing va={address:#x} class={class_label} kind=gpu-local heap_type={} host={host_resource:p} gpu={gpu_address:#x} size={:#x} align={:#x} watch={watched} watch_bytes={watch_len} created_total={created} refused={} bytes={} debug_copies={} from={}",
+        D3D12_HEAP_TYPE_DEFAULT,
+        info_size,
+        info_alignment,
+        RESOURCES_REFUSED.load(Ordering::Relaxed),
+        RESOURCE_BYTES.load(Ordering::Relaxed),
+        DEBUG_COPIES.load(Ordering::Relaxed),
+        describe_caller()
+    );
+    finish_resource(
+        this,
+        address,
+        *requested,
+        host_resource,
+        gpu_address,
+        info_size,
+        out,
+        loader_owned,
+        0,
+    )
+}
+
+/// Create one private committed GPU-local default-heap resource for a
+/// description and return `(host, gpu, bytes, alignment)`. The backing every
+/// non-pooled placement and each console page get; no wrapper, no counters.
+fn create_host_backing(
+    device: &DeviceObject,
+    requested: &ResourceDesc,
+    layout: u32,
+    clear: *const c_void,
+) -> Option<(*mut c_void, u64, u64, u64)> {
+    if device.host.is_null() {
+        return None;
+    }
     let host_desc = host_resource_desc(requested);
     if host_desc.flags != requested.flags {
         eprintln!(
@@ -27409,9 +28088,12 @@ fn create_gpu_local_resource(
     // SAFETY: a host device, one description and our out struct.
     unsafe { allocation(device.host, &mut info, 0, 1, &host_desc) };
     if info.size == 0 || info.size == u64::MAX {
-        return refuse_backing(address, requested, "host refused the resource description");
+        eprintln!(
+            "D3D12-RESOURCE host refused the resource description dimension={} width={} format={} flags={:#x}",
+            requested.dimension, requested.width, requested.format, requested.flags
+        );
+        return None;
     }
-
     let properties = HeapProperties {
         heap_type: D3D12_HEAP_TYPE_DEFAULT,
         cpu_page_property: 0,
@@ -27477,54 +28159,14 @@ fn create_gpu_local_resource(
             host_desc.flags,
             legacy_state(layout)
         );
-        return refuse_backing(address, requested, "host CreateCommittedResource failed");
+        return None;
     }
     let gpu = unsafe {
         host_method::<HostResourceGpuAddress>(host_resource, pc::resource::GET_GPU_VIRTUAL_ADDRESS)
     };
     // SAFETY: a host resource.
     let gpu_address = unsafe { gpu(host_resource) };
-
-    let watch_len = if requested.dimension == 1 && requested.width != 0 {
-        requested.width
-    } else {
-        info.size
-    };
-    let page = crate::hle::xmem::query_page(address);
-    eprintln!("D3D12-RESOURCE watch page va={address:#x} state={page:?}");
-    // The resource watch only observes (ADR 0016 slice 1), but it leaves guard
-    // and read-only protections on title pages: run story-6 crashed on a title
-    // write to the GPU-VA alias of a watched vertex buffer that the handler
-    // declined. It is armed only on request.
-    let watched = resource_watch_requested(std::env::var("RIPTIDE_RESOURCE_WATCH").ok().as_deref())
-        && crate::hle::resource_watch::watch_or_pend(address, watch_len);
-    if !watched {
-        eprintln!(
-            "RESOURCE-WATCH pending va={address:#x} bytes={watch_len} (pages are not committed yet; armed on XMemMapPhysicalPages)"
-        );
-    }
-    let created = RESOURCES_GPU_LOCAL.fetch_add(1, Ordering::Relaxed) + 1;
-    RESOURCE_BYTES.fetch_add(info.size, Ordering::Relaxed);
-    eprintln!(
-        "D3D12-RESOURCE backing va={address:#x} class={class_label} kind=gpu-local heap_type={} host={host_resource:p} gpu={gpu_address:#x} size={:#x} align={:#x} watch={watched} watch_bytes={watch_len} created_total={created} refused={} bytes={} debug_copies={} from={}",
-        properties.heap_type,
-        info.size,
-        info.alignment,
-        RESOURCES_REFUSED.load(Ordering::Relaxed),
-        RESOURCE_BYTES.load(Ordering::Relaxed),
-        DEBUG_COPIES.load(Ordering::Relaxed),
-        describe_caller()
-    );
-    finish_resource(
-        this,
-        address,
-        *requested,
-        host_resource,
-        gpu_address,
-        info.size,
-        out,
-        loader_owned,
-    )
+    Some((host_resource, gpu_address, info.size, info.alignment))
 }
 
 static COMMITTED3_FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -27718,6 +28360,7 @@ extern "system" fn create_committed_resource3(
         0,
         out,
         false,
+        0,
     )
 }
 
@@ -28138,6 +28781,7 @@ fn create_placed_resource_impl(
         gpu_address,
         host_bytes: info.size,
         loader_owned,
+        page_key: 0,
     });
     let pointer = Box::into_raw(resource);
     if let Some(twin) = twin {
@@ -34432,6 +35076,7 @@ mod tests {
             gpu_address: 0,
             host_bytes: 0,
             loader_owned: false,
+            page_key: 0,
         };
         let result = create_unordered_access_view(
             &mut device,
@@ -35421,6 +36066,7 @@ mod tests {
                 gpu_address: 0,
                 host_bytes: 0,
                 loader_owned: false,
+                page_key: 0,
             }
         }
 
@@ -35455,6 +36101,7 @@ mod tests {
             gpu_address: 0x377c_cf000,
             host_bytes: 0,
             loader_owned: false,
+            page_key: 0,
         };
         assert_eq!(resource_gpu_address(&mut resource), 0x377c_cf000);
     }
@@ -35618,6 +36265,7 @@ mod tests {
             gpu_address: 0,
             host_bytes: 0,
             loader_owned: false,
+            page_key: 0,
         });
         let host_slots = [0u8; 64];
         let shadow = [0u8; 64];
@@ -36688,6 +37336,7 @@ mod allocator_callback_tests {
             gpu_address: 0,
             host_bytes: 0,
             loader_owned: false,
+            page_key: 0,
         };
         assert_eq!(
             host_view_resource("ReadableWrapperTest", std::ptr::from_mut(&mut resource)),
