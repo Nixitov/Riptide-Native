@@ -7,7 +7,41 @@
 //! every path that can remove or replace title pages (XMem free, page unmaps,
 //! page-mapping batches, our own placement commits) takes the write guard.
 
+use std::cell::Cell;
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+thread_local! {
+    /// Read guards this thread holds. A lazy page operation must not queue a
+    /// second read behind a waiting writer, so it skips the guard when this is
+    /// non-zero.
+    static HELD_READS: Cell<u32> = const { Cell::new(0) };
+    /// Whether this thread holds the write guard. A lazy fault inside the
+    /// writer's own map/unmap critical section must skip the read guard: the
+    /// writer is the only mutator of title mappings at that moment.
+    static HELD_WRITE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A read guard that records the read depth for the current thread.
+pub(crate) struct ReadGuard<'a> {
+    _guard: RwLockReadGuard<'a, ()>,
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        HELD_READS.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// A write guard that records the writer for the current thread.
+pub(crate) struct WriteGuard<'a> {
+    _guard: RwLockWriteGuard<'a, ()>,
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        HELD_WRITE.with(|held| held.set(false));
+    }
+}
 
 /// The lock. Poisoning is ignored: a panic elsewhere must not stop the loader
 /// from tracking what it still holds.
@@ -16,13 +50,27 @@ pub(crate) struct TitleMap {
     lock: RwLock<()>,
 }
 
+/// Whether this thread already holds a read guard.
+pub(crate) fn held_read() -> bool {
+    HELD_READS.with(|depth| depth.get() > 0)
+}
+
+/// Whether this thread already holds the write guard.
+pub(crate) fn held_write() -> bool {
+    HELD_WRITE.with(|held| held.get())
+}
+
 impl TitleMap {
-    pub(crate) fn read(&self) -> RwLockReadGuard<'_, ()> {
-        self.lock.read().unwrap_or_else(|error| error.into_inner())
+    pub(crate) fn read(&self) -> ReadGuard<'_> {
+        let guard = self.lock.read().unwrap_or_else(|error| error.into_inner());
+        HELD_READS.with(|depth| depth.set(depth.get().saturating_add(1)));
+        ReadGuard { _guard: guard }
     }
 
-    pub(crate) fn write(&self) -> RwLockWriteGuard<'_, ()> {
-        self.lock.write().unwrap_or_else(|error| error.into_inner())
+    pub(crate) fn write(&self) -> WriteGuard<'_> {
+        let guard = self.lock.write().unwrap_or_else(|error| error.into_inner());
+        HELD_WRITE.with(|held| held.set(true));
+        WriteGuard { _guard: guard }
     }
 
     /// Test-only: whether a writer could enter now (i.e. no read guard is held).
