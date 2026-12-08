@@ -5540,15 +5540,46 @@ fn descriptor_copy_handle(label: &'static str, handle: u64) -> Option<(u64, Heap
 }
 
 /// Host window reserved at the tail of the shader-visible heap for table ranges
-/// whose base cell lies past the host heap: the console's logical heap is
-/// larger than the host cap, and the translated shader reads
-/// `ResourceDescriptorHeap[]`, so the cells must be served from inside the
-/// bound host heap. One window per root slot, `TABLE_WINDOW_CELLS` cells each
-/// (a table's shader window is at most 32 cells).
+/// whose cells lie past the host heap (or reach into this reserve): the
+/// console's logical heap is larger than the host cap, and the translated
+/// shader reads `ResourceDescriptorHeap[]`, so the cells must be served from
+/// inside the bound host heap. The reserve is a ring of `TABLE_WINDOW_CELLS`
+/// windows handed out one per windowed bind: the GPU reads a list's tables
+/// after the CPU has recorded every bind, so a window shared by a root slot
+/// served every draw the last table's cells (run hang-1 hung the GPU on the
+/// first frame the title's ring crossed the cap). Submits wait for their fence,
+/// so a window is reused only after the work that read it has retired.
 const TABLE_WINDOW_CELLS: u64 = 32;
-const TABLE_WINDOW_SLOTS: u64 = 8;
+
+/// Table binds by base index, in 65,536-cell buckets (the console heap is
+/// 1,245,184 cells: 19 buckets plus an overflow). Printed with `RIPTIDE_FPS`
+/// so a run shows which parts of the heap the title's descriptor ring uses.
+const DESC_BIND_BUCKETS: usize = 20;
+static DESC_BIND_BUCKET: [AtomicU64; DESC_BIND_BUCKETS] =
+    [const { AtomicU64::new(0) }; DESC_BIND_BUCKETS];
+
+fn desc_bind_bucket_line() -> String {
+    DESC_BIND_BUCKET
+        .iter()
+        .enumerate()
+        .filter_map(|(bucket, count)| {
+            let count = count.load(Ordering::Relaxed);
+            (count != 0).then(|| format!("{}k:{count}", bucket * 64))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+/// Ring size in cells, capped at a quarter of the host heap.
+const TABLE_WINDOW_RING_CELLS: u64 = 8 * 1024;
 
 static DESC_TABLE_WINDOW: AtomicU64 = AtomicU64::new(0);
+static DESC_TABLE_WINDOW_CURSOR: AtomicU64 = AtomicU64::new(0);
+
+/// Cells reserved at the host heap's tail: a whole number of windows.
+fn table_window_reserved_cells(host_slots: u64) -> u64 {
+    let cells = TABLE_WINDOW_RING_CELLS.min(host_slots / 4);
+    cells - cells % TABLE_WINDOW_CELLS
+}
 
 /// One env gate for the descriptor window: default on, `RIPTIDE_DESC_WINDOW=0`
 /// disables it so the same binary can be compared.
@@ -5575,16 +5606,19 @@ fn table_window_offset(record: HeapRecord, slot: usize, offset: u64, range: u64)
         return None;
     }
     let host_slots = u64::from(record.host_count);
-    let base = offset / stride;
-    if base < host_slots && base.saturating_add(range) <= host_slots {
-        return None;
-    }
-    if range == 0 || range > TABLE_WINDOW_CELLS || slot as u64 >= TABLE_WINDOW_SLOTS {
-        return None;
-    }
-    let reserved = TABLE_WINDOW_SLOTS * TABLE_WINDOW_CELLS;
+    let reserved = table_window_reserved_cells(host_slots);
     let start = host_slots.checked_sub(reserved)?;
-    let window_cell = start + slot as u64 * TABLE_WINDOW_CELLS;
+    let base = offset / stride;
+    if base < start && base.saturating_add(range) <= start {
+        return None;
+    }
+    if range == 0 || range > TABLE_WINDOW_CELLS || reserved < TABLE_WINDOW_CELLS {
+        return None;
+    }
+    let windows = reserved / TABLE_WINDOW_CELLS;
+    let window = DESC_TABLE_WINDOW_CURSOR.fetch_add(1, Ordering::Relaxed) % windows;
+    let window_cell = start + window * TABLE_WINDOW_CELLS;
+    static NULL_CELLS: AtomicU64 = AtomicU64::new(0);
     for cell in 0..range {
         let from = record
             .start
@@ -5594,13 +5628,26 @@ fn table_window_offset(record: HeapRecord, slot: usize, offset: u64, range: u64)
             .host_start
             .saturating_add(window_cell * stride)
             .saturating_add(cell * stride);
-        if !desc_readable(from as usize, stride as usize)
-            || !desc_readable(to as usize, stride as usize)
-        {
+        if !desc_readable(to as usize, stride as usize) {
             return None;
         }
-        // SAFETY: both cells were checked committed; the title cell is kept.
-        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, stride as usize) };
+        if desc_readable(from as usize, stride as usize) {
+            // SAFETY: both cells were checked committed; the title cell is kept.
+            unsafe {
+                std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, stride as usize)
+            };
+        } else {
+            // A title cell we cannot read is served as a null descriptor: the
+            // table must never keep a title offset past the bound host heap.
+            // SAFETY: the window cell was checked committed above.
+            unsafe { std::ptr::write_bytes(to as *mut u8, 0, stride as usize) };
+            let nulls = NULL_CELLS.fetch_add(1, Ordering::Relaxed) + 1;
+            if nulls <= 4 || nulls.is_multiple_of(4096) {
+                eprintln!(
+                    "DESC-TABLE-WINDOW null cell n={nulls} slot={slot} title_offset={offset:#x} cell={cell} (title cell unreadable)"
+                );
+            }
+        }
     }
     let total = DESC_TABLE_WINDOW.fetch_add(1, Ordering::Relaxed) + 1;
     static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -5615,8 +5662,8 @@ fn table_window_offset(record: HeapRecord, slot: usize, offset: u64, range: u64)
 
 /// The first host cell of the reserved window; a title mirror into it is skipped.
 fn table_window_reserved_start(record: HeapRecord) -> Option<u64> {
-    let reserved = TABLE_WINDOW_SLOTS * TABLE_WINDOW_CELLS;
-    u64::from(record.host_count).checked_sub(reserved)
+    let host_slots = u64::from(record.host_count);
+    host_slots.checked_sub(table_window_reserved_cells(host_slots))
 }
 
 static DESC_TABLE_MIRROR: AtomicU64 = AtomicU64::new(0);
@@ -5869,6 +5916,11 @@ fn mirror_bound_table(
         );
     }
     let range = declared.clamp(4, 32);
+    {
+        let stride = u64::from(record.stride.max(1));
+        let bucket = ((offset / stride) >> 16).min(DESC_BIND_BUCKETS as u64 - 1) as usize;
+        DESC_BIND_BUCKET[bucket].fetch_add(1, Ordering::Relaxed);
+    }
     // The console's logical heap is larger than the host cap. A table whose
     // base cell is past the host heap cannot be read through the bound host
     // heap, so copy the declared cells into the reserved tail window and rebase
@@ -5927,6 +5979,19 @@ fn mirror_bound_table(
             }
         }
         return;
+    }
+    {
+        let stride = u64::from(record.stride.max(1));
+        if offset / stride + range > u64::from(record.host_count) {
+            static PAST_HOST: AtomicU64 = AtomicU64::new(0);
+            let count = PAST_HOST.fetch_add(1, Ordering::Relaxed) + 1;
+            if count <= 8 || count.is_multiple_of(1024) {
+                eprintln!(
+                    "DESC-TABLE-PAST-HOST {label} n={count} slot={slot} offset={offset:#x} range={range} host_slots={} (no window: the GPU will index past the host heap)",
+                    record.host_count
+                );
+            }
+        }
     }
     // Queue the depth-plane pass for any twin UAV this table binds. The
     // reference's `twin_use` sees the bind; the loader maps the host
@@ -10774,6 +10839,14 @@ fn execute_lists(
                 device_removed_reason_name(reason)
             );
         }
+        // The first removal seen here names the hung work: the marker ring
+        // and DRED (when on) are dumped once, whichever path saw it first.
+        if reason != S_OK && (gpu_marker_enabled() || dred_enabled()) {
+            static DUMPED: AtomicBool = AtomicBool::new(false);
+            if !DUMPED.swap(true, Ordering::Relaxed) {
+                dump_gpu_stall(device, u64::MAX, 0, "removed-at-submit");
+            }
+        }
     };
     let execute =
         unsafe { host_method::<HostExecuteCommandLists>(host, pc::queue::EXECUTE_COMMAND_LISTS) };
@@ -12507,6 +12580,10 @@ extern "system" fn queue_present_x(
                         (wait - w0) as f64 / 1_000_000.0 / frames,
                         (waits - n0) as f64 / frames,
                         (present - p0) as f64 / 1_000_000.0 / frames
+                    );
+                    eprintln!(
+                        "DESC-BIND-BUCKETS frame={frame} {}",
+                        desc_bind_bucket_line()
                     );
                 }
                 *last = Some((seconds, wait, waits, present));
@@ -21454,25 +21531,47 @@ extern "system" fn create_descriptor_heap(
         );
     }
     // SAFETY: checked non-null; the device lives for the call.
-    let host_desc = DescriptorHeapDesc {
-        kind: requested.kind,
-        count: host_count,
-        flags: host_flags,
-        nodes: requested.nodes,
-    };
     let create = unsafe {
         host_method::<HostCreateDescriptorHeap>(device.host, pc::device::CREATE_DESCRIPTOR_HEAP)
     };
     let mut host: *mut c_void = std::ptr::null_mut();
-    // SAFETY: the host device and its own descriptor-heap interface.
-    let hr = unsafe {
-        create(
-            device.host,
-            &host_desc,
-            &IID_ID3D12_DESCRIPTOR_HEAP,
-            &mut host,
-        )
-    };
+    let mut hr = E_FAIL;
+    let mut host_count = host_count;
+    let mut capped = capped;
+    // A tier-3 host may hold the whole console heap; the cap is the fallback.
+    for count in heap_counts_to_try(requested.count, host_count) {
+        let host_desc = DescriptorHeapDesc {
+            kind: requested.kind,
+            count,
+            flags: host_flags,
+            nodes: requested.nodes,
+        };
+        host = std::ptr::null_mut();
+        // SAFETY: the host device and its own descriptor-heap interface.
+        hr = unsafe {
+            create(
+                device.host,
+                &host_desc,
+                &IID_ID3D12_DESCRIPTOR_HEAP,
+                &mut host,
+            )
+        };
+        if hr >= 0 && !host.is_null() {
+            if capped && count == requested.count {
+                eprintln!(
+                    "DESC-HEAP-FULL kind={} count={count} (the host holds the whole console heap; no cap)",
+                    requested.kind
+                );
+                host_count = count;
+                capped = false;
+            }
+            break;
+        }
+        eprintln!(
+            "DESC-HEAP-TRY kind={} count={count} hr={:#x} (refused; trying the next size)",
+            requested.kind, hr as u32
+        );
+    }
     oracle_after_call(device.host, "Device.CreateDescriptorHeap");
     if hr < 0 || host.is_null() {
         eprintln!(
@@ -21876,6 +21975,16 @@ fn clamp_srv_mips(words: &mut [u32], resource_mips: u32) -> Result<(), &'static 
         words[5] = available;
     }
     Ok(())
+}
+
+/// The host heap sizes to try, largest first: the console's own count, then
+/// the shader-visible cap when the count exceeds it.
+fn heap_counts_to_try(requested: u32, cap: u32) -> Vec<u32> {
+    if cap < requested {
+        vec![requested, cap]
+    } else {
+        vec![requested]
+    }
 }
 
 /// What to do with a placement outside every registered page pool once the
@@ -30330,6 +30439,83 @@ mod tests {
         assert_ne!(window, other, "each root slot has its own window");
     }
 
+    /// Windowed tables bound one after another in the same list each get their
+    /// own cells: the GPU reads them after the CPU recorded every bind, so a
+    /// shared per-slot window served every draw the last table's descriptors
+    /// (run hang-1: the GPU hung on the first frame the title's 4096-a-frame
+    /// ring crossed the host cap).
+    #[test]
+    fn consecutive_windowed_binds_of_one_slot_keep_their_own_cells() {
+        let mut title = vec![0u8; 1104 * 32];
+        let host = vec![0u8; 1024 * 32];
+        for (index, byte) in title.iter_mut().enumerate() {
+            *byte = (index * 7) as u8;
+        }
+        let record = HeapRecord {
+            start: title.as_ptr() as u64,
+            host_start: host.as_ptr() as u64,
+            host_count: 1024,
+            shadow_count: 1104,
+            logical_count: 1104,
+            stride: 32,
+            ..HeapRecord::default()
+        };
+        let first_offset = 1090 * 32;
+        let second_offset = 1100 * 32;
+        let first = table_window_offset(record, 0, first_offset, 4).expect("first window");
+        let second = table_window_offset(record, 0, second_offset, 4).expect("second window");
+        assert_ne!(first, second, "a second bind of slot 0 gets fresh cells");
+        assert_eq!(
+            &host[first as usize..first as usize + 4 * 32],
+            &title[first_offset as usize..first_offset as usize + 4 * 32],
+            "the first bind's cells survive the second bind"
+        );
+    }
+
+    /// A title table that reaches into the reserved window is windowed too, so
+    /// the GPU never reads the window's copies as the title's own cells.
+    #[test]
+    fn a_table_reaching_into_the_reserved_window_is_windowed() {
+        let title = vec![0x33u8; 1024 * 32];
+        let host = vec![0u8; 1024 * 32];
+        let record = HeapRecord {
+            start: title.as_ptr() as u64,
+            host_start: host.as_ptr() as u64,
+            host_count: 1024,
+            shadow_count: 1024,
+            logical_count: 1024,
+            stride: 32,
+            ..HeapRecord::default()
+        };
+        let reserved = table_window_reserved_start(record).expect("reserved");
+        assert!(table_window_offset(record, 0, (reserved - 1) * 32, 4).is_some());
+    }
+
+    /// A table past the host heap whose title cells cannot be read is still
+    /// served from a window (null cells) rather than left at its title offset,
+    /// which would index past the bound host heap.
+    #[test]
+    fn an_unreadable_table_past_the_host_heap_gets_null_cells_not_its_title_offset() {
+        let mut host = vec![0xeeu8; 1024 * 32];
+        let record = HeapRecord {
+            // A low address that is never mapped: every title cell is unreadable.
+            start: 0x1000,
+            host_start: host.as_mut_ptr() as u64,
+            host_count: 1024,
+            shadow_count: 1104,
+            logical_count: 1104,
+            stride: 32,
+            ..HeapRecord::default()
+        };
+        let window = table_window_offset(record, 0, 1100 * 32, 4).expect("a window");
+        assert!(
+            host[window as usize..window as usize + 4 * 32]
+                .iter()
+                .all(|&byte| byte == 0),
+            "unreadable cells become null descriptors"
+        );
+    }
+
     /// An in-range table keeps its title offset and copies nothing.
     #[test]
     fn an_in_range_table_keeps_its_offset() {
@@ -34186,5 +34372,26 @@ mod unmapped_placement_tests {
             outside_pool_placement(ResourceClass::WriteHeavy, false),
             OutsidePool::Refuse
         );
+    }
+}
+
+#[cfg(test)]
+mod descriptor_heap_attempt_tests {
+    use super::*;
+
+    #[test]
+    fn a_capped_heap_tries_the_console_size_before_the_cap() {
+        // Run hang-1: the title's ring walks 4096 descriptors a frame through a
+        // 1,245,184-slot console heap; at the 1,000,000 cap the first frame past
+        // it read beyond the host heap and the GPU hung.
+        assert_eq!(
+            heap_counts_to_try(1_245_184, 1_000_000),
+            vec![1_245_184, 1_000_000]
+        );
+    }
+
+    #[test]
+    fn an_uncapped_heap_is_created_once_at_its_size() {
+        assert_eq!(heap_counts_to_try(4096, 4096), vec![4096]);
     }
 }
