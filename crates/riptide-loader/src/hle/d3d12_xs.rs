@@ -24996,6 +24996,9 @@ struct SupersededResource {
     host: usize,
     bytes: u64,
     address: u64,
+    /// The release came from its title pages being freed, not from a newer
+    /// resource at the same address.
+    freed: bool,
 }
 
 #[derive(Default)]
@@ -25082,6 +25085,7 @@ fn supersede_loader_resources(address: u64, keep: *mut ResourceObject) {
             host: host as usize,
             bytes,
             address,
+            freed: false,
         });
     }
 }
@@ -25101,8 +25105,9 @@ fn release_superseded_resources() {
         crate::hle::cpu_profile::note_host_resource_released(item.bytes);
         let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 16 || n.is_multiple_of(1024) {
+            let kind = if item.freed { "freed" } else { "superseded" };
             eprintln!(
-                "D3D12-RESOURCE superseded-release n={n} va={:#x} bytes={}",
+                "D3D12-RESOURCE {kind}-release n={n} va={:#x} bytes={}",
                 item.address, item.bytes
             );
         }
@@ -25351,6 +25356,107 @@ mod supersede_candidate_tests {
     #[test]
     fn the_zero_address_is_never_superseded() {
         assert!(!supersede_candidate(true, 0, 0));
+    }
+}
+
+/// `RIPTIDE_RELEASE_FREED=1`: release host resources whose title pages the
+/// title has freed or replaced. Off by default.
+fn release_freed_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RIPTIDE_RELEASE_FREED").is_some_and(|value| value == "1"))
+}
+
+/// Whether a registered resource's title address is one of the pages that just
+/// left the title's mapping.
+fn resource_in_freed_range(title_address: u64, start: u64, end: u64) -> bool {
+    title_address != 0 && title_address >= start && title_address < end
+}
+
+#[cfg(test)]
+mod freed_range_tests {
+    use super::*;
+
+    #[test]
+    fn a_title_address_inside_the_freed_pages_is_matched() {
+        assert!(resource_in_freed_range(
+            0x1000_0100,
+            0x1000_0000,
+            0x1000_2000
+        ));
+        assert!(resource_in_freed_range(
+            0x1000_0000,
+            0x1000_0000,
+            0x1000_2000
+        ));
+    }
+
+    #[test]
+    fn a_title_address_outside_the_freed_pages_is_not_matched() {
+        assert!(!resource_in_freed_range(
+            0x0fff_ffff,
+            0x1000_0000,
+            0x1000_2000
+        ));
+        assert!(!resource_in_freed_range(
+            0x1000_2000,
+            0x1000_0000,
+            0x1000_2000
+        ));
+    }
+
+    #[test]
+    fn a_committed_resource_with_no_title_address_is_never_matched() {
+        assert!(!resource_in_freed_range(0, 0, u64::MAX));
+    }
+}
+
+/// Mark every registered resource whose title address fell in the pages the
+/// title just freed or replaced, and queue its host resource for release two
+/// submit boundaries later. The wrapper is a Box of ours, not title memory, so
+/// the title's pointer (if it still has one) stays valid: its `host` is cleared
+/// under the registry lock, and a later `Release` then only drops the Box.
+pub(crate) fn title_pages_replaced(start: u64, end: u64) {
+    if start >= end || !release_freed_enabled() {
+        return;
+    }
+    let victims: Vec<*mut ResourceObject> = {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry
+            .iter()
+            .filter_map(|&entry| {
+                let pointer = entry as *mut ResourceObject;
+                if pointer.is_null() {
+                    return None;
+                }
+                // SAFETY: the registry holds live resource objects.
+                let title_address = unsafe { (*pointer).title_address };
+                resource_in_freed_range(title_address, start, end).then_some(pointer)
+            })
+            .collect()
+    };
+    if victims.is_empty() {
+        return;
+    }
+    let mut queue = superseded_resources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for pointer in victims {
+        unregister_resource(pointer);
+        // SAFETY: the wrapper is live and now unregistered.
+        let (host, bytes) = unsafe { ((*pointer).host, (*pointer).host_bytes) };
+        if host.is_null() {
+            continue;
+        }
+        // SAFETY: clearing the host makes a later Release a no-op release.
+        unsafe { (*pointer).host = std::ptr::null_mut() };
+        queue.retired.push(SupersededResource {
+            host: host as usize,
+            bytes,
+            address: unsafe { (*pointer).title_address },
+            freed: true,
+        });
     }
 }
 

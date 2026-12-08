@@ -739,6 +739,10 @@ extern "system" fn xmem_free_default(address: *mut c_void, attributes: u64) {
         if let Some(reserved) = reserved {
             model_release(address as usize, reserved.size);
             crate::hle::region_cache::forget(address as u64);
+            crate::hle::d3d12_xs::title_pages_replaced(
+                address as u64,
+                (address as u64).saturating_add(reserved.size as u64),
+            );
         }
         // SAFETY: a whole reservation from `xmem_virtual_alloc`.
         unsafe { VirtualFree(address, 0, MEM_RELEASE) };
@@ -988,6 +992,10 @@ fn unmap_frames(address: u64, count: u32) -> Result<(), String> {
     }
     let _ = space().unmap(address, count as usize);
     crate::hle::region_cache::forget(address);
+    crate::hle::d3d12_xs::title_pages_replaced(
+        address,
+        address.saturating_add(u64::from(count).saturating_mul(PAGE as u64)),
+    );
     let view = MEMORY_MAPPED_VIEW_ADDRESS {
         Value: address as *mut c_void,
     };
@@ -1117,6 +1125,7 @@ pub(crate) fn copy_page_mappings(
                     ));
                 }
             }
+            crate::hle::d3d12_xs::title_pages_replaced(at, at.saturating_add(len));
             at = at
                 .checked_add(len)
                 .ok_or_else(|| format!("destination overflow at {at:#x}"))?;
@@ -1269,6 +1278,11 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void
     if !model_map(address as usize, &numbers) {
         return std::ptr::null_mut();
     }
+    // Mapping physical pages decommits whatever anonymous pages were there.
+    crate::hle::d3d12_xs::title_pages_replaced(
+        address as u64,
+        (address as u64).saturating_add(map_bytes as u64),
+    );
     note_mapping(
         "XMemMapPhysicalPages",
         address as u64,
