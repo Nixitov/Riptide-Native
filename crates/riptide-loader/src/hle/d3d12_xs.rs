@@ -6193,8 +6193,7 @@ fn mirror_bound_table(
                     let uploads = constant_uploads()
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    if let Some(upload) = uploads.buffers.values().find(|upload| upload.gpu == gpu)
-                    {
+                    if let Some(upload) = uploads.upload_by_gpu(gpu) {
                         let mut matrix = [0f32; 16];
                         if upload.host_bytes >= 416 {
                             // SAFETY: the persistent mapping covers host_bytes.
@@ -7840,33 +7839,181 @@ mod region_answers_tests {
 #[derive(Default)]
 struct ConstantUploadBook {
     cells: CellUploads,
-    buffers: std::collections::HashMap<usize, ConstantUpload>,
-    retired: Vec<ConstantUpload>,
-    /// Retired before the previous submit started; released at the next one.
-    aging: Vec<ConstantUpload>,
-    /// Mirrored uploads that lost every cell: kept because the title shadow can
-    /// name them again.
-    parked: Vec<ConstantUpload>,
+    uploads: std::collections::HashMap<usize, ConstantUpload>,
+    /// GPU-address index over `uploads`, kept current through every lifetime
+    /// change; a mirror adoption never scans.
+    index: UploadIndex,
     next_id: usize,
 }
 
-/// One submit boundary: returns what aged a full submit (to release now) and
-/// moves what was retired since the last boundary into the aging set.
-fn age_retired<T>(retired: &mut Vec<T>, aging: &mut Vec<T>) -> Vec<T> {
-    let release = std::mem::take(aging);
-    *aging = std::mem::take(retired);
-    release
+/// Where an upload sits in the book's lifetime.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadState {
+    Live,
+    Retired,
+    Aging,
+    Parked,
+}
+
+/// Index of uploads by GPU address and state. Every transition keeps the GPU
+/// map current, so a mirror's adoption is O(1) however many uploads are parked.
+#[derive(Debug, Default)]
+struct UploadIndex {
+    by_gpu: std::collections::HashMap<u64, usize>,
+    live: std::collections::HashSet<usize>,
+    retired: std::collections::HashSet<usize>,
+    aging: std::collections::HashSet<usize>,
+    parked: std::collections::HashSet<usize>,
+}
+
+impl UploadIndex {
+    /// Register a new live upload. Returns false when a *live* upload already
+    /// named this GPU address (a bug: two live buffers cannot share an address).
+    /// A non-live entry at the address is stale and is replaced.
+    fn insert_live(&mut self, id: usize, gpu: u64) -> bool {
+        if let Some(old) = self.by_gpu.insert(gpu, id) {
+            if self.live.contains(&old) {
+                // Restore the old owner; the rejected upload stays unregistered.
+                self.by_gpu.insert(gpu, old);
+                return false;
+            }
+            self.clear_state(old);
+        }
+        self.live.insert(id);
+        true
+    }
+
+    fn retire(&mut self, id: usize) {
+        if self.live.remove(&id) {
+            self.retired.insert(id);
+        }
+    }
+
+    /// One submit boundary: retired becomes aging, aging becomes parked.
+    fn age(&mut self) {
+        let aged = std::mem::take(&mut self.aging);
+        self.parked.extend(aged);
+        self.aging = std::mem::take(&mut self.retired);
+    }
+
+    /// Make the upload at `gpu` live again, from any non-live state.
+    fn revive(&mut self, gpu: u64) -> Option<usize> {
+        let id = self.by_gpu.get(&gpu).copied()?;
+        if self.live.contains(&id) {
+            return Some(id);
+        }
+        self.clear_state(id);
+        self.live.insert(id);
+        Some(id)
+    }
+
+    fn clear_state(&mut self, id: usize) {
+        self.live.remove(&id);
+        self.retired.remove(&id);
+        self.aging.remove(&id);
+        self.parked.remove(&id);
+    }
+
+    fn id_by_gpu(&self, gpu: u64) -> Option<usize> {
+        self.by_gpu.get(&gpu).copied()
+    }
+
+    #[cfg(test)]
+    fn state(&self, id: usize) -> Option<UploadState> {
+        if self.live.contains(&id) {
+            Some(UploadState::Live)
+        } else if self.retired.contains(&id) {
+            Some(UploadState::Retired)
+        } else if self.aging.contains(&id) {
+            Some(UploadState::Aging)
+        } else if self.parked.contains(&id) {
+            Some(UploadState::Parked)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod upload_index_tests {
+    use super::*;
+
+    const GPU: u64 = 0x5678_0000;
+
+    #[test]
+    fn an_inserted_upload_is_live_and_found_by_gpu() {
+        let mut index = UploadIndex::default();
+        assert!(index.insert_live(1, GPU));
+        assert_eq!(index.id_by_gpu(GPU), Some(1));
+        assert_eq!(index.state(1), Some(UploadState::Live));
+    }
+
+    #[test]
+    fn a_retired_upload_stays_findable_until_it_is_parked() {
+        let mut index = UploadIndex::default();
+        index.insert_live(1, GPU);
+        index.retire(1);
+        assert_eq!(index.state(1), Some(UploadState::Retired));
+        assert_eq!(index.id_by_gpu(GPU), Some(1));
+        index.age();
+        assert_eq!(index.state(1), Some(UploadState::Aging));
+        index.age();
+        assert_eq!(index.state(1), Some(UploadState::Parked));
+        assert_eq!(index.id_by_gpu(GPU), Some(1));
+    }
+
+    #[test]
+    fn a_parked_upload_revives_to_live_and_leaves_its_old_state() {
+        let mut index = UploadIndex::default();
+        index.insert_live(1, GPU);
+        index.retire(1);
+        index.age();
+        index.age();
+        assert_eq!(index.revive(GPU), Some(1));
+        assert_eq!(index.state(1), Some(UploadState::Live));
+        assert!(!index.aging.contains(&1));
+        assert!(!index.parked.contains(&1));
+        // Reviving a live upload is a no-op with the same id.
+        assert_eq!(index.revive(GPU), Some(1));
+    }
+
+    #[test]
+    fn a_second_live_upload_at_the_same_gpu_is_rejected() {
+        let mut index = UploadIndex::default();
+        assert!(index.insert_live(1, GPU));
+        assert!(!index.insert_live(2, GPU));
+        assert_eq!(index.id_by_gpu(GPU), Some(1));
+        assert_eq!(index.state(2), None);
+    }
+
+    #[test]
+    fn a_new_live_upload_replaces_a_stale_entry_at_the_same_gpu() {
+        let mut index = UploadIndex::default();
+        index.insert_live(1, GPU);
+        index.retire(1);
+        index.age();
+        index.age();
+        assert!(index.insert_live(2, GPU));
+        assert_eq!(index.id_by_gpu(GPU), Some(2));
+        assert_eq!(index.state(1), None);
+        assert_eq!(index.state(2), Some(UploadState::Live));
+    }
 }
 
 impl ConstantUploadBook {
     fn find_cell(&self, cell: u64) -> Option<&ConstantUpload> {
-        self.buffers.get(&self.cells.get(cell)?)
+        self.uploads.get(&self.cells.get(cell)?)
     }
 
     fn write_cell(&mut self, cell: u64, upload: ConstantUpload) {
         let id = self.next_id;
         self.next_id += 1;
-        self.buffers.insert(id, upload);
+        let gpu = upload.gpu;
+        self.uploads.insert(id, upload);
+        let clean = self.index.insert_live(id, gpu);
+        // Two live uploads must never share a GPU address.
+        debug_assert!(clean, "two live constant uploads at gpu {gpu:#x}");
         self.cells.write(cell, id);
         self.collect_retired();
     }
@@ -7888,35 +8035,17 @@ impl ConstantUploadBook {
 
     fn collect_retired(&mut self) {
         for id in self.cells.take_retired() {
-            if let Some(upload) = self.buffers.remove(&id) {
-                self.retired.push(upload);
-            }
+            self.index.retire(id);
         }
     }
 
     fn upload_id_by_gpu(&self, gpu: u64) -> Option<usize> {
-        self.buffers
-            .iter()
-            .find(|(_, upload)| upload.gpu == gpu)
-            .map(|(id, _)| *id)
+        self.index.id_by_gpu(gpu)
     }
 
-    /// Revive an upload the mirror still names after it was retired: the
-    /// mirrored host cell makes it reachable again, so it must be refreshed and
-    /// kept alive like any other live upload.
-    fn revive_gpu(&mut self, gpu: u64) -> Option<usize> {
-        let upload = if let Some(index) = self.retired.iter().position(|upload| upload.gpu == gpu) {
-            self.retired.remove(index)
-        } else if let Some(index) = self.aging.iter().position(|upload| upload.gpu == gpu) {
-            self.aging.remove(index)
-        } else {
-            let index = self.parked.iter().position(|upload| upload.gpu == gpu)?;
-            self.parked.remove(index)
-        };
-        let id = self.next_id;
-        self.next_id += 1;
-        self.buffers.insert(id, upload);
-        Some(id)
+    /// The upload at a GPU address, in any state.
+    fn upload_by_gpu(&self, gpu: u64) -> Option<&ConstantUpload> {
+        self.uploads.get(&self.index.id_by_gpu(gpu)?)
     }
 
     /// A host cell refreshed from the title shadow names whatever upload the
@@ -7925,7 +8054,7 @@ impl ConstantUploadBook {
     fn adopt_mirrored(&mut self, mirrored: &[(u64, u64)]) {
         for &(_, gpu) in mirrored {
             if gpu != 0 && self.upload_id_by_gpu(gpu).is_none() {
-                let _ = self.revive_gpu(gpu);
+                let _ = self.index.revive(gpu);
             }
         }
         let ids: std::collections::HashMap<u64, usize> = mirrored
@@ -7946,9 +8075,7 @@ impl ConstantUploadBook {
     /// copy it back into a host cell; the retired bookkeeping cannot tell when
     /// the title stops holding it, so freeing one risks the GPU reading it.
     fn release_retired(&mut self) {
-        for upload in age_retired(&mut self.retired, &mut self.aging) {
-            self.parked.push(upload);
-        }
+        self.index.age();
     }
 }
 
@@ -8131,19 +8258,6 @@ mod mirror_uploads_tests {
 #[cfg(test)]
 mod cell_uploads_tests {
     use super::*;
-
-    #[test]
-    fn a_retired_upload_is_released_one_submit_after_it_was_retired() {
-        let mut retired = vec![1, 2];
-        let mut aging = Vec::new();
-        // Submit N+1 starts: lists recorded while 1 and 2 were retired run now.
-        assert!(age_retired(&mut retired, &mut aging).is_empty());
-        retired.push(3);
-        // Submit N+2 starts: N+1 waited its fence, so 1 and 2 are free.
-        assert_eq!(age_retired(&mut retired, &mut aging), vec![1, 2]);
-        assert_eq!(age_retired(&mut retired, &mut aging), vec![3]);
-        assert!(age_retired(&mut retired, &mut aging).is_empty());
-    }
 
     const CELL_A: u64 = 0x1000;
     const CELL_B: u64 = 0x1020;
@@ -8385,14 +8499,18 @@ fn refresh_constant_uploads() {
     // A buffer with no cell was retired before this submit: nothing recorded
     // names it, and the previous submit already waited on its fence.
     book.release_retired();
-    crate::hle::cpu_profile::note_live_uploads(book.buffers.len() as u64);
+    crate::hle::cpu_profile::note_live_uploads(book.index.live.len() as u64);
     let log = std::env::var_os("RIPTIDE_CBV_SUBMIT").is_some();
     let scale = std::env::var_os("RIPTIDE_SCENE_SCALE").is_some();
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     // One region answer per pass: uploads that share a committed region share
     // its query. The answer is used on this thread immediately.
     let mut regions = RegionAnswers::default();
-    for upload in book.buffers.values() {
+    for id in book.index.live.iter() {
+        // SAFETY: the index only holds ids whose upload is in `uploads`.
+        let Some(upload) = book.uploads.get(id) else {
+            continue;
+        };
         crate::hle::cpu_profile::note_refresh_upload();
         refresh_constant_upload(upload, &mut regions);
         if scale && upload.size == 1536 {
@@ -17115,7 +17233,7 @@ fn resolve_tint_descriptor(this: *mut ListObject, native: &crate::hle::native_bi
         let uploads = constant_uploads()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        match uploads.buffers.values().find(|upload| upload.gpu == gpu) {
+        match uploads.upload_by_gpu(gpu) {
             Some(upload) => {
                 let len = usize::try_from(upload.host_bytes.min(64)).unwrap_or(0);
                 let mut bytes = vec![0u8; len];
@@ -17391,9 +17509,7 @@ fn resolve_scene(
         let upload_text = constant_uploads()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .buffers
-            .values()
-            .find(|upload| upload.gpu == gpu)
+            .upload_by_gpu(gpu)
             .map(|upload| {
                 let full = usize::try_from(upload.host_bytes).unwrap_or(0);
                 let mut all = vec![0u8; full];
@@ -17845,7 +17961,7 @@ fn maybe_draw_check(
                 let uploads = constant_uploads()
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                if let Some(upload) = uploads.buffers.values().find(|upload| upload.gpu == gpu)
+                if let Some(upload) = uploads.upload_by_gpu(gpu)
                     && upload.host_bytes >= 416
                 {
                     // SAFETY: the persistent mapping covers host_bytes.
