@@ -335,6 +335,56 @@ pub fn raise_timer_resolution() {
 
 /// Copy everything from `reader` to `writer` until the reader ends, writing
 /// each read in full. The stderr pump's body, kept apart to be testable.
+/// `RIPTIDE_MEMORY_FLOOR_MB` (default 2048, `0` off): the free physical memory
+/// below which the process ends itself. Run story-9 reached 99 % load with
+/// 311 MB free before the title's creates failed; a machine that low starts
+/// thrashing, and the user's desktop goes with it.
+fn memory_floor_bytes(setting: Option<&str>) -> u64 {
+    const DEFAULT_MB: u64 = 2048;
+    let mb = setting
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MB);
+    mb.saturating_mul(1024 * 1024)
+}
+
+fn memory_guard_trips(available: u64, floor: u64) -> bool {
+    floor != 0 && available < floor
+}
+
+/// Poll free physical memory once a second; below the floor, log and end the
+/// process (after giving the stderr pump time to reach the disk).
+pub fn spawn_memory_guard() {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let floor = memory_floor_bytes(std::env::var("RIPTIDE_MEMORY_FLOOR_MB").ok().as_deref());
+    if floor == 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("riptide-memory-guard".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                // SAFETY: a zeroed MEMORYSTATUSEX with its length set.
+                let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+                status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+                // SAFETY: a valid out structure.
+                if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+                    continue;
+                }
+                if memory_guard_trips(status.ullAvailPhys, floor) {
+                    eprintln!(
+                        "MEMORY-GUARD available={} MB floor={} MB load={} %: ending the process before the machine thrashes (RIPTIDE_MEMORY_FLOOR_MB=0 turns this off)",
+                        status.ullAvailPhys >> 20,
+                        floor >> 20,
+                        status.dwMemoryLoad
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(750));
+                    std::process::exit(71);
+                }
+            }
+        });
+}
+
 /// Whether the pump should push the log to disk after a read of `read` bytes
 /// into a `capacity`-byte buffer, `since` the last sync. A GPU hang can take
 /// the whole machine down (run story-7: four firmware resets, then a frozen
@@ -458,6 +508,19 @@ mod tests {
         let mut output = Vec::new();
         pump_bytes(input.as_slice(), &mut output, |_| {});
         assert_eq!(output, input);
+    }
+
+    #[test]
+    fn the_memory_guard_trips_below_its_floor_and_can_be_switched_off() {
+        const MB: u64 = 1024 * 1024;
+        assert_eq!(memory_floor_bytes(None), 2048 * MB);
+        assert_eq!(memory_floor_bytes(Some("512")), 512 * MB);
+        assert_eq!(memory_floor_bytes(Some("0")), 0);
+        assert_eq!(memory_floor_bytes(Some("junk")), 2048 * MB);
+        // Run story-9: 311 MB free at 99 % load.
+        assert!(memory_guard_trips(311 * MB, 2048 * MB));
+        assert!(!memory_guard_trips(4096 * MB, 2048 * MB));
+        assert!(!memory_guard_trips(0, 0));
     }
 
     #[test]

@@ -6004,6 +6004,7 @@ mod windows_impl {
     fn run(exe: &Path, cache: &Path, no_entry: bool, runner_hash: Option<String>) -> Result<()> {
         riptide_loader::boot::offload_stderr();
         spawn_watchdog();
+        riptide_loader::boot::spawn_memory_guard();
         riptide_loader::boot::raise_timer_resolution();
         spawn_stack_sampler();
         std::fs::create_dir_all(cache).with_context(|| format!("creating {}", cache.display()))?;
