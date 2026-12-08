@@ -32,6 +32,7 @@ pub mod shader;
 pub mod speech;
 pub mod storage;
 mod text;
+pub(crate) mod title_map;
 pub mod winhttp;
 pub mod xapu;
 pub mod xasync;

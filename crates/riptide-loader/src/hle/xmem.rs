@@ -563,6 +563,9 @@ extern "system" fn xmem_virtual_alloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // Reserve/commit/release changes the title's page table: no refresh pass
+    // may be copying from it while this runs.
+    let _title_map = crate::hle::title_map::title_map().write();
     let trace = trace_xmem();
     let caller = crate::thunks::caller();
     if trace {
@@ -722,6 +725,8 @@ extern "system" fn xmem_free_default(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
     }
+    // A release removes title pages; wait for any copy that holds them.
+    let _title_map = crate::hle::title_map::title_map().write();
     crate::hle::region_cache::bump();
     if attributes & (1 << 33) != 0 {
         let reserved = reservations().remove(&(address as usize));
@@ -782,6 +787,8 @@ extern "system" fn xmem_alloc(size: usize, attributes: u64) -> *mut c_void {
 extern "system" fn xmem_free(address: *mut c_void, attributes: u64) {
     crate::hle::region_cache::bump();
     if let Some((_, free)) = hooks() {
+        // The title's own free routine removes pages; hold the write guard.
+        let _title_map = crate::hle::title_map::title_map().write();
         // SAFETY: the title's own routine of this type.
         let free: extern "system" fn(*mut c_void, u64) = unsafe { std::mem::transmute(*free) };
         free(address, attributes);
@@ -1014,6 +1021,8 @@ pub(crate) fn copy_page_mappings(
     if count == 0 {
         return Ok(());
     }
+    // Kind 2 unmaps title pages; kind 0/1 replace their backing.
+    let _title_map = crate::hle::title_map::title_map().write();
     if batches.is_null() {
         return Err("null batch array".to_owned());
     }
@@ -1283,6 +1292,8 @@ pub struct PlacementShadow {
 }
 
 pub fn commit_range(address: u64, size: u64) -> PlacementShadow {
+    // Committing/replacing title pages must not race a copy from them.
+    let _title_map = crate::hle::title_map::title_map().write();
     fn host_mbi(address: usize) -> Option<MEMORY_BASIC_INFORMATION> {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out structure and its size.
@@ -1456,6 +1467,8 @@ pub fn inside_placement(address: u64, size: u64) -> Option<(u64, u64)> {
 /// (`MEM_RESERVE`, `PAGE_NOACCESS`); an already allocated region is named as a
 /// collision and left alone (the caller must not widen the shadow over it).
 pub fn reserve_placement(address: u64, size: u64) -> PlacementReserve {
+    // Reserving commits or replaces title pages for a placement.
+    let _title_map = crate::hle::title_map::title_map().write();
     let mut result = PlacementReserve::default();
     if address == 0 || size == 0 || address >= MAX_ADDRESS {
         result.collision = Some(format!(
@@ -1536,6 +1549,7 @@ extern "system" fn xmem_map_physical_pages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    let _title_map = crate::hle::title_map::title_map().write();
     map_pages(address, n, pages)
 }
 
@@ -1547,6 +1561,8 @@ extern "system" fn xmem_map_physical_pages_scatter(
     if addresses.is_null() {
         return 0;
     }
+    // Page mappings replace or remove title pages.
+    let _title_map = crate::hle::title_map::title_map().write();
     let probe = std::env::var_os("RIPTIDE_XMEM_SCATTER_PROBE").is_some();
     if probe {
         for index in 0..n.min(8) {

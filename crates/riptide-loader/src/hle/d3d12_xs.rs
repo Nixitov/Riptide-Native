@@ -5679,6 +5679,9 @@ static DESC_TABLE_CELLS_LOGGED: AtomicU64 = AtomicU64::new(0);
 /// GPU VA), so the cell is copied verbatim; the title cell is kept. This is
 /// not a per-draw copy and does not back the logical shadow.
 fn mirror_table_range(record: HeapRecord, offset: u64, count: u64) -> (u64, Vec<u64>) {
+    // The check (desc_readable) and the copies below must see the same page
+    // state; a title free on another thread waits for this guard.
+    let _title_map = crate::hle::title_map::title_map().read();
     let mut mirrored = 0;
     let mut skipped = Vec::new();
     // Host cells this pass refreshed from the shadow, and the upload GPU each
@@ -8360,6 +8363,7 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
             && upload.size == size
         {
             drop(book);
+            let _title_map = crate::hle::title_map::title_map().read();
             let mut regions = RegionAnswers::default();
             return refresh_constant_upload(&upload, &mut regions).then_some(upload.gpu);
         }
@@ -8455,6 +8459,7 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
         gpu,
     };
     let mut regions = RegionAnswers::default();
+    let _title_map = crate::hle::title_map::title_map().read();
     if !refresh_constant_upload(&upload, &mut regions) {
         // SAFETY: the resource we just created and mapped.
         unsafe { host_release(resource) };
@@ -8493,6 +8498,10 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
 fn refresh_constant_uploads() {
     let _site = crate::hle::cpu_profile::SiteGuard::enter(crate::hle::cpu_profile::Site::Refresh);
     let _profile = crate::hle::cpu_profile::Timer::new(&crate::hle::cpu_profile::REFRESH_NS);
+    // The whole pass checks each title range and then copies it. A free or
+    // decommit on another thread must wait for the pass to end: RegionAnswers
+    // is only sound while no title page changes under it.
+    let _title_map = crate::hle::title_map::title_map().read();
     let mut book = constant_uploads()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
