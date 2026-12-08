@@ -10426,6 +10426,36 @@ static SUBMITS: AtomicU64 = AtomicU64::new(0);
 /// `RIPTIDE_SUBMIT_WAIT_SECS` overrides the default of five seconds: a frame
 /// that translates shaders can exceed it, and the title then removes the device
 /// over a slow frame rather than a hang.
+/// `RIPTIDE_HANG_KILL` (on unless `0`): end the process at the first removed
+/// device or timed-out submit. Run story-7: the GPU hung, the driver reset its
+/// firmware four times in eight seconds while the title kept submitting, and
+/// the whole machine froze until a hard reset. A dead process lets the driver
+/// recover; a live one feeding it more work did not.
+fn hang_kill_enabled(setting: Option<&str>) -> bool {
+    setting.is_none_or(|value| value.trim() != "0")
+}
+
+/// Log, give the stderr pump time to push the log to disk, then terminate.
+fn kill_on_gpu_hang(reason: &str) {
+    if !hang_kill_enabled(std::env::var("RIPTIDE_HANG_KILL").ok().as_deref()) {
+        return;
+    }
+    eprintln!(
+        "HANG-KILL reason={reason} frame={} presents={} (RIPTIDE_HANG_KILL=0 keeps the process alive)",
+        frame_count(),
+        PRESENTS.load(Ordering::Relaxed)
+    );
+    std::thread::sleep(Duration::from_millis(750));
+    // SAFETY: terminating our own process; no destructor touches the removed
+    // device on the way out.
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            0xDEAD,
+        )
+    };
+}
+
 fn submit_wait_secs() -> u64 {
     std::env::var("RIPTIDE_SUBMIT_WAIT_SECS")
         .ok()
@@ -10489,15 +10519,18 @@ fn wait_for_submit(
     // the check and reported a removed device as a completed submit.
     if completed == u64::MAX {
         dump_gpu_stall(device, completed, value, "removed");
+        kill_on_gpu_hang("device removed at submit");
         return Err("submit wait: device removed".to_owned());
     }
     while completed < value {
         if completed == u64::MAX {
             dump_gpu_stall(device, completed, value, "removed");
+            kill_on_gpu_hang("device removed during submit wait");
             return Err("submit wait: device removed".to_owned());
         }
         if Instant::now() >= deadline {
             dump_gpu_stall(device, completed, value, "timeout");
+            kill_on_gpu_hang("submit wait timed out");
             return Err(format!("submit wait timed out at {completed} < {value}"));
         }
         std::thread::sleep(Duration::from_micros(200));
@@ -32583,6 +32616,14 @@ mod tests {
         words[7] = stride;
         words[8] = flags;
         words
+    }
+
+    #[test]
+    fn a_gpu_hang_ends_the_process_unless_switched_off() {
+        assert!(hang_kill_enabled(None));
+        assert!(hang_kill_enabled(Some("1")));
+        assert!(!hang_kill_enabled(Some("0")));
+        assert!(!hang_kill_enabled(Some(" 0 ")));
     }
 
     #[test]

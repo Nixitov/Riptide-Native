@@ -335,8 +335,22 @@ pub fn raise_timer_resolution() {
 
 /// Copy everything from `reader` to `writer` until the reader ends, writing
 /// each read in full. The stderr pump's body, kept apart to be testable.
-fn pump_bytes(mut reader: impl std::io::Read, mut writer: impl std::io::Write) {
+/// Whether the pump should push the log to disk after a read of `read` bytes
+/// into a `capacity`-byte buffer, `since` the last sync. A GPU hang can take
+/// the whole machine down (run story-7: four firmware resets, then a frozen
+/// desktop and an empty log), so a drained pipe syncs at once and a burst
+/// syncs at most every 250 ms.
+fn stderr_sync_due(read: usize, capacity: usize, since: std::time::Duration) -> bool {
+    read < capacity || since >= std::time::Duration::from_millis(250)
+}
+
+fn pump_bytes<W: std::io::Write>(
+    mut reader: impl std::io::Read,
+    mut writer: W,
+    mut sync: impl FnMut(&mut W),
+) {
     let mut buffer = vec![0u8; 1 << 16];
+    let mut last_sync = std::time::Instant::now();
     loop {
         match reader.read(&mut buffer) {
             Ok(0) | Err(_) => break,
@@ -350,10 +364,15 @@ fn pump_bytes(mut reader: impl std::io::Read, mut writer: impl std::io::Write) {
                 if written.is_err() {
                     break;
                 }
+                if stderr_sync_due(count, buffer.len(), last_sync.elapsed()) {
+                    sync(&mut writer);
+                    last_sync = std::time::Instant::now();
+                }
             }
         }
     }
     let _ = writer.flush();
+    sync(&mut writer);
 }
 
 /// Take stderr off the title's threads.
@@ -413,7 +432,11 @@ pub fn offload_stderr() {
     };
     if std::thread::Builder::new()
         .name("riptide-stderr".into())
-        .spawn(move || pump_bytes(reader, writer))
+        .spawn(move || {
+            pump_bytes(reader, writer, |file: &mut std::fs::File| {
+                let _ = file.sync_data();
+            })
+        })
         .is_err()
     {
         return;
@@ -433,8 +456,29 @@ mod tests {
     fn the_stderr_pump_copies_every_byte_in_order() {
         let input: Vec<u8> = (0..200_000u32).map(|value| (value % 251) as u8).collect();
         let mut output = Vec::new();
-        pump_bytes(input.as_slice(), &mut output);
+        pump_bytes(input.as_slice(), &mut output, |_| {});
         assert_eq!(output, input);
+    }
+
+    #[test]
+    fn the_stderr_pump_syncs_when_it_catches_up_or_every_quarter_second() {
+        use std::time::Duration;
+        // A short read means the pipe is drained: the title went quiet (or
+        // hung), so what was written must reach the disk now.
+        assert!(stderr_sync_due(100, 65536, Duration::ZERO));
+        // A full read during a burst syncs at most every 250 ms.
+        assert!(!stderr_sync_due(65536, 65536, Duration::from_millis(249)));
+        assert!(stderr_sync_due(65536, 65536, Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn the_stderr_pump_syncs_after_a_short_read() {
+        let input = vec![7u8; 1000];
+        let mut output = Vec::new();
+        let mut syncs = 0;
+        pump_bytes(input.as_slice(), &mut output, |_| syncs += 1);
+        assert_eq!(output, input);
+        assert!(syncs >= 1);
     }
 
     #[test]
