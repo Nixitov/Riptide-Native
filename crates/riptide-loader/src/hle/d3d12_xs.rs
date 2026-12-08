@@ -1637,7 +1637,16 @@ extern "system" fn create_committed_resource(
     };
     // SAFETY: a host resource.
     let gpu_address = unsafe { gpu(host_resource) };
-    finish_resource(this, 0, requested, host_resource, gpu_address, 0, out)
+    finish_resource(
+        this,
+        0,
+        requested,
+        host_resource,
+        gpu_address,
+        0,
+        out,
+        false,
+    )
 }
 
 /// Console slot 39: `CreateQueryHeap`. The console passes the PC
@@ -8545,6 +8554,7 @@ fn refresh_constant_uploads() {
     // A buffer with no cell was retired before this submit: nothing recorded
     // names it, and the previous submit already waited on its fence.
     book.release_retired();
+    release_superseded_resources();
     let (parked, parked_bytes) = book.parked();
     crate::hle::cpu_profile::note_live_uploads(book.index.live.len() as u64);
     crate::hle::cpu_profile::note_upload_memory(parked, parked_bytes);
@@ -10161,6 +10171,7 @@ fn create_placed_view_impl(
                     std::ptr::null(),
                     &mut created,
                     "placed-view/record",
+                    true,
                 )
             } else {
                 create_placed_resource_impl(
@@ -10172,6 +10183,7 @@ fn create_placed_view_impl(
                     std::ptr::null(),
                     &mut created,
                     false,
+                    true,
                 )
             };
             if hr < 0 || created.is_null() {
@@ -10181,6 +10193,9 @@ fn create_placed_view_impl(
                 );
                 return E_INVALIDARG as u32 as u64;
             }
+            // The new resource supersedes any loader-owned one at this
+            // address; title-owned resources are never touched.
+            supersede_loader_resources(address, created.cast::<ResourceObject>());
             let placed_gpu = unsafe {
                 host_method::<HostResourceGpuAddress>(
                     created,
@@ -23626,6 +23641,9 @@ struct ResourceObject {
     gpu_address: u64,
     /// Host allocation size, for the live-bytes gauge.
     host_bytes: u64,
+    /// Created by the loader for a placed-view record and never handed to the
+    /// title; only such wrappers may be superseded and released.
+    loader_owned: bool,
 }
 
 const _: () = assert!(std::mem::offset_of!(ResourceObject, desc) == 0x10);
@@ -24963,6 +24981,134 @@ fn unregister_resource(pointer: *mut ResourceObject) {
         .retain(|&entry| entry != pointer as usize);
 }
 
+/// `RIPTIDE_RELEASE_SUPERSEDED=1`: release loader-owned on-demand resources a
+/// newer resource at the same address replaces.
+fn release_superseded_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("RIPTIDE_RELEASE_SUPERSEDED").is_some_and(|value| value == "1")
+    })
+}
+
+/// A host resource of an unregistered loader-owned wrapper, waiting for the
+/// two submit boundaries that can still name it through descriptor copies.
+struct SupersededResource {
+    host: usize,
+    bytes: u64,
+    address: u64,
+}
+
+#[derive(Default)]
+struct SupersededQueue {
+    retired: Vec<SupersededResource>,
+    /// Retired before the previous submit started; released at the next one.
+    aging: Vec<SupersededResource>,
+}
+
+/// One submit boundary: returns what aged a full submit, moves what was
+/// retired since the last boundary into the aging set.
+fn age_superseded<T>(retired: &mut Vec<T>, aging: &mut Vec<T>) -> Vec<T> {
+    let release = std::mem::take(aging);
+    *aging = std::mem::take(retired);
+    release
+}
+
+#[cfg(test)]
+mod age_superseded_tests {
+    use super::*;
+
+    #[test]
+    fn a_superseded_resource_is_released_two_submit_boundaries_later() {
+        let mut retired = vec![1, 2];
+        let mut aging = Vec::new();
+        // Submit N+1 starts: lists recorded while 1 and 2 were retired run now.
+        assert!(age_superseded(&mut retired, &mut aging).is_empty());
+        retired.push(3);
+        // Submit N+2 starts: N+1 waited its fence, so 1 and 2 are free.
+        assert_eq!(age_superseded(&mut retired, &mut aging), vec![1, 2]);
+        assert_eq!(age_superseded(&mut retired, &mut aging), vec![3]);
+        assert!(age_superseded(&mut retired, &mut aging).is_empty());
+    }
+}
+
+static SUPERSEDED_RESOURCES: OnceLock<Mutex<SupersededQueue>> = OnceLock::new();
+
+fn superseded_resources() -> &'static Mutex<SupersededQueue> {
+    SUPERSEDED_RESOURCES.get_or_init(|| Mutex::new(SupersededQueue::default()))
+}
+
+/// Unregister every loader-owned resource at `address` that `keep` replaces, so
+/// nothing new resolves to it, and queue its host resource for release two
+/// submit boundaries later. Title-owned resources are never touched.
+fn supersede_loader_resources(address: u64, keep: *mut ResourceObject) {
+    if !release_superseded_enabled() {
+        return;
+    }
+    let victims: Vec<*mut ResourceObject> = {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry
+            .iter()
+            .filter_map(|&entry| {
+                let pointer = entry as *mut ResourceObject;
+                if pointer.is_null() || std::ptr::eq(pointer, keep) {
+                    return None;
+                }
+                // SAFETY: the registry holds live resource objects.
+                let (owned, title_address) =
+                    unsafe { ((*pointer).loader_owned, (*pointer).title_address) };
+                supersede_candidate(owned, title_address, address).then_some(pointer)
+            })
+            .collect()
+    };
+    if victims.is_empty() {
+        return;
+    }
+    let mut queue = superseded_resources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for pointer in victims {
+        unregister_resource(pointer);
+        // SAFETY: the wrapper is live and now unregistered.
+        let (host, bytes) = unsafe { ((*pointer).host, (*pointer).host_bytes) };
+        if host.is_null() {
+            continue;
+        }
+        // SAFETY: clear the host pointer so nothing can release it twice. The
+        // wrapper itself stays allocated: a diagnostic may still name it.
+        unsafe { (*pointer).host = std::ptr::null_mut() };
+        queue.retired.push(SupersededResource {
+            host: host as usize,
+            bytes,
+            address,
+        });
+    }
+}
+
+/// Release what has been superseded for two submit boundaries. Called at a
+/// submit start, so the submit that could still name it has had its fence wait.
+fn release_superseded_resources() {
+    let mut queue = superseded_resources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let SupersededQueue { retired, aging } = &mut *queue;
+    for item in age_superseded(retired, aging) {
+        // SAFETY: the host resource of an unregistered loader-owned wrapper;
+        // both submit boundaries that could name it have passed.
+        unsafe { host_release(item.host as *mut c_void) };
+        crate::hle::cpu_profile::note_host_resource_released(item.bytes);
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_multiple_of(1024) {
+            eprintln!(
+                "D3D12-RESOURCE superseded-release n={n} va={:#x} bytes={}",
+                item.address, item.bytes
+            );
+        }
+    }
+}
+
 /// `RIPTIDE_RESOURCE_WATCH=1` arms the per-resource CPU-touch watch.
 fn resource_watch_requested(setting: Option<&str>) -> bool {
     setting.is_some_and(|value| value.trim() == "1")
@@ -25162,6 +25308,50 @@ fn existing_placement(
         }
     }
     None
+}
+
+/// Whether a registered resource at `title_address` may be superseded by a new
+/// on-demand resource at `address`: only a loader-owned wrapper (the title
+/// never received it) at the same non-zero address.
+fn supersede_candidate(loader_owned: bool, title_address: u64, address: u64) -> bool {
+    loader_owned && address != 0 && title_address == address
+}
+
+#[cfg(test)]
+mod supersede_candidate_tests {
+    use super::*;
+
+    #[test]
+    fn a_loader_owned_resource_at_the_same_address_is_superseded() {
+        assert!(supersede_candidate(
+            true,
+            0x000b_4380_0000,
+            0x000b_4380_0000
+        ));
+    }
+
+    #[test]
+    fn a_title_owned_resource_is_never_superseded() {
+        assert!(!supersede_candidate(
+            false,
+            0x000b_4380_0000,
+            0x000b_4380_0000
+        ));
+    }
+
+    #[test]
+    fn a_resource_at_another_address_is_not_superseded() {
+        assert!(!supersede_candidate(
+            true,
+            0x000b_4380_0000,
+            0x000b_4480_0000
+        ));
+    }
+
+    #[test]
+    fn the_zero_address_is_never_superseded() {
+        assert!(!supersede_candidate(true, 0, 0));
+    }
 }
 
 /// The resource a placed view names: the newest registration at `address`
@@ -26742,6 +26932,7 @@ fn finish_resource(
     gpu_address: u64,
     host_bytes: u64,
     out: *mut *mut c_void,
+    loader_owned: bool,
 ) -> i32 {
     let twin = create_depth_twin(this, &requested);
     let resource = Box::new(ResourceObject {
@@ -26754,6 +26945,7 @@ fn finish_resource(
         title_address: address,
         gpu_address,
         host_bytes,
+        loader_owned,
     });
     let pointer = Box::into_raw(resource);
     if let Some(twin) = twin {
@@ -26818,6 +27010,7 @@ fn create_gpu_local_resource(
     clear: *const c_void,
     out: *mut *mut c_void,
     class_label: &'static str,
+    loader_owned: bool,
 ) -> i32 {
     // SAFETY: checked non-null; the device lives for the call.
     let device = unsafe { &*this };
@@ -26980,6 +27173,7 @@ fn create_gpu_local_resource(
         gpu_address,
         info.size,
         out,
+        loader_owned,
     )
 }
 
@@ -27165,7 +27359,16 @@ extern "system" fn create_committed_resource3(
     // The title receives a console resource object, not the raw host pointer:
     // its later view calls pass this pointer to our device, which reads the
     // wrapper's `host` field. A committed resource has no title address.
-    finish_resource(this, 0, requested, host_resource, gpu_address, 0, out)
+    finish_resource(
+        this,
+        0,
+        requested,
+        host_resource,
+        gpu_address,
+        0,
+        out,
+        false,
+    )
 }
 
 /// Diagnostic only: `RIPTIDE_POOL_END_PROBE=1` adds a per-placement log and the
@@ -27224,6 +27427,7 @@ fn create_placed_resource_impl(
     _iid: *const [u8; 16],
     out: *mut *mut c_void,
     require_pool: bool,
+    loader_owned: bool,
 ) -> i32 {
     if this.is_null() || desc.is_null() || out.is_null() {
         return E_INVALIDARG;
@@ -27367,6 +27571,7 @@ fn create_placed_resource_impl(
             } else {
                 "ReadOccasionally/on-demand"
             },
+            loader_owned,
         );
     }
     if class != ResourceClass::ReadOccasionally {
@@ -27572,6 +27777,7 @@ fn create_placed_resource_impl(
         title_address: address,
         gpu_address,
         host_bytes: info.size,
+        loader_owned,
     });
     let pointer = Box::into_raw(resource);
     if let Some(twin) = twin {
@@ -27610,7 +27816,7 @@ extern "system" fn create_placed_resource_x(
     _iid: *const [u8; 16],
     out: *mut *mut c_void,
 ) -> i32 {
-    create_placed_resource_impl(this, address, desc, layout, clear, _iid, out, true)
+    create_placed_resource_impl(this, address, desc, layout, clear, _iid, out, true, false)
 }
 
 // ---- console frame pacing -------------------------------------------------
@@ -33862,6 +34068,7 @@ mod tests {
             title_address: 0,
             gpu_address: 0,
             host_bytes: 0,
+            loader_owned: false,
         };
         let result = create_unordered_access_view(
             &mut device,
@@ -34850,6 +35057,7 @@ mod tests {
                 title_address,
                 gpu_address: 0,
                 host_bytes: 0,
+                loader_owned: false,
             }
         }
 
@@ -34883,6 +35091,7 @@ mod tests {
             title_address: 0xd1ee_10000,
             gpu_address: 0x377c_cf000,
             host_bytes: 0,
+            loader_owned: false,
         };
         assert_eq!(resource_gpu_address(&mut resource), 0x377c_cf000);
     }
@@ -35045,6 +35254,7 @@ mod tests {
             title_address: 0,
             gpu_address: 0,
             host_bytes: 0,
+            loader_owned: false,
         });
         let host_slots = [0u8; 64];
         let shadow = [0u8; 64];
@@ -36114,6 +36324,7 @@ mod allocator_callback_tests {
             title_address: 0,
             gpu_address: 0,
             host_bytes: 0,
+            loader_owned: false,
         };
         assert_eq!(
             host_view_resource("ReadableWrapperTest", std::ptr::from_mut(&mut resource)),
