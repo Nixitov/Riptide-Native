@@ -9,6 +9,7 @@ pub mod acphal;
 pub(crate) mod bind_cache;
 pub(crate) mod census;
 pub mod copy_size;
+pub(crate) mod cpu_profile;
 pub mod d3d12_xs;
 pub mod dsp;
 pub mod dstorage;

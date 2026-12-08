@@ -341,7 +341,13 @@ fn pump_bytes(mut reader: impl std::io::Read, mut writer: impl std::io::Write) {
         match reader.read(&mut buffer) {
             Ok(0) | Err(_) => break,
             Ok(count) => {
-                if writer.write_all(&buffer[..count]).is_err() {
+                let profile = crate::hle::cpu_profile::enabled();
+                let start = profile.then(std::time::Instant::now);
+                let written = writer.write_all(&buffer[..count]);
+                if let Some(start) = start {
+                    crate::hle::cpu_profile::note_stderr(count, start.elapsed());
+                }
+                if written.is_err() {
                     break;
                 }
             }

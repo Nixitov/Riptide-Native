@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+use windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION;
 
 pub const S_OK: i32 = 0;
 pub const S_FALSE: i32 = 1;
@@ -414,7 +414,7 @@ pub(super) fn query_mbi(address: u64) -> Option<(usize, usize, usize, u32, u32)>
     let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out structure and its size.
     let read = unsafe {
-        VirtualQuery(
+        crate::hle::cpu_profile::timed_virtual_query(
             address as *const c_void,
             &mut mbi,
             std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
