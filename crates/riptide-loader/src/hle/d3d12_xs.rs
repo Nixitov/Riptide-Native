@@ -9410,10 +9410,20 @@ fn create_placed_view_impl(
         note_missing(label);
         return E_INVALIDARG as u32 as u64;
     }
-    let resource = match resource_at(address) {
+    let record = placed_resource_desc(&resource_words);
+    let resource = match resource_for_placed_view(address, record.as_ref()) {
         Some(resource) => resource,
         None => {
-            let Some(desc) = placed_resource_desc(&resource_words) else {
+            if resource_at(address).is_some() {
+                static REUSED: AtomicU64 = AtomicU64::new(0);
+                let n = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 16 || n.is_multiple_of(1024) {
+                    eprintln!(
+                        "DESC-PLACED-RESOURCE reused-address n={n} address={address:#x} (the registered texture is not the record's; creating the record's)"
+                    );
+                }
+            }
+            let Some(desc) = record else {
                 eprintln!(
                     "DESC-PLACED-RESOURCE invalid-record address={address:#x} handle={handle:#x} reason=the 14-dword record is not a resource description"
                 );
@@ -24022,6 +24032,59 @@ fn unregister_resource(pointer: *mut ResourceObject) {
         .retain(|&entry| entry != pointer as usize);
 }
 
+/// Whether a registered resource at `placed` with description `have` is the
+/// texture a placed view's record `want` names at `address`. The title reuses
+/// placed memory for other textures (a 2560x1440 BC6H and later a 2048-wide
+/// BC7 at 0xb43800000); a view of the new texture on the old host resource is
+/// an invalid call that removes the device. Buffers keep the address match.
+fn placed_view_target(
+    placed: u64,
+    have: &ResourceDesc,
+    address: u64,
+    want: Option<&ResourceDesc>,
+) -> bool {
+    // A committed resource has no title address; it is not a key.
+    if placed == 0 || placed != address {
+        return false;
+    }
+    match want {
+        Some(want) if want.dimension != 1 => {
+            have.dimension == want.dimension
+                && have.width == want.width
+                && have.height == want.height
+                && have.depth_or_array_size == want.depth_or_array_size
+                && have.mip_levels == want.mip_levels
+                && have.format == want.format
+        }
+        _ => true,
+    }
+}
+
+/// The resource a placed view names: the newest registration at `address`
+/// that is the record's texture. `None` when the address holds only older,
+/// different textures, so the caller creates the record's resource.
+fn resource_for_placed_view(
+    address: u64,
+    want: Option<&ResourceDesc>,
+) -> Option<*mut ResourceObject> {
+    let registry = resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    // Newest first: a reused address registers its new resource last.
+    for &entry in registry.iter().rev() {
+        let pointer = entry as *mut ResourceObject;
+        if pointer.is_null() {
+            continue;
+        }
+        // SAFETY: the registry only holds live resource objects.
+        let (placed, have) = unsafe { ((*pointer).title_address, (*pointer).desc) };
+        if placed_view_target(placed, &have, address, want) {
+            return Some(pointer);
+        }
+    }
+    None
+}
+
 fn resource_at(title_address: u64) -> Option<*mut ResourceObject> {
     let registry = resource_registry()
         .lock()
@@ -31993,6 +32056,91 @@ mod tests {
             resolve_ia_buffer_with("IASetVertexBuffers", address, 4096, || Some(0xfeed));
         assert_eq!(location, Some(0xfeed));
         assert_eq!(second, None);
+    }
+
+    fn texture_record(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            _pad0: 0,
+            alignment: 0x10000,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: mips,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0x30_0000,
+            _pad1: 0,
+        }
+    }
+
+    #[test]
+    fn a_reused_texture_address_does_not_resolve_to_the_old_texture() {
+        // Run crash-3: 2560x1440 BC6H (95) created at 0xb43800000, then a
+        // 2048-wide BC7 (98) placed view at the same address.
+        let old = texture_record(2560, 1440, 95, 1);
+        let new = texture_record(2048, 1024, 98, 1);
+        assert!(!placed_view_target(
+            0x000b_4380_0000,
+            &old,
+            0x000b_4380_0000,
+            Some(&new)
+        ));
+        assert!(placed_view_target(
+            0x000b_4380_0000,
+            &new,
+            0x000b_4380_0000,
+            Some(&new)
+        ));
+        // Same shape, other format: still another texture.
+        let other_format = texture_record(2048, 1024, 95, 1);
+        assert!(!placed_view_target(
+            0x000b_4380_0000,
+            &other_format,
+            0x000b_4380_0000,
+            Some(&new)
+        ));
+        // Alignment, layout and flags are placement details, not the texture.
+        let mut moved = new;
+        moved.alignment = 0x1000;
+        moved.layout = 0x105;
+        moved.flags = 0;
+        assert!(placed_view_target(
+            0x000b_4380_0000,
+            &moved,
+            0x000b_4380_0000,
+            Some(&new)
+        ));
+        // Another address never matches; no record keeps the address match.
+        assert!(!placed_view_target(
+            0x000b_4390_0000,
+            &new,
+            0x000b_4380_0000,
+            Some(&new)
+        ));
+        assert!(placed_view_target(
+            0x000b_4380_0000,
+            &old,
+            0x000b_4380_0000,
+            None
+        ));
+    }
+
+    #[test]
+    fn a_placed_buffer_view_keeps_the_address_match() {
+        let mut buffer = texture_record(1984, 1, 0, 1);
+        buffer.dimension = 1;
+        let mut record = buffer;
+        record.width = 496;
+        assert!(placed_view_target(
+            0x2165_d120,
+            &buffer,
+            0x2165_d120,
+            Some(&record)
+        ));
+        assert!(!placed_view_target(0, &buffer, 0, Some(&record)));
     }
 
     #[test]
