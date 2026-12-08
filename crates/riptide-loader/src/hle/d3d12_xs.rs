@@ -1637,7 +1637,7 @@ extern "system" fn create_committed_resource(
     };
     // SAFETY: a host resource.
     let gpu_address = unsafe { gpu(host_resource) };
-    finish_resource(this, 0, requested, host_resource, gpu_address, out)
+    finish_resource(this, 0, requested, host_resource, gpu_address, 0, out)
 }
 
 /// Console slot 39: `CreateQueryHeap`. The console passes the PC
@@ -5090,7 +5090,7 @@ struct ProcessMemoryCounters {
 }
 
 /// `(committed/private bytes, working set)` for the current process.
-fn process_memory() -> (usize, usize) {
+pub(crate) fn process_memory() -> (usize, usize) {
     unsafe extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn K32GetProcessMemoryInfo(
@@ -7846,6 +7846,9 @@ struct ConstantUploadBook {
     /// GPU-address index over `uploads`, kept current through every lifetime
     /// change; a mirror adoption never scans.
     index: UploadIndex,
+    /// Bytes of uploads currently in `index.live`, and of those parked.
+    live_bytes: u64,
+    parked_bytes: u64,
     next_id: usize,
 }
 
@@ -7893,11 +7896,14 @@ impl UploadIndex {
         }
     }
 
-    /// One submit boundary: retired becomes aging, aging becomes parked.
-    fn age(&mut self) {
+    /// One submit boundary: retired becomes aging, aging becomes parked. The
+    /// ids that just parked are returned so the book can account their bytes.
+    fn age(&mut self) -> Vec<usize> {
         let aged = std::mem::take(&mut self.aging);
-        self.parked.extend(aged);
+        let parked: Vec<usize> = aged.into_iter().collect();
+        self.parked.extend(parked.iter().copied());
         self.aging = std::mem::take(&mut self.retired);
+        parked
     }
 
     /// Make the upload at `gpu` live again, from any non-live state.
@@ -8013,6 +8019,7 @@ impl ConstantUploadBook {
         let id = self.next_id;
         self.next_id += 1;
         let gpu = upload.gpu;
+        self.live_bytes = self.live_bytes.saturating_add(u64::from(upload.host_bytes));
         self.uploads.insert(id, upload);
         let clean = self.index.insert_live(id, gpu);
         // Two live uploads must never share a GPU address.
@@ -8038,6 +8045,11 @@ impl ConstantUploadBook {
 
     fn collect_retired(&mut self) {
         for id in self.cells.take_retired() {
+            if self.index.live.contains(&id)
+                && let Some(upload) = self.uploads.get(&id)
+            {
+                self.live_bytes = self.live_bytes.saturating_sub(u64::from(upload.host_bytes));
+            }
             self.index.retire(id);
         }
     }
@@ -8056,9 +8068,24 @@ impl ConstantUploadBook {
     /// cell's previous upload when the shadow names none.
     fn adopt_mirrored(&mut self, mirrored: &[(u64, u64)]) {
         for &(_, gpu) in mirrored {
-            if gpu != 0 && self.upload_id_by_gpu(gpu).is_none() {
-                let _ = self.index.revive(gpu);
+            if gpu == 0 {
+                continue;
             }
+            let Some(id) = self.upload_id_by_gpu(gpu) else {
+                continue;
+            };
+            if self.index.live.contains(&id) {
+                continue;
+            }
+            // A mirror names it again: refresh it like any live upload.
+            if self.index.parked.contains(&id)
+                && let Some(upload) = self.uploads.get(&id)
+            {
+                self.parked_bytes = self
+                    .parked_bytes
+                    .saturating_sub(u64::from(upload.host_bytes));
+            }
+            let _ = self.index.revive(gpu);
         }
         let ids: std::collections::HashMap<u64, usize> = mirrored
             .iter()
@@ -8078,7 +8105,17 @@ impl ConstantUploadBook {
     /// copy it back into a host cell; the retired bookkeeping cannot tell when
     /// the title stops holding it, so freeing one risks the GPU reading it.
     fn release_retired(&mut self) {
-        self.index.age();
+        for id in self.index.age() {
+            if let Some(upload) = self.uploads.get(&id) {
+                self.parked_bytes = self
+                    .parked_bytes
+                    .saturating_add(u64::from(upload.host_bytes));
+            }
+        }
+    }
+
+    fn parked(&self) -> (u64, u64) {
+        (self.index.parked.len() as u64, self.parked_bytes)
     }
 }
 
@@ -8508,7 +8545,12 @@ fn refresh_constant_uploads() {
     // A buffer with no cell was retired before this submit: nothing recorded
     // names it, and the previous submit already waited on its fence.
     book.release_retired();
+    let (parked, parked_bytes) = book.parked();
     crate::hle::cpu_profile::note_live_uploads(book.index.live.len() as u64);
+    crate::hle::cpu_profile::note_upload_memory(parked, parked_bytes);
+    crate::hle::cpu_profile::note_xmem_bytes(crate::hle::xmem::backed_bytes());
+    let (private, working_set) = process_memory();
+    crate::hle::cpu_profile::note_process_memory(private as u64, working_set as u64);
     let log = std::env::var_os("RIPTIDE_CBV_SUBMIT").is_some();
     let scale = std::env::var_os("RIPTIDE_SCENE_SCALE").is_some();
     static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -23582,6 +23624,8 @@ struct ResourceObject {
     device: *mut DeviceObject,
     title_address: u64,
     gpu_address: u64,
+    /// Host allocation size, for the live-bytes gauge.
+    host_bytes: u64,
 }
 
 const _: () = assert!(std::mem::offset_of!(ResourceObject, desc) == 0x10);
@@ -25313,7 +25357,8 @@ extern "system" fn resource_release(this: *mut ResourceObject) -> u32 {
     if left == 0 {
         unregister_resource(this);
         // SAFETY: the last reference releases the host resource and the wrapper.
-        let (host, title_address) = unsafe { ((*this).host, (*this).title_address) };
+        let (host, title_address, host_bytes) =
+            unsafe { ((*this).host, (*this).title_address, (*this).host_bytes) };
         crate::hle::resource_watch::unwatch(title_address);
         // A released resource must not stay in the re-upload registry; the
         // host resource behind the shadow is about to be released.
@@ -25342,6 +25387,7 @@ extern "system" fn resource_release(this: *mut ResourceObject) -> u32 {
                 retire_host_resource(host);
             } else {
                 unsafe { host_release(host) };
+                crate::hle::cpu_profile::note_host_resource_released(host_bytes);
             }
         }
         unsafe { drop(Box::from_raw(this)) };
@@ -25412,6 +25458,7 @@ impl ShadowBuffer {
             };
             if !ptr.is_null() {
                 crate::hle::region_cache::bump();
+                crate::hle::cpu_profile::note_shadow_alloc(alloc_len as u64);
                 return Some(Self {
                     ptr: ptr.cast::<u8>(),
                     alloc_len,
@@ -25428,6 +25475,7 @@ impl ShadowBuffer {
         if ptr.is_null() {
             return None;
         }
+        crate::hle::cpu_profile::note_shadow_alloc(alloc_len as u64);
         Some(Self {
             ptr,
             alloc_len,
@@ -25495,6 +25543,7 @@ impl ShadowBuffer {
 
 impl Drop for ShadowBuffer {
     fn drop(&mut self) {
+        crate::hle::cpu_profile::note_shadow_free(self.alloc_len as u64);
         if self.virtual_alloc {
             // SAFETY: allocated by VirtualAlloc with this base; releasing the
             // whole reservation ignores the size.
@@ -26683,12 +26732,15 @@ fn refuse_backing(address: u64, desc: &ResourceDesc, reason: &str) -> i32 {
     E_NOTIMPL
 }
 
+/// The host allocation size for a description, 0 when the host refuses it.
+#[allow(clippy::too_many_arguments)]
 fn finish_resource(
     this: *mut DeviceObject,
     address: u64,
     requested: ResourceDesc,
     host_resource: *mut c_void,
     gpu_address: u64,
+    host_bytes: u64,
     out: *mut *mut c_void,
 ) -> i32 {
     let twin = create_depth_twin(this, &requested);
@@ -26701,12 +26753,14 @@ fn finish_resource(
         device: this,
         title_address: address,
         gpu_address,
+        host_bytes,
     });
     let pointer = Box::into_raw(resource);
     if let Some(twin) = twin {
         register_depth_twin(pointer, twin);
     }
     register_resource(pointer);
+    crate::hle::cpu_profile::note_host_resource_created(host_bytes);
     // SAFETY: checked non-null by the caller.
     unsafe { out.write(pointer as *mut c_void) };
     record_call(
@@ -26755,6 +26809,7 @@ fn host_clear_for(
 /// A real GPU-local committed resource for the write-heavy class. The title VA
 /// is a key, not the backing; the first CPU touch of each title page is watched
 /// (ADR 0016), and every byte moved is counted. No copy is made here.
+#[allow(clippy::too_many_arguments)]
 fn create_gpu_local_resource(
     this: *mut DeviceObject,
     address: u64,
@@ -26917,7 +26972,15 @@ fn create_gpu_local_resource(
         DEBUG_COPIES.load(Ordering::Relaxed),
         describe_caller()
     );
-    finish_resource(this, address, *requested, host_resource, gpu_address, out)
+    finish_resource(
+        this,
+        address,
+        *requested,
+        host_resource,
+        gpu_address,
+        info.size,
+        out,
+    )
 }
 
 static COMMITTED3_FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -27102,7 +27165,7 @@ extern "system" fn create_committed_resource3(
     // The title receives a console resource object, not the raw host pointer:
     // its later view calls pass this pointer to our device, which reads the
     // wrapper's `host` field. A committed resource has no title address.
-    finish_resource(this, 0, requested, host_resource, gpu_address, out)
+    finish_resource(this, 0, requested, host_resource, gpu_address, 0, out)
 }
 
 /// Diagnostic only: `RIPTIDE_POOL_END_PROBE=1` adds a per-placement log and the
@@ -27508,12 +27571,14 @@ fn create_placed_resource_impl(
         device: this,
         title_address: address,
         gpu_address,
+        host_bytes: info.size,
     });
     let pointer = Box::into_raw(resource);
     if let Some(twin) = twin {
         register_depth_twin(pointer, twin);
     }
     register_resource(pointer);
+    crate::hle::cpu_profile::note_host_resource_created(info.size);
     let placed = RESOURCES_PLACED.fetch_add(1, Ordering::Relaxed) + 1;
     RESOURCE_BYTES.fetch_add(info.size, Ordering::Relaxed);
     // SAFETY: checked non-null.
@@ -33796,6 +33861,7 @@ mod tests {
             device: std::ptr::null_mut(),
             title_address: 0,
             gpu_address: 0,
+            host_bytes: 0,
         };
         let result = create_unordered_access_view(
             &mut device,
@@ -34783,6 +34849,7 @@ mod tests {
                 device: std::ptr::null_mut(),
                 title_address,
                 gpu_address: 0,
+                host_bytes: 0,
             }
         }
 
@@ -34815,6 +34882,7 @@ mod tests {
             device: std::ptr::null_mut(),
             title_address: 0xd1ee_10000,
             gpu_address: 0x377c_cf000,
+            host_bytes: 0,
         };
         assert_eq!(resource_gpu_address(&mut resource), 0x377c_cf000);
     }
@@ -34976,6 +35044,7 @@ mod tests {
             device: &mut device,
             title_address: 0,
             gpu_address: 0,
+            host_bytes: 0,
         });
         let host_slots = [0u8; 64];
         let shadow = [0u8; 64];
@@ -36044,6 +36113,7 @@ mod allocator_callback_tests {
             device: std::ptr::null_mut(),
             title_address: 0,
             gpu_address: 0,
+            host_bytes: 0,
         };
         assert_eq!(
             host_view_resource("ReadableWrapperTest", std::ptr::from_mut(&mut resource)),

@@ -163,6 +163,12 @@ pub fn query_page(address: u64) -> riptide_mem::PageState {
     space().query(address)
 }
 
+/// Bytes of title pages that carry a backing (committed or mapped to physical
+/// memory), for the memory profile.
+pub(crate) fn backed_bytes() -> u64 {
+    space().backed_bytes()
+}
+
 /// The backing and byte offset of the page containing `address`, when the page
 /// is committed or mapped; `None` for a free or reserved page.
 pub fn query_backing(address: u64) -> Option<(riptide_mem::Backing, u64)> {

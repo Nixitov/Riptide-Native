@@ -50,6 +50,15 @@ pub(crate) struct Counts {
     pub(crate) refresh_uploads: u64,
     pub(crate) refresh_regions: u64,
     pub(crate) live_uploads: u64,
+    pub(crate) live_bytes: u64,
+    pub(crate) live_resources: u64,
+    pub(crate) shadow_bytes: u64,
+    pub(crate) shadow_count: u64,
+    pub(crate) parked_uploads: u64,
+    pub(crate) parked_bytes: u64,
+    pub(crate) xmem_bytes: u64,
+    pub(crate) private_bytes: u64,
+    pub(crate) working_set: u64,
 }
 
 impl Counts {
@@ -71,6 +80,15 @@ impl Counts {
         refresh_uploads: 0,
         refresh_regions: 0,
         live_uploads: 0,
+        live_bytes: 0,
+        live_resources: 0,
+        shadow_bytes: 0,
+        shadow_count: 0,
+        parked_uploads: 0,
+        parked_bytes: 0,
+        xmem_bytes: 0,
+        private_bytes: 0,
+        working_set: 0,
     };
 
     /// The difference from an earlier sample: the window between two reports.
@@ -94,6 +112,15 @@ impl Counts {
             refresh_regions: self.refresh_regions.saturating_sub(earlier.refresh_regions),
             // A gauge, not a total: the window carries the latest value.
             live_uploads: self.live_uploads,
+            live_bytes: self.live_bytes,
+            live_resources: self.live_resources,
+            shadow_bytes: self.shadow_bytes,
+            shadow_count: self.shadow_count,
+            parked_uploads: self.parked_uploads,
+            parked_bytes: self.parked_bytes,
+            xmem_bytes: self.xmem_bytes,
+            private_bytes: self.private_bytes,
+            working_set: self.working_set,
         }
     }
 }
@@ -127,6 +154,33 @@ counter!(
 counter!(
     LIVE_UPLOADS,
     "Constant upload buffers named by a descriptor cell."
+);
+counter!(
+    LIVE_HOST_BYTES,
+    "Bytes of host resources our resource wrappers still hold."
+);
+counter!(
+    LIVE_HOST_RESOURCES,
+    "Host resources our resource wrappers still hold."
+);
+counter!(SHADOW_BYTES, "Bytes of mapped-shadow host buffers alive.");
+counter!(SHADOW_COUNT, "Mapped-shadow host buffers alive.");
+counter!(
+    PARKED_UPLOADS,
+    "Constant uploads parked after every descriptor cell stopped naming them."
+);
+counter!(PARKED_BYTES, "Bytes of those parked constant uploads.");
+counter!(
+    XMEM_BYTES,
+    "Title pages with a backing in the xmem page table."
+);
+counter!(
+    PRIVATE_BYTES,
+    "Process private bytes (K32GetProcessMemoryInfo pagefile usage)."
+);
+counter!(
+    WORKING_SET,
+    "Process working set (K32GetProcessMemoryInfo)."
 );
 
 /// The instrumented entry point a `VirtualQuery` was made under. The profile
@@ -259,6 +313,46 @@ pub(crate) fn note_live_uploads(live: u64) {
     LIVE_UPLOADS.store(live, Ordering::Relaxed);
 }
 
+/// A resource wrapper now holds `bytes` of host resource.
+pub(crate) fn note_host_resource_created(bytes: u64) {
+    LIVE_HOST_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    LIVE_HOST_RESOURCES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The host resource behind a wrapper was released.
+pub(crate) fn note_host_resource_released(bytes: u64) {
+    LIVE_HOST_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    LIVE_HOST_RESOURCES.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// A mapped-shadow host buffer was allocated / dropped.
+pub(crate) fn note_shadow_alloc(bytes: u64) {
+    SHADOW_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    SHADOW_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_shadow_free(bytes: u64) {
+    SHADOW_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    SHADOW_COUNT.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Constant-upload memory: buffers parked after every cell stopped naming them.
+pub(crate) fn note_upload_memory(parked: u64, parked_bytes: u64) {
+    PARKED_UPLOADS.store(parked, Ordering::Relaxed);
+    PARKED_BYTES.store(parked_bytes, Ordering::Relaxed);
+}
+
+/// Title pages with a backing in the xmem page table.
+pub(crate) fn note_xmem_bytes(bytes: u64) {
+    XMEM_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+/// Process private bytes and working set from the OS.
+pub(crate) fn note_process_memory(private: u64, working_set: u64) {
+    PRIVATE_BYTES.store(private, Ordering::Relaxed);
+    WORKING_SET.store(working_set, Ordering::Relaxed);
+}
+
 /// The stderr pump's one write: its bytes and its time.
 pub(crate) fn note_stderr(bytes: usize, elapsed: std::time::Duration) {
     STDERR_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
@@ -289,13 +383,22 @@ pub(crate) fn snapshot() -> Counts {
         refresh_uploads: REFRESH_UPLOADS.load(Ordering::Relaxed),
         refresh_regions: REFRESH_REGIONS.load(Ordering::Relaxed),
         live_uploads: LIVE_UPLOADS.load(Ordering::Relaxed),
+        live_bytes: LIVE_HOST_BYTES.load(Ordering::Relaxed),
+        live_resources: LIVE_HOST_RESOURCES.load(Ordering::Relaxed),
+        shadow_bytes: SHADOW_BYTES.load(Ordering::Relaxed),
+        shadow_count: SHADOW_COUNT.load(Ordering::Relaxed),
+        parked_uploads: PARKED_UPLOADS.load(Ordering::Relaxed),
+        parked_bytes: PARKED_BYTES.load(Ordering::Relaxed),
+        xmem_bytes: XMEM_BYTES.load(Ordering::Relaxed),
+        private_bytes: PRIVATE_BYTES.load(Ordering::Relaxed),
+        working_set: WORKING_SET.load(Ordering::Relaxed),
     }
 }
 
 /// The one `CPU-PROFILE` line, integers only, microseconds from nanoseconds.
 pub(crate) fn render(frame: u64, window: Counts) -> String {
     format!(
-        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={}",
+        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} private_bytes={} working_set={}",
         window.vq_calls,
         window.vq_ns / 1_000,
         window.refresh_ns / 1_000,
@@ -312,7 +415,16 @@ pub(crate) fn render(frame: u64, window: Counts) -> String {
         window.vq_other,
         window.refresh_uploads,
         window.refresh_regions,
-        window.live_uploads
+        window.live_uploads,
+        window.live_bytes,
+        window.live_resources,
+        window.shadow_bytes,
+        window.shadow_count,
+        window.parked_uploads,
+        window.parked_bytes,
+        window.xmem_bytes,
+        window.private_bytes,
+        window.working_set
     )
 }
 
@@ -352,6 +464,15 @@ mod tests {
             refresh_uploads: 0,
             refresh_regions: 0,
             live_uploads: 0,
+            live_bytes: 0,
+            live_resources: 0,
+            shadow_bytes: 0,
+            shadow_count: 0,
+            parked_uploads: 0,
+            parked_bytes: 0,
+            xmem_bytes: 0,
+            private_bytes: 0,
+            working_set: 0,
         }
     }
 
@@ -395,10 +516,19 @@ mod tests {
             refresh_uploads: 11,
             refresh_regions: 3,
             live_uploads: 7,
+            live_bytes: 4096,
+            live_resources: 2,
+            shadow_bytes: 8192,
+            shadow_count: 3,
+            parked_uploads: 4,
+            parked_bytes: 2048,
+            xmem_bytes: 65536,
+            private_bytes: 100_000,
+            working_set: 200_000,
         };
         assert_eq!(
             render(120, window),
-            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7"
+            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 private_bytes=100000 working_set=200000"
         );
     }
 
@@ -406,7 +536,7 @@ mod tests {
     fn a_render_of_zero_counters_still_names_the_frame() {
         assert_eq!(
             render(60, Counts::ZERO),
-            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0"
+            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 private_bytes=0 working_set=0"
         );
     }
 }

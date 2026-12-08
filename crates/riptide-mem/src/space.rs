@@ -94,6 +94,12 @@ impl AddressSpace {
         }
     }
 
+    /// Virtual pages with a backing (committed or mapped), in bytes. The
+    /// memory profile uses it for the title memory the loader committed.
+    pub fn backed_bytes(&self) -> u64 {
+        self.pages.len() as u64 * PAGE_SIZE
+    }
+
     /// N2 staging consumers reserve bytes here before allocating or uploading.
     /// This is accounting only; it does not allocate a buffer.
     pub fn reserve_staging(&mut self, bytes: u64) -> Result<(), MemError> {
