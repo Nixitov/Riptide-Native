@@ -24275,6 +24275,170 @@ fn placed_view_target(
     }
 }
 
+/// Whether the registered resource at `placed` can serve a new placement at
+/// `address` instead of a duplicate host resource. Same address, the same class
+/// (a write-heavy target is never served by a read-only buffer), and the same
+/// console shape; a buffer may back a view of an equal or smaller buffer.
+fn reusable_existing(placed: u64, address: u64, want: &ResourceDesc, have: &ResourceDesc) -> bool {
+    if placed == 0 || placed != address {
+        return false;
+    }
+    // A write-heavy target is never served by a read-only resource or the
+    // reverse, even when the shape matches.
+    if resource_class(want).0 != resource_class(have).0 {
+        return false;
+    }
+    if want.dimension == 1 {
+        return have.dimension == 1 && have.width >= want.width;
+    }
+    have.dimension == want.dimension
+        && have.width == want.width
+        && have.height == want.height
+        && have.depth_or_array_size == want.depth_or_array_size
+        && have.mip_levels == want.mip_levels
+        && have.format == want.format
+}
+
+#[cfg(test)]
+mod place_reuse_tests {
+    use super::*;
+
+    const VA: u64 = 0x000b_4380_0000;
+
+    fn texture(width: u64, height: u32, depth: u16, mips: u16, format: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 2,
+            width,
+            height,
+            depth_or_array_size: depth,
+            mip_levels: mips,
+            format,
+            sample_count: 1,
+            ..ResourceDesc::default()
+        }
+    }
+
+    fn buffer(width: u64) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 1,
+            width,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            ..ResourceDesc::default()
+        }
+    }
+
+    fn render_target(width: u64) -> ResourceDesc {
+        ResourceDesc {
+            flags: 0x1,
+            ..texture(width, 720, 1, 1, 10)
+        }
+    }
+
+    #[test]
+    fn an_identical_texture_at_the_same_address_is_reusable() {
+        let want = texture(2048, 2048, 1, 1, 98);
+        assert!(reusable_existing(VA, VA, &want, &want));
+    }
+
+    #[test]
+    fn an_equal_or_larger_buffer_at_the_same_address_is_reusable() {
+        assert!(reusable_existing(VA, VA, &buffer(0x1000), &buffer(0x2000)));
+        assert!(reusable_existing(VA, VA, &buffer(0x2000), &buffer(0x2000)));
+    }
+
+    #[test]
+    fn a_smaller_buffer_is_not_reusable() {
+        assert!(!reusable_existing(VA, VA, &buffer(0x2000), &buffer(0x1000)));
+    }
+
+    #[test]
+    fn a_different_address_is_never_reusable() {
+        let want = texture(2048, 2048, 1, 1, 98);
+        assert!(!reusable_existing(VA, VA + 0x10000, &want, &want));
+    }
+
+    #[test]
+    fn a_different_texture_shape_is_not_reusable() {
+        let want = texture(2048, 2048, 1, 1, 98);
+        assert!(!reusable_existing(
+            VA,
+            VA,
+            &want,
+            &texture(2560, 2048, 1, 1, 98)
+        ));
+        assert!(!reusable_existing(
+            VA,
+            VA,
+            &want,
+            &texture(2048, 1080, 1, 1, 98)
+        ));
+        assert!(!reusable_existing(
+            VA,
+            VA,
+            &want,
+            &texture(2048, 2048, 2, 1, 98)
+        ));
+        assert!(!reusable_existing(
+            VA,
+            VA,
+            &want,
+            &texture(2048, 2048, 1, 2, 98)
+        ));
+        assert!(!reusable_existing(
+            VA,
+            VA,
+            &want,
+            &texture(2048, 2048, 1, 1, 10)
+        ));
+    }
+
+    #[test]
+    fn a_texture_is_never_served_by_a_buffer_or_the_reverse() {
+        let want = texture(2048, 2048, 1, 1, 98);
+        assert!(!reusable_existing(VA, VA, &want, &buffer(0x1000000)));
+        assert!(!reusable_existing(VA, VA, &buffer(0x1000), &want));
+    }
+
+    #[test]
+    fn a_write_heavy_target_is_not_reused_for_a_read_or_the_reverse() {
+        let target = render_target(2048);
+        let sampled = texture(2048, 720, 1, 1, 10);
+        assert!(!reusable_existing(VA, VA, &sampled, &target));
+        assert!(!reusable_existing(VA, VA, &target, &sampled));
+    }
+}
+
+/// The newest registered resource on this device at `address` that the new
+/// placement can share, so a re-placed address does not get a second host
+/// resource. `None` when the address holds no identical shape.
+fn existing_placement(
+    device: *mut DeviceObject,
+    address: u64,
+    want: &ResourceDesc,
+) -> Option<*mut ResourceObject> {
+    if address == 0 {
+        return None;
+    }
+    let registry = resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for &entry in registry.iter().rev() {
+        let pointer = entry as *mut ResourceObject;
+        if pointer.is_null() {
+            continue;
+        }
+        // SAFETY: the registry only holds live resource objects.
+        let (placed, owner, have) =
+            unsafe { ((*pointer).title_address, (*pointer).device, (*pointer).desc) };
+        if std::ptr::eq(owner, device) && reusable_existing(placed, address, want, &have) {
+            return Some(pointer);
+        }
+    }
+    None
+}
+
 /// The resource a placed view names: the newest registration at `address`
 /// that is the record's texture. `None` when the address holds only older,
 /// different textures, so the caller creates the record's resource.
@@ -25924,6 +26088,27 @@ fn create_gpu_local_resource(
     if device.host.is_null() {
         note_missing("Device.CreatePlacedResourceX");
         return E_NOTIMPL;
+    }
+    // The title may place the same address again for a new logical resource.
+    // With the identical console shape the existing host resource can serve
+    // both: hand out another reference instead of duplicating its full size.
+    if let Some(existing) = existing_placement(this, address, requested) {
+        // SAFETY: the registry holds live wrappers. The caller owns this
+        // reference and releases it exactly like a freshly created resource.
+        let previous = unsafe { (*existing).refs.fetch_add(1, Ordering::AcqRel) };
+        let host = unsafe { (*existing).host };
+        // SAFETY: the caller passed a non-null out pointer.
+        unsafe { out.write(existing as *mut c_void) };
+        static REUSED: AtomicU64 = AtomicU64::new(0);
+        let n = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_multiple_of(1024) {
+            eprintln!(
+                "D3D12-RESOURCE reused-existing n={n} va={address:#x} host={host:p} refs={} class={class_label} created_total={}",
+                previous + 1,
+                RESOURCES_GPU_LOCAL.load(Ordering::Relaxed)
+            );
+        }
+        return S_OK;
     }
     let host_desc = host_resource_desc(requested);
     if host_desc.flags != requested.flags {
