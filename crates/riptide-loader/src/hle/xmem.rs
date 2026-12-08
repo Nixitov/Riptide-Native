@@ -10,8 +10,8 @@
 //! The translator's `xmem.rs` is the behavioural reference. Deliberately not
 //! ported yet: the 3 GiB page cache and the write-watch shortcuts. Those are
 //! performance and observation machinery, not the ABI; N2 owns the policy that
-//! replaces them. Lazy backing of console commits and mapped physical pages
-//! exists behind `RIPTIDE_LAZY_XMEM`.
+//! replaces them. `RIPTIDE_LAZY_XMEM=1` (or `anon`) makes plain console
+//! commits lazy; `=all` also makes mapped physical pages lazy.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -566,12 +566,43 @@ fn pool_state(address: usize) -> String {
     )
 }
 
-/// `RIPTIDE_LAZY_XMEM=1`: reserve a console allocation's address range and
-/// commit each 64 KiB page on its first CPU touch. Off by default, so every
-/// page keeps the eager backing the console asks for.
+/// Which backing the `RIPTIDE_LAZY_XMEM` switch selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LazyMode {
+    /// Every console page keeps the eager backing (switch unset or unknown).
+    Off,
+    /// Plain host-chosen `MEM_COMMIT` allocations are lazy, as in lazy-a. A
+    /// mapped pool view is committed eagerly, exactly as before this switch.
+    Anon,
+    /// Both plain allocations and mapped pool views are lazy (lazy-b/c).
+    All,
+}
+
+fn lazy_mode_from(value: Option<&str>) -> LazyMode {
+    match value.map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "anon") => LazyMode::Anon,
+        Some("all") => LazyMode::All,
+        _ => LazyMode::Off,
+    }
+}
+
+fn lazy_mode() -> LazyMode {
+    static MODE: OnceLock<LazyMode> = OnceLock::new();
+    *MODE.get_or_init(|| lazy_mode_from(std::env::var("RIPTIDE_LAZY_XMEM").ok().as_deref()))
+}
+
+/// Plain allocations are lazy for `1`, `anon` and `all`.
 fn lazy_xmem_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RIPTIDE_LAZY_XMEM").is_some_and(|value| value == "1"))
+    lazy_mode() != LazyMode::Off
+}
+
+/// A mapped pool view is left reserved only under `all`.
+fn lazy_mapped_views_reserved(mode: LazyMode) -> bool {
+    mode == LazyMode::All
+}
+
+fn lazy_mapped_enabled() -> bool {
+    lazy_mapped_views_reserved(lazy_mode())
 }
 
 /// The console page a fault address belongs to.
@@ -981,7 +1012,11 @@ pub(crate) fn lazy_commit(address: u64) -> bool {
         return false;
     }
     let page = lazy_page_base(address);
-    if commit_lazy_mapped_page(page) || commit_lazy_page(page) || lazy_protect_page(page) {
+    let mapped = lazy_mapped_enabled();
+    if (mapped && commit_lazy_mapped_page(page))
+        || commit_lazy_page(page)
+        || (mapped && lazy_protect_page(page))
+    {
         return true;
     }
     note_lazy_unhandled(page);
@@ -1001,7 +1036,7 @@ pub(crate) fn ensure_committed(address: u64, bytes: u64) -> u64 {
     let mut committed = 0;
     let mut page = start;
     while page < end {
-        if commit_lazy_mapped_page(page) || commit_lazy_page(page) {
+        if commit_lazy_page(page) || (lazy_mapped_enabled() && commit_lazy_mapped_page(page)) {
             committed += PAGE as u64;
         }
         page = page.saturating_add(PAGE as u64);
@@ -1070,6 +1105,28 @@ pub(crate) fn mapped_bytes() -> u64 {
 #[cfg(test)]
 mod lazy_tests {
     use super::*;
+
+    #[test]
+    fn the_switch_selects_plain_only_or_both() {
+        assert_eq!(lazy_mode_from(None), LazyMode::Off);
+        assert_eq!(lazy_mode_from(Some("0")), LazyMode::Off);
+        assert_eq!(lazy_mode_from(Some("no")), LazyMode::Off);
+        assert_eq!(lazy_mode_from(Some("1")), LazyMode::Anon);
+        assert_eq!(lazy_mode_from(Some("anon")), LazyMode::Anon);
+        assert_eq!(lazy_mode_from(Some("ANON")), LazyMode::Anon);
+        assert_eq!(lazy_mode_from(Some("all")), LazyMode::All);
+        assert_eq!(lazy_mode_from(Some("ALL")), LazyMode::All);
+    }
+
+    #[test]
+    fn only_all_leaves_a_mapped_view_reserved() {
+        assert!(!lazy_mapped_views_reserved(LazyMode::Off));
+        assert!(
+            !lazy_mapped_views_reserved(LazyMode::Anon),
+            "1/anon commits mapped views eagerly, exactly as before"
+        );
+        assert!(lazy_mapped_views_reserved(LazyMode::All));
+    }
 
     #[test]
     fn a_fresh_commit_can_be_backed_lazily() {
@@ -1954,7 +2011,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void
         // them reserved: the first CPU touch (or `ensure_committed`) commits the
         // page while the model stays as mapped as it is today. Off, commit the
         // range now because the title writes through it (DirectStorage first).
-        if lazy_xmem_enabled() {
+        if lazy_mapped_enabled() {
             super::resource_watch::install_handler();
             // Park the physical page for each view placed. If `model_map`
             // below fails (or a later unmap loses the model state), the fault
