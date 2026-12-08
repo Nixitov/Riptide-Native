@@ -6180,7 +6180,8 @@ fn mirror_bound_table(
                     let uploads = constant_uploads()
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    if let Some(upload) = uploads.iter().find(|upload| upload.gpu == gpu) {
+                    if let Some(upload) = uploads.buffers.values().find(|upload| upload.gpu == gpu)
+                    {
                         let mut matrix = [0f32; 16];
                         if upload.host_bytes >= 416 {
                             // SAFETY: the persistent mapping covers host_bytes.
@@ -7745,8 +7746,6 @@ struct ConstantUpload {
     gpu: u64,
 }
 
-static CONSTANT_UPLOADS: OnceLock<Mutex<Vec<ConstantUpload>>> = OnceLock::new();
-
 /// Committed-range answers shared by one refresh pass: uploads that fall in
 /// the same `VirtualQuery` region cost one query, not one each. The answer is
 /// read back immediately on this thread, exactly where a per-upload query
@@ -7823,8 +7822,249 @@ mod region_answers_tests {
     }
 }
 
-fn constant_uploads() -> &'static Mutex<Vec<ConstantUpload>> {
-    CONSTANT_UPLOADS.get_or_init(|| Mutex::new(Vec::new()))
+/// The live constant uploads: one host buffer per upload id, named by one or
+/// more descriptor cells (a copy shares the buffer). Nothing is refreshed or
+/// kept alive once no cell names it.
+#[derive(Default)]
+struct ConstantUploadBook {
+    cells: CellUploads,
+    buffers: std::collections::HashMap<usize, ConstantUpload>,
+    retired: Vec<ConstantUpload>,
+    /// Retired before the previous submit started; released at the next one.
+    aging: Vec<ConstantUpload>,
+    next_id: usize,
+}
+
+/// One submit boundary: returns what aged a full submit (to release now) and
+/// moves what was retired since the last boundary into the aging set.
+fn age_retired<T>(retired: &mut Vec<T>, aging: &mut Vec<T>) -> Vec<T> {
+    let release = std::mem::take(aging);
+    *aging = std::mem::take(retired);
+    release
+}
+
+impl ConstantUploadBook {
+    fn find_cell(&self, cell: u64) -> Option<&ConstantUpload> {
+        self.buffers.get(&self.cells.get(cell)?)
+    }
+
+    fn write_cell(&mut self, cell: u64, upload: ConstantUpload) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.buffers.insert(id, upload);
+        self.cells.write(cell, id);
+        self.collect_retired();
+    }
+
+    fn clear_cell(&mut self, cell: u64) {
+        self.cells.clear(cell);
+        self.collect_retired();
+    }
+
+    fn copy_cell(&mut self, source: u64, destination: u64) {
+        self.cells.copy(source, destination);
+        self.collect_retired();
+    }
+
+    fn drop_heap(&mut self, base: u64, end: u64) {
+        self.cells.drop_range(base, end);
+        self.collect_retired();
+    }
+
+    fn collect_retired(&mut self) {
+        for id in self.cells.take_retired() {
+            if let Some(upload) = self.buffers.remove(&id) {
+                self.retired.push(upload);
+            }
+        }
+    }
+
+    /// Release buffers no cell has named for a whole submit. Called at a submit
+    /// start. A buffer retired while lists were being recorded can still be
+    /// named by those lists' mirrored descriptor copies, and they run in the
+    /// submit that is starting; it is released one submit later, after that
+    /// submit's fence wait.
+    fn release_retired(&mut self) {
+        for upload in age_retired(&mut self.retired, &mut self.aging) {
+            // SAFETY: the host upload resource we created and mapped; no
+            // descriptor cell names it any more.
+            unsafe { host_release(upload.resource as *mut c_void) };
+        }
+    }
+}
+
+static CONSTANT_UPLOADS: OnceLock<Mutex<ConstantUploadBook>> = OnceLock::new();
+
+fn constant_uploads() -> &'static Mutex<ConstantUploadBook> {
+    CONSTANT_UPLOADS.get_or_init(|| Mutex::new(ConstantUploadBook::default()))
+}
+
+/// Forget the upload a destination descriptor cell named, when another kind of
+/// view (SRV/UAV/null) or a copy with no source upload overwrites it.
+fn forget_upload_cell(cell: u64) {
+    if cell == 0 {
+        return;
+    }
+    constant_uploads()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear_cell(cell);
+}
+
+/// A descriptor copy carries the source cell's upload to the destination cell,
+/// or clears the destination when the source names none.
+fn carry_upload_cell(source: u64, destination: u64) {
+    if destination == 0 {
+        return;
+    }
+    constant_uploads()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .copy_cell(source, destination);
+}
+
+/// A destroyed descriptor heap drops every upload its cells named.
+fn drop_heap_uploads(base: u64, end: u64) {
+    constant_uploads()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .drop_heap(base, end);
+}
+
+/// Which upload each destination descriptor cell names. Pure bookkeeping: a
+/// cell holds one upload, several cells can share one upload through a
+/// descriptor copy, and an upload with no cell is retired.
+#[derive(Debug, Default)]
+struct CellUploads {
+    cells: std::collections::HashMap<u64, usize>,
+    refs: std::collections::HashMap<usize, u32>,
+    retired: Vec<usize>,
+}
+
+impl CellUploads {
+    fn write(&mut self, cell: u64, upload: usize) {
+        if self.cells.get(&cell) == Some(&upload) {
+            return;
+        }
+        self.clear(cell);
+        self.cells.insert(cell, upload);
+        *self.refs.entry(upload).or_insert(0) += 1;
+    }
+
+    fn clear(&mut self, cell: u64) {
+        if let Some(upload) = self.cells.remove(&cell) {
+            let left = self.refs.entry(upload).or_insert(0);
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                self.refs.remove(&upload);
+                self.retired.push(upload);
+            }
+        }
+    }
+
+    fn copy(&mut self, source: u64, destination: u64) {
+        if source == destination {
+            return;
+        }
+        match self.cells.get(&source).copied() {
+            Some(upload) => self.write(destination, upload),
+            None => self.clear(destination),
+        }
+    }
+
+    fn drop_range(&mut self, base: u64, end: u64) {
+        let doomed: Vec<u64> = self
+            .cells
+            .keys()
+            .copied()
+            .filter(|cell| *cell >= base && *cell < end)
+            .collect();
+        for cell in doomed {
+            self.clear(cell);
+        }
+    }
+
+    fn take_retired(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.retired)
+    }
+
+    fn get(&self, cell: u64) -> Option<usize> {
+        self.cells.get(&cell).copied()
+    }
+}
+
+#[cfg(test)]
+mod cell_uploads_tests {
+    use super::*;
+
+    #[test]
+    fn a_retired_upload_is_released_one_submit_after_it_was_retired() {
+        let mut retired = vec![1, 2];
+        let mut aging = Vec::new();
+        // Submit N+1 starts: lists recorded while 1 and 2 were retired run now.
+        assert!(age_retired(&mut retired, &mut aging).is_empty());
+        retired.push(3);
+        // Submit N+2 starts: N+1 waited its fence, so 1 and 2 are free.
+        assert_eq!(age_retired(&mut retired, &mut aging), vec![1, 2]);
+        assert_eq!(age_retired(&mut retired, &mut aging), vec![3]);
+        assert!(age_retired(&mut retired, &mut aging).is_empty());
+    }
+
+    const CELL_A: u64 = 0x1000;
+    const CELL_B: u64 = 0x1020;
+    const CELL_C: u64 = 0x1040;
+
+    #[test]
+    fn writing_a_cell_replaces_its_previous_upload() {
+        let mut cells = CellUploads::default();
+        cells.write(CELL_A, 10);
+        cells.write(CELL_A, 11);
+        assert_eq!(cells.get(CELL_A), Some(11));
+        assert_eq!(cells.take_retired(), vec![10]);
+    }
+
+    #[test]
+    fn a_replaced_upload_still_named_by_another_cell_is_not_retired() {
+        let mut cells = CellUploads::default();
+        cells.write(CELL_A, 10);
+        cells.copy(CELL_A, CELL_B);
+        cells.write(CELL_A, 11);
+        assert_eq!(cells.get(CELL_A), Some(11));
+        assert_eq!(cells.get(CELL_B), Some(10));
+        assert!(cells.take_retired().is_empty());
+    }
+
+    #[test]
+    fn a_copy_carries_the_upload_to_the_destination() {
+        let mut cells = CellUploads::default();
+        cells.write(CELL_A, 10);
+        cells.copy(CELL_A, CELL_B);
+        cells.copy(CELL_B, CELL_C);
+        assert_eq!(cells.get(CELL_C), Some(10));
+        assert_eq!(cells.get(CELL_B), Some(10));
+    }
+
+    #[test]
+    fn copying_a_cell_without_an_upload_clears_the_destination() {
+        let mut cells = CellUploads::default();
+        cells.write(CELL_B, 20);
+        cells.copy(CELL_A, CELL_B);
+        assert_eq!(cells.get(CELL_B), None);
+        assert_eq!(cells.take_retired(), vec![20]);
+    }
+
+    #[test]
+    fn dropping_a_heap_range_removes_only_its_cells() {
+        let mut cells = CellUploads::default();
+        cells.write(CELL_A, 10);
+        cells.write(CELL_B, 20);
+        cells.write(0x2000, 30);
+        cells.drop_range(0x1000, 0x1020);
+        assert_eq!(cells.get(CELL_A), None);
+        assert_eq!(cells.get(CELL_B), Some(20));
+        assert_eq!(cells.get(0x2000), Some(30));
+        assert_eq!(cells.take_retired(), vec![10]);
+    }
 }
 
 /// Copy the title's bytes into the upload buffer, zeroing the 256-byte tail.
@@ -7863,13 +8103,14 @@ fn refresh_constant_upload(upload: &ConstantUpload, regions: &mut RegionAnswers)
 fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64) -> Option<u64> {
     let host_bytes = constant_bytes(size);
     {
-        let uploads = constant_uploads()
+        let book = constant_uploads()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(upload) = uploads.iter().copied().find(|upload| {
-            upload.title == title && upload.size == size && upload.host_handle == host_handle
-        }) {
-            drop(uploads);
+        if let Some(upload) = book.find_cell(host_handle).copied()
+            && upload.title == title
+            && upload.size == size
+        {
+            drop(book);
             let mut regions = RegionAnswers::default();
             return refresh_constant_upload(&upload, &mut regions).then_some(upload.gpu);
         }
@@ -7955,12 +8196,13 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
     };
     // SAFETY: a live upload resource.
     let gpu = unsafe { gpu_fn(resource) };
+    let upload_resource = resource as usize;
     let upload = ConstantUpload {
         title,
         size,
         host_bytes,
         host_handle,
-        resource: resource as usize,
+        resource: upload_resource,
         cpu: cpu as usize,
         gpu,
     };
@@ -7973,7 +8215,7 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
     constant_uploads()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .push(upload);
+        .write_cell(host_handle, upload);
     let resource = resource_containing(title);
     if resource.is_none() {
         eprintln!(
@@ -7990,7 +8232,7 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
     if cbv_probe_enabled() {
         eprintln!(
             "CBV-TRANSLATE title={title:#x} size={size:#x} host_bytes={host_bytes:#x} host_handle={host_handle:#x} upload_host={:#x} upload_gpu={gpu:#x} pool={:?} page={:?} resource={resource_text}",
-            upload.resource,
+            upload_resource,
             crate::hle::page_pool::containing(title).map(|(handle, pool)| (handle, pool.base)),
             crate::hle::xmem::query_page(title)
         );
@@ -8004,16 +8246,20 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
 fn refresh_constant_uploads() {
     let _site = crate::hle::cpu_profile::SiteGuard::enter(crate::hle::cpu_profile::Site::Refresh);
     let _profile = crate::hle::cpu_profile::Timer::new(&crate::hle::cpu_profile::REFRESH_NS);
-    let uploads = constant_uploads()
+    let mut book = constant_uploads()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    // A buffer with no cell was retired before this submit: nothing recorded
+    // names it, and the previous submit already waited on its fence.
+    book.release_retired();
+    crate::hle::cpu_profile::note_live_uploads(book.buffers.len() as u64);
     let log = std::env::var_os("RIPTIDE_CBV_SUBMIT").is_some();
     let scale = std::env::var_os("RIPTIDE_SCENE_SCALE").is_some();
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     // One region answer per pass: uploads that share a committed region share
     // its query. The answer is used on this thread immediately.
     let mut regions = RegionAnswers::default();
-    for upload in uploads.iter() {
+    for upload in book.buffers.values() {
         crate::hle::cpu_profile::note_refresh_upload();
         refresh_constant_upload(upload, &mut regions);
         if scale && upload.size == 1536 {
@@ -8037,10 +8283,11 @@ fn refresh_constant_uploads() {
                     std::ptr::copy_nonoverlapping(upload.cpu as *const u8, bytes.as_mut_ptr(), len)
                 };
                 eprintln!(
-                    "CBV-SUBMIT n={n} title={:#x} size={} gpu={:#x} dwords={:?}",
+                    "CBV-SUBMIT n={n} title={:#x} size={} gpu={:#x} cell={:#x} dwords={:?}",
                     upload.title,
                     upload.size,
                     upload.gpu,
+                    upload.host_handle,
                     dwords(&bytes)
                 );
             }
@@ -8120,6 +8367,8 @@ fn log_cbv_probe(desc: *const c_void, record: HeapRecord, handle: u64, host_hand
 /// title's heap initialisation creates many of these; calling D3D12Core for
 /// each one was unnecessary and was the source of the run-45/46 write AV.
 fn write_null_view(label: &'static str, record: HeapRecord, host_handle: u64, handle: u64) {
+    // The cell no longer names a constant upload.
+    forget_upload_cell(host_handle);
     let count = NULL_DESCRIPTORS.fetch_add(1, Ordering::Relaxed) + 1;
     if count <= 4 || count.is_multiple_of(4096) {
         eprintln!("DESC-NULL-WRITTEN count={count} label={label} handle={handle:#x}");
@@ -8498,6 +8747,8 @@ fn create_view_impl(
     }
     oracle_after_call(device.host, label);
     copy_view_to_shadow(record, host_handle, handle);
+    // An SRV/UAV in a cell replaces whatever CBV named it before.
+    forget_upload_cell(host_handle);
     if label == "Device.CreateShaderResourceView" {
         register_srv_descriptor(resource, host_resource, host_handle);
     }
@@ -8989,6 +9240,7 @@ extern "system" fn create_unordered_access_view(
     }
     oracle_after_call(device.host, "Device.CreateUnorderedAccessView");
     copy_view_to_shadow(record, host_handle, handle);
+    forget_upload_cell(host_handle);
     verify_view_equality(&ViewEquality {
         label: "Device.CreateUnorderedAccessView",
         is_uav: true,
@@ -9109,11 +9361,14 @@ extern "system" fn copy_descriptors(
         dst_records.push(record);
     }
     let mut src_host = Vec::with_capacity(src_starts.len());
+    let mut src_records = Vec::with_capacity(src_starts.len());
     for &start in &src_starts {
-        let Some((host_start, _)) = descriptor_copy_handle("CopyDescriptors src", start) else {
+        let Some((host_start, record)) = descriptor_copy_handle("CopyDescriptors src", start)
+        else {
             return E_INVALIDARG as u32 as u64;
         };
         src_host.push(host_start);
+        src_records.push(record);
     }
     let call = unsafe { host_method::<HostCopyDescriptors>(host, pc::device::COPY_DESCRIPTORS) };
     bracket_call(host, "Device.CopyDescriptors", || {
@@ -9141,6 +9396,33 @@ extern "system" fn copy_descriptors(
             src_host[0],
             describe_caller()
         );
+    }
+    // The destination cells now name the source cells' uploads (or none).
+    for range in 0..dst_host.len() {
+        let Some(dst_record) = dst_records.get(range) else {
+            continue;
+        };
+        let Some(&src_base) = src_host.get(range) else {
+            continue;
+        };
+        let src_stride = u64::from(
+            src_records
+                .get(range)
+                .map_or(1, |record| record.stride.max(1)),
+        );
+        let dst_stride = u64::from(dst_record.stride.max(1));
+        let index = dst_starts[range].saturating_sub(dst_record.start) / dst_stride;
+        let count = if dst_sizes[range] == u32::MAX {
+            u64::from(dst_record.logical_count).saturating_sub(index)
+        } else {
+            u64::from(dst_sizes[range])
+        };
+        for cell in 0..count {
+            carry_upload_cell(
+                src_base.saturating_add(cell.saturating_mul(src_stride)),
+                dst_host[range].saturating_add(cell.saturating_mul(dst_stride)),
+            );
+        }
     }
     for ((&dst, &host), (record, &size)) in dst_starts
         .iter()
@@ -9213,6 +9495,15 @@ extern "system" fn copy_descriptors_simple(
         // the `count` descriptors of `kind`.
         unsafe { call(host, count, dst_host, src_host, kind as u32) }
     });
+    // The destination cells now name the source cells' uploads (or none).
+    let copy_stride = u64::from(dst_record.stride.max(1));
+    let src_stride = u64::from(src_record.stride.max(1));
+    for index in 0..u64::from(count) {
+        carry_upload_cell(
+            src_host.saturating_add(index.saturating_mul(src_stride)),
+            dst_host.saturating_add(index.saturating_mul(copy_stride)),
+        );
+    }
     propagate_twin_views(
         src as u64,
         dst as u64,
@@ -16691,7 +16982,7 @@ fn resolve_tint_descriptor(this: *mut ListObject, native: &crate::hle::native_bi
         let uploads = constant_uploads()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        match uploads.iter().find(|upload| upload.gpu == gpu) {
+        match uploads.buffers.values().find(|upload| upload.gpu == gpu) {
             Some(upload) => {
                 let len = usize::try_from(upload.host_bytes.min(64)).unwrap_or(0);
                 let mut bytes = vec![0u8; len];
@@ -16967,7 +17258,8 @@ fn resolve_scene(
         let upload_text = constant_uploads()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .iter()
+            .buffers
+            .values()
             .find(|upload| upload.gpu == gpu)
             .map(|upload| {
                 let full = usize::try_from(upload.host_bytes).unwrap_or(0);
@@ -17420,7 +17712,7 @@ fn maybe_draw_check(
                 let uploads = constant_uploads()
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                if let Some(upload) = uploads.iter().find(|upload| upload.gpu == gpu)
+                if let Some(upload) = uploads.buffers.values().find(|upload| upload.gpu == gpu)
                     && upload.host_bytes >= 416
                 {
                     // SAFETY: the persistent mapping covers host_bytes.
@@ -21757,6 +22049,14 @@ extern "system" fn heap_release(this: *mut DescriptorHeapObject) -> u32 {
     if left == 0 {
         // SAFETY: the last reference releases the host heap and the wrapper.
         let host = unsafe { (*this).host };
+        if let Some(record) = heap_record_for_host(host) {
+            let end = record.host_start.saturating_add(
+                u64::from(record.stride).saturating_mul(u64::from(record.host_count)),
+            );
+            if record.host_start != 0 {
+                drop_heap_uploads(record.host_start, end);
+            }
+        }
         unregister_heap(unsafe { (*this).start }, unsafe { (*this).host_start });
         if !host.is_null() {
             unsafe { host_release(host) };

@@ -49,6 +49,7 @@ pub(crate) struct Counts {
     pub(crate) vq_other: u64,
     pub(crate) refresh_uploads: u64,
     pub(crate) refresh_regions: u64,
+    pub(crate) live_uploads: u64,
 }
 
 impl Counts {
@@ -69,6 +70,7 @@ impl Counts {
         vq_other: 0,
         refresh_uploads: 0,
         refresh_regions: 0,
+        live_uploads: 0,
     };
 
     /// The difference from an earlier sample: the window between two reports.
@@ -90,6 +92,8 @@ impl Counts {
             vq_other: self.vq_other.saturating_sub(earlier.vq_other),
             refresh_uploads: self.refresh_uploads.saturating_sub(earlier.refresh_uploads),
             refresh_regions: self.refresh_regions.saturating_sub(earlier.refresh_regions),
+            // A gauge, not a total: the window carries the latest value.
+            live_uploads: self.live_uploads,
         }
     }
 }
@@ -119,6 +123,10 @@ counter!(REFRESH_UPLOADS, "Constant uploads refreshed.");
 counter!(
     REFRESH_REGIONS,
     "VirtualQuery answers taken during constant refreshes."
+);
+counter!(
+    LIVE_UPLOADS,
+    "Constant upload buffers named by a descriptor cell."
 );
 
 /// The instrumented entry point a `VirtualQuery` was made under. The profile
@@ -246,6 +254,11 @@ pub(crate) fn note_refresh_region() {
     REFRESH_REGIONS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The gauge: how many upload buffers the descriptor cells name right now.
+pub(crate) fn note_live_uploads(live: u64) {
+    LIVE_UPLOADS.store(live, Ordering::Relaxed);
+}
+
 /// The stderr pump's one write: its bytes and its time.
 pub(crate) fn note_stderr(bytes: usize, elapsed: std::time::Duration) {
     STDERR_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
@@ -275,13 +288,14 @@ pub(crate) fn snapshot() -> Counts {
         vq_other: VQ_BY_SITE[Site::Other.index()].load(Ordering::Relaxed),
         refresh_uploads: REFRESH_UPLOADS.load(Ordering::Relaxed),
         refresh_regions: REFRESH_REGIONS.load(Ordering::Relaxed),
+        live_uploads: LIVE_UPLOADS.load(Ordering::Relaxed),
     }
 }
 
 /// The one `CPU-PROFILE` line, integers only, microseconds from nanoseconds.
 pub(crate) fn render(frame: u64, window: Counts) -> String {
     format!(
-        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={}",
+        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={}",
         window.vq_calls,
         window.vq_ns / 1_000,
         window.refresh_ns / 1_000,
@@ -297,7 +311,8 @@ pub(crate) fn render(frame: u64, window: Counts) -> String {
         window.vq_tables,
         window.vq_other,
         window.refresh_uploads,
-        window.refresh_regions
+        window.refresh_regions,
+        window.live_uploads
     )
 }
 
@@ -336,6 +351,7 @@ mod tests {
             vq_other: 0,
             refresh_uploads: 0,
             refresh_regions: 0,
+            live_uploads: 0,
         }
     }
 
@@ -378,10 +394,11 @@ mod tests {
             vq_other: 5,
             refresh_uploads: 11,
             refresh_regions: 3,
+            live_uploads: 7,
         };
         assert_eq!(
             render(120, window),
-            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3"
+            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7"
         );
     }
 
@@ -389,7 +406,7 @@ mod tests {
     fn a_render_of_zero_counters_still_names_the_frame() {
         assert_eq!(
             render(60, Counts::ZERO),
-            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0"
+            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0"
         );
     }
 }
