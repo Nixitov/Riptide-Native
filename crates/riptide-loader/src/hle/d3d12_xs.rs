@@ -5880,6 +5880,7 @@ fn mirror_bound_table(
     slot: usize,
     label: &'static str,
 ) {
+    let _site = crate::hle::cpu_profile::SiteGuard::enter(crate::hle::cpu_profile::Site::Tables);
     let Some(riptide_render::roots::TitleRoot::Table { offset }) = native
         .binding
         .roots()
@@ -6957,12 +6958,22 @@ fn ia_bytes_summary(bytes: &[u8]) -> (usize, String) {
 /// page-table read only when the VA is not directly readable. A zero-length or
 /// unreadable range returns `None` without a dereference.
 fn read_ia_bytes(address: u64, len: usize) -> Option<(Vec<u8>, &'static str)> {
+    read_ia_bytes_known(address, len, false)
+}
+
+/// `read_ia_bytes` when the caller already proved the whole span readable
+/// through `ia_view_guard`; the second `VirtualQuery` is then skipped.
+fn read_ia_bytes_known(
+    address: u64,
+    len: usize,
+    known_readable: bool,
+) -> Option<(Vec<u8>, &'static str)> {
     if len == 0 {
         return None;
     }
-    if title_pointer(address as usize, len).is_ok() {
+    if known_readable || title_pointer(address as usize, len).is_ok() {
         let mut bytes = vec![0u8; len];
-        // SAFETY: title_pointer checked the whole span is readable.
+        // SAFETY: title_pointer, or the caller's guard, checked the span.
         unsafe {
             std::ptr::copy_nonoverlapping(address as *const u8, bytes.as_mut_ptr(), len);
         }
@@ -7510,11 +7521,14 @@ fn upload_committed_ia(
     // IA buffers bound from title memory are whole ranges (the console's index
     // and vertex buffers are hundreds of KB to a few MB), not the small
     // one-time copy `ia_upload_eligible` gates. Cap at 16 MiB.
-    let _committed = ia_view_guard(address, size)?;
+    let committed = ia_view_guard(address, size)?;
     let len = size as usize; // The title writes the host mapping at the bind VA; the model shadow can be
     // stale or zero. Prefer the host bytes, and only fall back to the page
     // table when the range is not directly readable.
-    let Some((bytes, source)) = read_ia_bytes(address, len) else {
+    // The guard already proved a host-readable run for the whole view, so the
+    // second `VirtualQuery` (`title_pointer`) is skipped.
+    let known_readable = committed >= u64::from(size);
+    let Some((bytes, source)) = read_ia_bytes_known(address, len, known_readable) else {
         static FAILS: AtomicU64 = AtomicU64::new(0);
         if FAILS.fetch_add(1, Ordering::Relaxed) < 8 {
             eprintln!(
@@ -7535,8 +7549,12 @@ fn upload_committed_ia(
         {
             // SAFETY: the persistent mapping holds `len` bytes; the GPU may
             // read while we refresh, which is the console's own UMA behaviour.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), state.cpu as *mut u8, len) };
-            state.hash = hash;
+            // The bytes are already hashed, so an unchanged buffer is not
+            // copied again: the title rewrites many of these every frame.
+            if state.hash != hash {
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), state.cpu as *mut u8, len) };
+                state.hash = hash;
+            }
             return Some(state.gpu);
         }
         if states.len() >= 4096 {
@@ -7906,6 +7924,7 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
 /// submit entry: the reference copies constants when the list is submitted, not
 /// once at view creation.
 fn refresh_constant_uploads() {
+    let _site = crate::hle::cpu_profile::SiteGuard::enter(crate::hle::cpu_profile::Site::Refresh);
     let _profile = crate::hle::cpu_profile::Timer::new(&crate::hle::cpu_profile::REFRESH_NS);
     let uploads = constant_uploads()
         .lock()
@@ -8445,6 +8464,7 @@ extern "system" fn create_constant_buffer_view(
     desc: *const c_void,
     handle: u64,
 ) -> u64 {
+    let _site = crate::hle::cpu_profile::SiteGuard::enter(crate::hle::cpu_profile::Site::CreateCbv);
     let _profile = crate::hle::cpu_profile::Timer::new(&crate::hle::cpu_profile::CREATE_CBV_NS);
     if this.is_null() || handle == 0 {
         eprintln!(
@@ -9621,7 +9641,8 @@ fn create_placed_view_impl(
     }
     // DIAGNOSTIC (RIPTIDE_DEVICE_REMOVED_PROBE): the first placed view after
     // which the device is gone prints everything the host was given.
-    if std::env::var_os("RIPTIDE_DEVICE_REMOVED_PROBE").is_some() && device_reason(device.host) != S_OK
+    if std::env::var_os("RIPTIDE_DEVICE_REMOVED_PROBE").is_some()
+        && device_reason(device.host) != S_OK
     {
         static ONCE: AtomicBool = AtomicBool::new(false);
         if !ONCE.swap(true, Ordering::Relaxed) {
@@ -10804,6 +10825,7 @@ fn execute_lists(
     lists: *const *mut c_void,
     label: &'static str,
 ) -> i32 {
+    let _site = crate::hle::cpu_profile::SiteGuard::enter(crate::hle::cpu_profile::Site::Execute);
     let _profile = crate::hle::cpu_profile::Timer::new(&crate::hle::cpu_profile::EXECUTE_NS);
     if this.is_null() {
         eprintln!("D3D12-QUEUE submit {label} null queue -> E_INVALIDARG");
@@ -15626,6 +15648,7 @@ fn resolve_ia_buffer_address(
     address: u64,
     size: u32,
 ) -> Option<u64> {
+    let _site = crate::hle::cpu_profile::SiteGuard::enter(crate::hle::cpu_profile::Site::Resolve);
     let _profile = crate::hle::cpu_profile::Timer::new(&crate::hle::cpu_profile::RESOLVE_NS);
     resolve_ia_buffer_with(label, address, size, || {
         upload_committed_ia(this, label, address, size)
@@ -20666,20 +20689,14 @@ fn readable(address: u64, bytes: usize) -> bool {
     if address == 0 {
         return false;
     }
-    // SAFETY: our own address space; the structure is ours.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let read = unsafe {
-        crate::hle::cpu_profile::timed_virtual_query(
-            address as *const c_void,
-            &mut info,
-            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-        )
+    // Same test as before, through the committed-range cache: a title heap
+    // write target is usually a page one of our allocations already described.
+    let Some((base, _allocation, region, state, protect)) = query_mbi(address) else {
+        return false;
     };
-    read != 0
-        && info.State == MEM_COMMIT
-        && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
-        && (address as usize).saturating_add(bytes)
-            <= (info.BaseAddress as usize).saturating_add(info.RegionSize)
+    state == MEM_COMMIT
+        && protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+        && (address as usize).saturating_add(bytes) <= base.saturating_add(region)
 }
 
 fn read_value(address: u64, wide: bool) -> Option<u64> {
@@ -24545,6 +24562,7 @@ impl ShadowBuffer {
                 )
             };
             if !ptr.is_null() {
+                crate::hle::region_cache::bump();
                 return Some(Self {
                     ptr: ptr.cast::<u8>(),
                     alloc_len,
@@ -24632,6 +24650,7 @@ impl Drop for ShadowBuffer {
             // SAFETY: allocated by VirtualAlloc with this base; releasing the
             // whole reservation ignores the size.
             unsafe { VirtualFree(self.ptr.cast::<c_void>(), 0, MEM_RELEASE) };
+            crate::hle::region_cache::bump();
             return;
         }
         if let Ok(layout) = std::alloc::Layout::from_size_align(self.alloc_len, SHADOW_PAGE) {

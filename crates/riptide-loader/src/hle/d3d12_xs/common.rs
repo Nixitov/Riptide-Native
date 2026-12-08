@@ -411,6 +411,15 @@ pub(super) fn describe_caller() -> String {
 }
 
 pub(super) fn query_mbi(address: u64) -> Option<(usize, usize, usize, u32, u32)> {
+    if let Some(hit) = crate::hle::region_cache::lookup(address, 0) {
+        return Some((
+            hit.base as usize,
+            hit.base as usize,
+            usize::try_from(hit.end.saturating_sub(hit.base)).unwrap_or(usize::MAX),
+            hit.state,
+            hit.protect,
+        ));
+    }
     let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out structure and its size.
     let read = unsafe {
@@ -420,6 +429,16 @@ pub(super) fn query_mbi(address: u64) -> Option<(usize, usize, usize, u32, u32)>
             std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
         )
     };
+    if read == 0 {
+        return None;
+    }
+    crate::hle::region_cache::remember(
+        mbi.AllocationBase as u64,
+        mbi.BaseAddress as u64,
+        mbi.RegionSize as u64,
+        mbi.State,
+        mbi.Protect,
+    );
     (read != 0).then_some((
         mbi.BaseAddress as usize,
         mbi.AllocationBase as usize,

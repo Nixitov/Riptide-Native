@@ -41,6 +41,12 @@ pub(crate) struct Counts {
     pub(crate) execute_ns: u64,
     pub(crate) stderr_bytes: u64,
     pub(crate) stderr_write_ns: u64,
+    pub(crate) vq_refresh: u64,
+    pub(crate) vq_resolve: u64,
+    pub(crate) vq_cbv: u64,
+    pub(crate) vq_exec: u64,
+    pub(crate) vq_tables: u64,
+    pub(crate) vq_other: u64,
 }
 
 impl Counts {
@@ -53,6 +59,12 @@ impl Counts {
         execute_ns: 0,
         stderr_bytes: 0,
         stderr_write_ns: 0,
+        vq_refresh: 0,
+        vq_resolve: 0,
+        vq_cbv: 0,
+        vq_exec: 0,
+        vq_tables: 0,
+        vq_other: 0,
     };
 
     /// The difference from an earlier sample: the window between two reports.
@@ -66,6 +78,12 @@ impl Counts {
             execute_ns: self.execute_ns.saturating_sub(earlier.execute_ns),
             stderr_bytes: self.stderr_bytes.saturating_sub(earlier.stderr_bytes),
             stderr_write_ns: self.stderr_write_ns.saturating_sub(earlier.stderr_write_ns),
+            vq_refresh: self.vq_refresh.saturating_sub(earlier.vq_refresh),
+            vq_resolve: self.vq_resolve.saturating_sub(earlier.vq_resolve),
+            vq_cbv: self.vq_cbv.saturating_sub(earlier.vq_cbv),
+            vq_exec: self.vq_exec.saturating_sub(earlier.vq_exec),
+            vq_tables: self.vq_tables.saturating_sub(earlier.vq_tables),
+            vq_other: self.vq_other.saturating_sub(earlier.vq_other),
         }
     }
 }
@@ -91,6 +109,74 @@ counter!(
     STDERR_WRITE_NS,
     "Nanoseconds the stderr pump spent writing."
 );
+
+/// The instrumented entry point a `VirtualQuery` was made under. The profile
+/// line reports one count per site so the redundant caller is visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Site {
+    Other,
+    Refresh,
+    Resolve,
+    CreateCbv,
+    Execute,
+    Tables,
+}
+
+impl Site {
+    fn index(self) -> usize {
+        match self {
+            Site::Other => 0,
+            Site::Refresh => 1,
+            Site::Resolve => 2,
+            Site::CreateCbv => 3,
+            Site::Execute => 4,
+            Site::Tables => 5,
+        }
+    }
+}
+
+static VQ_BY_SITE: [AtomicU64; 6] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+thread_local! {
+    static CURRENT_SITE: std::cell::Cell<Site> = const { std::cell::Cell::new(Site::Other) };
+}
+
+/// Marks the current thread as running inside one instrumented entry point.
+/// Off is a no-op guard with no thread-local write.
+pub(crate) struct SiteGuard {
+    previous: Option<Site>,
+}
+
+impl SiteGuard {
+    pub(crate) fn enter(site: Site) -> Self {
+        if !enabled() {
+            return Self { previous: None };
+        }
+        let previous = CURRENT_SITE.with(|current| current.replace(site));
+        Self {
+            previous: Some(previous),
+        }
+    }
+}
+
+impl Drop for SiteGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous {
+            CURRENT_SITE.with(|current| current.set(previous));
+        }
+    }
+}
+
+fn current_site() -> Site {
+    CURRENT_SITE.with(std::cell::Cell::get)
+}
 
 /// Times one call inside a named counter; nothing is created when off.
 pub(crate) struct Timer {
@@ -135,6 +221,7 @@ pub(crate) unsafe fn timed_virtual_query(
     let read = unsafe { VirtualQuery(address, info, length) };
     VQ_CALLS.fetch_add(1, Ordering::Relaxed);
     VQ_NS.fetch_add(nanos(start.elapsed()), Ordering::Relaxed);
+    VQ_BY_SITE[current_site().index()].fetch_add(1, Ordering::Relaxed);
     read
 }
 
@@ -159,13 +246,19 @@ pub(crate) fn snapshot() -> Counts {
         execute_ns: EXECUTE_NS.load(Ordering::Relaxed),
         stderr_bytes: STDERR_BYTES.load(Ordering::Relaxed),
         stderr_write_ns: STDERR_WRITE_NS.load(Ordering::Relaxed),
+        vq_refresh: VQ_BY_SITE[Site::Refresh.index()].load(Ordering::Relaxed),
+        vq_resolve: VQ_BY_SITE[Site::Resolve.index()].load(Ordering::Relaxed),
+        vq_cbv: VQ_BY_SITE[Site::CreateCbv.index()].load(Ordering::Relaxed),
+        vq_exec: VQ_BY_SITE[Site::Execute.index()].load(Ordering::Relaxed),
+        vq_tables: VQ_BY_SITE[Site::Tables.index()].load(Ordering::Relaxed),
+        vq_other: VQ_BY_SITE[Site::Other.index()].load(Ordering::Relaxed),
     }
 }
 
 /// The one `CPU-PROFILE` line, integers only, microseconds from nanoseconds.
 pub(crate) fn render(frame: u64, window: Counts) -> String {
     format!(
-        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={}",
+        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={}",
         window.vq_calls,
         window.vq_ns / 1_000,
         window.refresh_ns / 1_000,
@@ -173,7 +266,13 @@ pub(crate) fn render(frame: u64, window: Counts) -> String {
         window.create_cbv_ns / 1_000,
         window.execute_ns / 1_000,
         window.stderr_bytes,
-        window.stderr_write_ns / 1_000
+        window.stderr_write_ns / 1_000,
+        window.vq_refresh,
+        window.vq_resolve,
+        window.vq_cbv,
+        window.vq_exec,
+        window.vq_tables,
+        window.vq_other
     )
 }
 
@@ -204,6 +303,12 @@ mod tests {
             execute_ns: 40_000,
             stderr_bytes: 1_000,
             stderr_write_ns: 500,
+            vq_refresh: 0,
+            vq_resolve: 0,
+            vq_cbv: 0,
+            vq_exec: 0,
+            vq_tables: 0,
+            vq_other: 0,
         }
     }
 
@@ -238,10 +343,16 @@ mod tests {
             execute_ns: 5_000_500,
             stderr_bytes: 1_234_567,
             stderr_write_ns: 400_000,
+            vq_refresh: 9_000,
+            vq_resolve: 2_000,
+            vq_cbv: 800,
+            vq_exec: 500,
+            vq_tables: 40,
+            vq_other: 5,
         };
         assert_eq!(
             render(120, window),
-            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400"
+            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5"
         );
     }
 
@@ -249,7 +360,7 @@ mod tests {
     fn a_render_of_zero_counters_still_names_the_frame() {
         assert_eq!(
             render(60, Counts::ZERO),
-            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0"
+            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0"
         );
     }
 }

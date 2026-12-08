@@ -242,6 +242,12 @@ fn mapping_trace() -> bool {
 }
 
 pub(crate) fn note_mapping(kind: &'static str, address: u64, bytes: u64, host: u64) {
+    // Every host mapping invalidates the committed-range cache; a committed
+    // range also becomes cacheable (a reserve is not readable yet).
+    crate::hle::region_cache::bump();
+    if kind != "XMemVirtualAlloc.reserve" {
+        crate::hle::region_cache::note_owned(host, bytes);
+    }
     if !mapping_trace() || address == 0 {
         return;
     }
@@ -716,10 +722,12 @@ extern "system" fn xmem_free_default(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
     }
+    crate::hle::region_cache::bump();
     if attributes & (1 << 33) != 0 {
         let reserved = reservations().remove(&(address as usize));
         if let Some(reserved) = reserved {
             model_release(address as usize, reserved.size);
+            crate::hle::region_cache::forget(address as u64);
         }
         // SAFETY: a whole reservation from `xmem_virtual_alloc`.
         unsafe { VirtualFree(address, 0, MEM_RELEASE) };
@@ -772,6 +780,7 @@ extern "system" fn xmem_alloc(size: usize, attributes: u64) -> *mut c_void {
 }
 
 extern "system" fn xmem_free(address: *mut c_void, attributes: u64) {
+    crate::hle::region_cache::bump();
     if let Some((_, free)) = hooks() {
         // SAFETY: the title's own routine of this type.
         let free: extern "system" fn(*mut c_void, u64) = unsafe { std::mem::transmute(*free) };
@@ -965,6 +974,7 @@ fn unmap_frames(address: u64, count: u32) -> Result<(), String> {
         return Ok(());
     }
     let _ = space().unmap(address, count as usize);
+    crate::hle::region_cache::forget(address);
     let view = MEMORY_MAPPED_VIEW_ADDRESS {
         Value: address as *mut c_void,
     };

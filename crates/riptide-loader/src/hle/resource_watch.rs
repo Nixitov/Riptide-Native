@@ -126,9 +126,16 @@ fn protect(address: u64, len: u64, protection: u32) -> bool {
     if len == 0 {
         return false;
     }
+    // Guarding changes the page's VirtualQuery answer; invalidate the
+    // committed-range cache around the change.
+    crate::hle::region_cache::bump();
     let mut old = 0u32;
     // SAFETY: the caller passes a range inside the process's own address space.
-    unsafe { VirtualProtect(address as *const c_void, len as usize, protection, &mut old) != 0 }
+    let changed = unsafe {
+        VirtualProtect(address as *const c_void, len as usize, protection, &mut old) != 0
+    };
+    crate::hle::region_cache::bump();
+    changed
 }
 
 /// Observe the first CPU touch of every page in `[address, address + len)` for
