@@ -16,6 +16,7 @@ pub(crate) mod failure;
 pub mod files;
 pub(crate) mod fps;
 pub mod gameinput;
+pub(crate) mod gameinput_live;
 pub mod image_patch;
 pub mod kernel;
 pub mod memory;

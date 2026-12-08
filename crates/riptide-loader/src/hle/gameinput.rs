@@ -15,6 +15,7 @@ use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
+use super::gameinput_live;
 use super::{HleExport, HleModule};
 
 pub const S_OK: i32 = 0;
@@ -151,20 +152,26 @@ missing_method!(set_focus_policy, "SetFocusPolicy", 0);
 // reading's `GetGamepadState`. Off by default; nothing is injected otherwise.
 
 const GAMEINPUT_KIND_GAMEPAD: u32 = 0x0004_0000;
-const GAMEPAD_MENU: u32 = 0x0000_0001; // Start
-const GAMEPAD_VIEW: u32 = 0x0000_0002;
-const GAMEPAD_A: u32 = 0x0000_0004;
-const GAMEPAD_B: u32 = 0x0000_0008;
-const GAMEPAD_X: u32 = 0x0000_0010;
-const GAMEPAD_Y: u32 = 0x0000_0020;
-const GAMEPAD_DPAD_UP: u32 = 0x0000_0100;
-const GAMEPAD_DPAD_DOWN: u32 = 0x0000_0200;
-const GAMEPAD_DPAD_LEFT: u32 = 0x0000_0400;
-const GAMEPAD_DPAD_RIGHT: u32 = 0x0000_0800;
+pub(crate) const GAMEPAD_MENU: u32 = 0x0000_0001; // Start
+pub(crate) const GAMEPAD_VIEW: u32 = 0x0000_0002;
+pub(crate) const GAMEPAD_A: u32 = 0x0000_0004;
+pub(crate) const GAMEPAD_B: u32 = 0x0000_0008;
+pub(crate) const GAMEPAD_X: u32 = 0x0000_0010;
+pub(crate) const GAMEPAD_Y: u32 = 0x0000_0020;
+// GameInputGamepadButtons (GameInput.h); 0x400/0x800 are the shoulders and
+// 0x1000/0x2000 the thumbstick clicks.
+pub(crate) const GAMEPAD_DPAD_UP: u32 = 0x0000_0040;
+pub(crate) const GAMEPAD_DPAD_DOWN: u32 = 0x0000_0080;
+pub(crate) const GAMEPAD_DPAD_LEFT: u32 = 0x0000_0100;
+pub(crate) const GAMEPAD_DPAD_RIGHT: u32 = 0x0000_0200;
+pub(crate) const GAMEPAD_LEFT_SHOULDER: u32 = 0x0000_0400;
+pub(crate) const GAMEPAD_RIGHT_SHOULDER: u32 = 0x0000_0800;
+pub(crate) const GAMEPAD_LEFT_THUMBSTICK: u32 = 0x0000_1000;
+pub(crate) const GAMEPAD_RIGHT_THUMBSTICK: u32 = 0x0000_2000;
 const DEVICE_CONNECTED: u32 = 0x0000_0001;
 
 fn vinput() -> bool {
-    std::env::var_os("RIPTIDE_VINPUT").is_some()
+    std::env::var_os("RIPTIDE_VINPUT").is_some() || gameinput_live::enabled()
 }
 
 /// `RIPTIDE_VINPUT_DEVICE=gamepad` advertises only the gamepad kind, so the
@@ -233,9 +240,30 @@ fn scripted_buttons(elapsed: u64) -> u32 {
         .ok()
         .and_then(|value| value.parse::<u64>().ok());
     if walk_from.is_some_and(|from| crate::hle::d3d12_xs::frame_count() >= from) {
+        // A one-shot sequence counts from the first poll at the walk frame.
+        static SEQUENCE: OnceLock<Option<(Vec<u32>, u64)>> = OnceLock::new();
+        let sequence = SEQUENCE.get_or_init(|| {
+            std::env::var("RIPTIDE_VINPUT_WALK_SEQ")
+                .ok()
+                .and_then(|text| parse_walk_sequence(&text))
+                .map(|steps| (steps, elapsed))
+        });
+        if let Some((steps, start)) = sequence {
+            return walk_sequence_buttons(steps, elapsed.saturating_sub(*start));
+        }
         return menu_walk_buttons(elapsed);
     }
     scripted_buttons_with(elapsed, std::env::var_os("RIPTIDE_VINPUT_MENU").is_some())
+}
+
+/// The scripted schedule only contributes while live input has not taken over;
+/// with live input on, a walk script can still ask for both (then they OR).
+fn effective_buttons(at_ms: u64) -> u32 {
+    if gameinput_live::scripted_allowed() {
+        scripted_buttons(at_ms)
+    } else {
+        0
+    }
 }
 
 /// `RIPTIDE_VINPUT_SWEEP=1`: press every pad button in turn, 2 s down and 2 s
@@ -271,6 +299,40 @@ fn menu_walk_buttons(elapsed: u64) -> u32 {
     match elapsed % 3000 {
         0..500 | 1000..1500 => GAMEPAD_DPAD_DOWN,
         2000..2500 => GAMEPAD_A,
+        _ => 0,
+    }
+}
+
+/// `RIPTIDE_VINPUT_WALK_SEQ=D,A,W,...`: a one-shot press list run from
+/// `RIPTIDE_VINPUT_WALK_FROM` instead of the repeating walk. Tokens: U D L R
+/// (D-pad), A B X Y, M (Menu), V (View), W (wait one step). `None` for an
+/// unknown token.
+fn parse_walk_sequence(text: &str) -> Option<Vec<u32>> {
+    text.split(',')
+        .map(|token| {
+            Some(match token.trim().to_ascii_uppercase().as_str() {
+                "U" => GAMEPAD_DPAD_UP,
+                "D" => GAMEPAD_DPAD_DOWN,
+                "L" => GAMEPAD_DPAD_LEFT,
+                "R" => GAMEPAD_DPAD_RIGHT,
+                "A" => GAMEPAD_A,
+                "B" => GAMEPAD_B,
+                "X" => GAMEPAD_X,
+                "Y" => GAMEPAD_Y,
+                "M" => GAMEPAD_MENU,
+                "V" => GAMEPAD_VIEW,
+                "W" => 0,
+                _ => return None,
+            })
+        })
+        .collect()
+}
+
+/// One step per second: the step's buttons for 500 ms, then released. Nothing
+/// is held after the last step.
+fn walk_sequence_buttons(steps: &[u32], elapsed: u64) -> u32 {
+    match steps.get((elapsed / 1000) as usize) {
+        Some(&buttons) if elapsed % 1000 < 500 => buttons,
         _ => 0,
     }
 }
@@ -691,6 +753,9 @@ struct ReadingObject {
     key_count: u32,
     keys: [KeyState; 2],
     buttons: u32,
+    /// `GameInputGamepadState`'s six floats, in their ABI order: left/right
+    /// trigger, then the two sticks' X/Y. Zero when live input is off.
+    axes: [f32; 6],
 }
 // SAFETY: boxed readings live for the process (never freed), the vtable is a
 // static table, and every field is plain data.
@@ -730,6 +795,26 @@ impl Stream {
             self.pump_sweep(now_ms, keys);
         } else {
             self.pump_keyboard(now_ms, keys);
+        }
+        self.pump_live(now_ms);
+    }
+
+    /// Live input has no timeline: a reading is appended whenever the merged
+    /// pad snapshot differs from the newest one, so an idle pad adds nothing
+    /// and every press or stick move reaches the title on its next poll.
+    fn pump_live(&mut self, now_ms: u64) {
+        if !gameinput_live::enabled() {
+            return;
+        }
+        let pad = gameinput_live::sample();
+        let buttons = effective_buttons(now_ms) | pad.buttons;
+        let axes = pad.axes();
+        let unchanged = self
+            .history
+            .back()
+            .is_some_and(|reading| reading.buttons == buttons && reading.axes == axes);
+        if !unchanged {
+            self.push_pad(now_ms, buttons, axes);
         }
     }
 
@@ -824,6 +909,7 @@ impl Stream {
         } else {
             (KEYBOARD_KIND, key_count, keys)
         };
+        let pad = gameinput_live::sample();
         let object = Box::new(ReadingObject {
             vtable: reading_vtable().as_ptr(),
             seq: self.next_seq,
@@ -831,8 +917,30 @@ impl Stream {
             kind,
             key_count,
             keys,
-            buttons: scripted_buttons(at_ms),
+            buttons: effective_buttons(at_ms) | pad.buttons,
+            axes: pad.axes(),
         });
+        self.record(object);
+    }
+
+    /// A live snapshot is always a gamepad reading: its payload is buttons and
+    /// axes, never keyboard keys.
+    fn push_pad(&mut self, at_ms: u64, buttons: u32, axes: [f32; 6]) {
+        self.next_seq += 1;
+        let object = Box::new(ReadingObject {
+            vtable: reading_vtable().as_ptr(),
+            seq: self.next_seq,
+            timestamp_us: at_ms * 1000,
+            kind: GAMEINPUT_KIND_GAMEPAD,
+            key_count: 0,
+            keys: [KeyState::ZERO; 2],
+            buttons,
+            axes,
+        });
+        self.record(object);
+    }
+
+    fn record(&mut self, object: Box<ReadingObject>) {
         self.history.push_back(object);
         while self.history.len() > HISTORY_CAP {
             if let Some(old) = self.history.pop_front() {
@@ -999,7 +1107,9 @@ extern "system" fn reading_false(_: *const Object, _out: *mut c_void) -> u8 {
 }
 extern "system" fn reading_gamepad(this: *const Object, out: *mut GamepadState) -> u8 {
     // SAFETY: `this` is a live reading.
-    let buttons = unsafe { as_reading(this).buttons };
+    let reading = unsafe { as_reading(this) };
+    let buttons = reading.buttons;
+    let axes = reading.axes;
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if n == 1 || n.is_multiple_of(50) {
@@ -1031,12 +1141,12 @@ extern "system" fn reading_gamepad(this: *const Object, out: *mut GamepadState) 
         unsafe {
             *out = GamepadState {
                 buttons,
-                left_trigger: 0.0,
-                right_trigger: 0.0,
-                left_x: 0.0,
-                left_y: 0.0,
-                right_x: 0.0,
-                right_y: 0.0,
+                left_trigger: axes[0],
+                right_trigger: axes[1],
+                left_x: axes[2],
+                left_y: axes[3],
+                right_x: axes[4],
+                right_y: axes[5],
             };
         }
     }
@@ -1521,6 +1631,36 @@ mod tests {
             "{} has no claim",
             module.exports[0].name
         );
+    }
+
+    #[test]
+    fn a_walk_sequence_presses_each_step_once_then_stops() {
+        let steps = parse_walk_sequence("D,A,W,U").expect("valid sequence");
+        assert_eq!(
+            steps,
+            vec![GAMEPAD_DPAD_DOWN, GAMEPAD_A, 0, GAMEPAD_DPAD_UP]
+        );
+        // Each step: pressed for 500 ms, released for 500 ms.
+        assert_eq!(walk_sequence_buttons(&steps, 0), GAMEPAD_DPAD_DOWN);
+        assert_eq!(walk_sequence_buttons(&steps, 499), GAMEPAD_DPAD_DOWN);
+        assert_eq!(walk_sequence_buttons(&steps, 500), 0);
+        assert_eq!(walk_sequence_buttons(&steps, 1000), GAMEPAD_A);
+        assert_eq!(walk_sequence_buttons(&steps, 2000), 0);
+        assert_eq!(walk_sequence_buttons(&steps, 3000), GAMEPAD_DPAD_UP);
+        // After the last step, nothing is held.
+        assert_eq!(walk_sequence_buttons(&steps, 4000), 0);
+        assert_eq!(walk_sequence_buttons(&steps, 60_000), 0);
+        assert!(parse_walk_sequence("D,Q").is_none());
+    }
+
+    #[test]
+    fn the_dpad_bits_match_gameinput_h() {
+        // GameInputGamepadButtons (GameInput.h): DPadUp 0x40, DPadDown 0x80,
+        // DPadLeft 0x100, DPadRight 0x200; 0x400/0x800 are the shoulders.
+        assert_eq!(GAMEPAD_DPAD_UP, 0x0000_0040);
+        assert_eq!(GAMEPAD_DPAD_DOWN, 0x0000_0080);
+        assert_eq!(GAMEPAD_DPAD_LEFT, 0x0000_0100);
+        assert_eq!(GAMEPAD_DPAD_RIGHT, 0x0000_0200);
     }
 
     #[test]
@@ -2015,6 +2155,26 @@ mod tests {
         assert_eq!(stream.history.len(), 1);
         assert_eq!(stream.current_seq(), 1);
         assert_eq!(stream.current_key_count(), 0);
+    }
+
+    #[test]
+    fn a_reading_without_live_input_leaves_the_axes_at_rest() {
+        let mut stream = Stream::new();
+        stream.push(0, 0);
+        let reading = stream.history.back().expect("reading");
+        assert_eq!(reading.buttons, 0);
+        assert_eq!(reading.axes, [0.0; 6]);
+        // The live snapshot keeps GameInputGamepadState's field order.
+        let pad = gameinput_live::PadState {
+            buttons: 0,
+            left_trigger: 0.1,
+            right_trigger: 0.2,
+            left_x: 0.3,
+            left_y: 0.4,
+            right_x: 0.5,
+            right_y: 0.6,
+        };
+        assert_eq!(pad.axes(), [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
     }
 
     #[test]
