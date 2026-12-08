@@ -7897,6 +7897,7 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
 /// submit entry: the reference copies constants when the list is submitted, not
 /// once at view creation.
 fn refresh_constant_uploads() {
+    let _profile = crate::hle::cpu_profile::Timer::new(&crate::hle::cpu_profile::REFRESH_NS);
     let uploads = constant_uploads()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -8431,6 +8432,7 @@ extern "system" fn create_constant_buffer_view(
     desc: *const c_void,
     handle: u64,
 ) -> u64 {
+    let _profile = crate::hle::cpu_profile::Timer::new(&crate::hle::cpu_profile::CREATE_CBV_NS);
     if this.is_null() || handle == 0 {
         eprintln!(
             "D3D12-VIEW Device.CreateConstantBufferView reject this={this:p} desc={desc:p} handle={handle:#x} (null argument)"
@@ -10737,6 +10739,7 @@ fn execute_lists(
     lists: *const *mut c_void,
     label: &'static str,
 ) -> i32 {
+    let _profile = crate::hle::cpu_profile::Timer::new(&crate::hle::cpu_profile::EXECUTE_NS);
     if this.is_null() {
         eprintln!("D3D12-QUEUE submit {label} null queue -> E_INVALIDARG");
         return E_INVALIDARG;
@@ -12588,6 +12591,7 @@ extern "system" fn queue_present_x(
         }
     });
     let presents = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::hle::cpu_profile::report(frame_count());
     if fps_enabled() {
         static START: OnceLock<std::time::Instant> = OnceLock::new();
         let start = *START.get_or_init(std::time::Instant::now);
@@ -13256,6 +13260,11 @@ fn probe_device_removed(host: *mut c_void, label: &'static str) {
         unsafe { GetCurrentThreadId() },
         device_removed_reason_name(reason)
     );
+    // A removal first seen by a creation (no submit follows: the title
+    // asserts on the failed create) still names the hung work.
+    if first && (gpu_marker_enabled() || dred_enabled()) {
+        dump_gpu_stall(host, u64::MAX, 0, label);
+    }
 }
 
 /// Device `GetDeviceRemovedReason` (PC slot 37): return the host's reason.
@@ -15477,6 +15486,7 @@ fn resolve_ia_buffer_address(
     address: u64,
     size: u32,
 ) -> Option<u64> {
+    let _profile = crate::hle::cpu_profile::Timer::new(&crate::hle::cpu_profile::RESOLVE_NS);
     resolve_ia_buffer_with(label, address, size, || {
         upload_committed_ia(this, label, address, size)
     })
@@ -20506,7 +20516,7 @@ fn readable(address: u64, bytes: usize) -> bool {
     // SAFETY: our own address space; the structure is ours.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let read = unsafe {
-        VirtualQuery(
+        crate::hle::cpu_profile::timed_virtual_query(
             address as *const c_void,
             &mut info,
             std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
