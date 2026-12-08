@@ -5681,6 +5681,10 @@ static DESC_TABLE_CELLS_LOGGED: AtomicU64 = AtomicU64::new(0);
 fn mirror_table_range(record: HeapRecord, offset: u64, count: u64) -> (u64, Vec<u64>) {
     let mut mirrored = 0;
     let mut skipped = Vec::new();
+    // Host cells this pass refreshed from the shadow, and the upload GPU each
+    // descriptor names (0 for none). The upload book adopts them afterwards:
+    // a mirrored cell can still name an upload whose source cell was rewritten.
+    let mut mirrored_cells = Vec::new();
     if record.start == 0 || record.host_start == 0 || record.stride == 0 || count == 0 {
         return (0, skipped);
     }
@@ -5728,6 +5732,14 @@ fn mirror_table_range(record: HeapRecord, offset: u64, count: u64) -> (u64, Vec<
         // SAFETY: both ranges were checked committed and distinct; the title
         // cell is kept.
         unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, stride as usize) };
+        let gpu = if stride >= 16 {
+            // SAFETY: the whole cell was checked readable above.
+            let words = unsafe { std::ptr::read_unaligned(to as *const [u32; 4]) };
+            descriptor_gpu(words).unwrap_or(0)
+        } else {
+            0
+        };
+        mirrored_cells.push((to, gpu));
         mirrored += 1;
     }
     let total = DESC_TABLE_MIRROR.fetch_add(mirrored, Ordering::Relaxed) + mirrored;
@@ -5746,6 +5758,7 @@ fn mirror_table_range(record: HeapRecord, offset: u64, count: u64) -> (u64, Vec<
             frame_count()
         );
     }
+    adopt_mirrored_cells(&mirrored_cells);
     (mirrored, skipped)
 }
 
@@ -7741,7 +7754,6 @@ struct ConstantUpload {
     size: u32,
     host_bytes: u32,
     host_handle: u64,
-    resource: usize,
     cpu: usize,
     gpu: u64,
 }
@@ -7832,6 +7844,9 @@ struct ConstantUploadBook {
     retired: Vec<ConstantUpload>,
     /// Retired before the previous submit started; released at the next one.
     aging: Vec<ConstantUpload>,
+    /// Mirrored uploads that lost every cell: kept because the title shadow can
+    /// name them again.
+    parked: Vec<ConstantUpload>,
     next_id: usize,
 }
 
@@ -7879,16 +7894,60 @@ impl ConstantUploadBook {
         }
     }
 
-    /// Release buffers no cell has named for a whole submit. Called at a submit
-    /// start. A buffer retired while lists were being recorded can still be
-    /// named by those lists' mirrored descriptor copies, and they run in the
-    /// submit that is starting; it is released one submit later, after that
-    /// submit's fence wait.
+    fn upload_id_by_gpu(&self, gpu: u64) -> Option<usize> {
+        self.buffers
+            .iter()
+            .find(|(_, upload)| upload.gpu == gpu)
+            .map(|(id, _)| *id)
+    }
+
+    /// Revive an upload the mirror still names after it was retired: the
+    /// mirrored host cell makes it reachable again, so it must be refreshed and
+    /// kept alive like any other live upload.
+    fn revive_gpu(&mut self, gpu: u64) -> Option<usize> {
+        let upload = if let Some(index) = self.retired.iter().position(|upload| upload.gpu == gpu) {
+            self.retired.remove(index)
+        } else if let Some(index) = self.aging.iter().position(|upload| upload.gpu == gpu) {
+            self.aging.remove(index)
+        } else {
+            let index = self.parked.iter().position(|upload| upload.gpu == gpu)?;
+            self.parked.remove(index)
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        self.buffers.insert(id, upload);
+        Some(id)
+    }
+
+    /// A host cell refreshed from the title shadow names whatever upload the
+    /// shadow descriptor names. Adopt it (reviving a retired one) or forget the
+    /// cell's previous upload when the shadow names none.
+    fn adopt_mirrored(&mut self, mirrored: &[(u64, u64)]) {
+        for &(_, gpu) in mirrored {
+            if gpu != 0 && self.upload_id_by_gpu(gpu).is_none() {
+                let _ = self.revive_gpu(gpu);
+            }
+        }
+        let ids: std::collections::HashMap<u64, usize> = mirrored
+            .iter()
+            .filter_map(|&(_, gpu)| {
+                (gpu != 0)
+                    .then(|| self.upload_id_by_gpu(gpu))
+                    .flatten()
+                    .map(|id| (gpu, id))
+            })
+            .collect();
+        mirror_uploads(&mut self.cells, mirrored, |gpu| ids.get(&gpu).copied());
+        self.collect_retired();
+    }
+
+    /// Retired buffers are parked, never released. A CBV descriptor's GPU
+    /// address is copied into the title shadow, and any later table mirror can
+    /// copy it back into a host cell; the retired bookkeeping cannot tell when
+    /// the title stops holding it, so freeing one risks the GPU reading it.
     fn release_retired(&mut self) {
         for upload in age_retired(&mut self.retired, &mut self.aging) {
-            // SAFETY: the host upload resource we created and mapped; no
-            // descriptor cell names it any more.
-            unsafe { host_release(upload.resource as *mut c_void) };
+            self.parked.push(upload);
         }
     }
 }
@@ -7929,6 +7988,18 @@ fn drop_heap_uploads(base: u64, end: u64) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .drop_heap(base, end);
+}
+
+/// A table mirror copied descriptor bytes from the title shadow into host
+/// cells; each copied cell names whatever upload its descriptor names.
+fn adopt_mirrored_cells(mirrored: &[(u64, u64)]) {
+    if mirrored.is_empty() {
+        return;
+    }
+    constant_uploads()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .adopt_mirrored(mirrored);
 }
 
 /// Which upload each destination descriptor cell names. Pure bookkeeping: a
@@ -7990,6 +8061,70 @@ impl CellUploads {
 
     fn get(&self, cell: u64) -> Option<usize> {
         self.cells.get(&cell).copied()
+    }
+}
+
+/// The GPU address a descriptor cell's first two dwords name, when non-zero.
+fn descriptor_gpu(words: [u32; 4]) -> Option<u64> {
+    let gpu = u64::from(words[0]) | (u64::from(words[1]) << 32);
+    (gpu != 0).then_some(gpu)
+}
+
+/// Adopt the upload a mirrored descriptor cell names: the destination cell
+/// takes the live upload with that GPU address, or forgets its own when none
+/// matches (`gpu == 0` for a cell that names no upload).
+fn mirror_uploads(
+    cells: &mut CellUploads,
+    mirrored: &[(u64, u64)],
+    live: impl Fn(u64) -> Option<usize>,
+) {
+    for &(destination, gpu) in mirrored {
+        match (gpu != 0).then(|| live(gpu)).flatten() {
+            Some(upload) => cells.write(destination, upload),
+            None => cells.clear(destination),
+        }
+    }
+}
+
+#[cfg(test)]
+mod mirror_uploads_tests {
+    use super::*;
+
+    const SOURCE: u64 = 0x1000;
+    const MIRROR: u64 = 0x2000;
+
+    #[test]
+    fn a_descriptor_names_its_upload_by_the_first_two_dwords() {
+        assert_eq!(
+            descriptor_gpu([0x1234_5678, 0x9abc_def0, 0x40, 0x0]),
+            Some(0x9abc_def0_1234_5678)
+        );
+        assert_eq!(descriptor_gpu([0, 0, 0, 0]), None);
+        assert_eq!(descriptor_gpu([0, 5, 0, 0]), Some(0x5_0000_0000));
+    }
+
+    #[test]
+    fn a_mirrored_cell_keeps_the_upload_alive_after_the_source_is_rewritten() {
+        let mut cells = CellUploads::default();
+        cells.write(SOURCE, 10);
+        mirror_uploads(&mut cells, &[(MIRROR, 0xabc0)], |gpu| {
+            (gpu == 0xabc0).then_some(10)
+        });
+        assert_eq!(cells.get(MIRROR), Some(10));
+        // The source cell is rewritten to a new upload; the mirrored cell still
+        // names the old one, so it must not be retired.
+        cells.write(SOURCE, 11);
+        assert!(cells.take_retired().is_empty());
+        assert_eq!(cells.get(MIRROR), Some(10));
+    }
+
+    #[test]
+    fn a_mirrored_cell_that_names_no_live_upload_forgets_its_own() {
+        let mut cells = CellUploads::default();
+        cells.write(MIRROR, 20);
+        mirror_uploads(&mut cells, &[(MIRROR, 0)], |_| None);
+        assert_eq!(cells.get(MIRROR), None);
+        assert_eq!(cells.take_retired(), vec![20]);
     }
 }
 
@@ -8196,13 +8331,12 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
     };
     // SAFETY: a live upload resource.
     let gpu = unsafe { gpu_fn(resource) };
-    let upload_resource = resource as usize;
+    let upload_host = resource as usize;
     let upload = ConstantUpload {
         title,
         size,
         host_bytes,
         host_handle,
-        resource: upload_resource,
         cpu: cpu as usize,
         gpu,
     };
@@ -8231,8 +8365,7 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
     );
     if cbv_probe_enabled() {
         eprintln!(
-            "CBV-TRANSLATE title={title:#x} size={size:#x} host_bytes={host_bytes:#x} host_handle={host_handle:#x} upload_host={:#x} upload_gpu={gpu:#x} pool={:?} page={:?} resource={resource_text}",
-            upload_resource,
+            "CBV-TRANSLATE title={title:#x} size={size:#x} host_bytes={host_bytes:#x} host_handle={host_handle:#x} upload_host={upload_host:#x} upload_gpu={gpu:#x} pool={:?} page={:?} resource={resource_text}",
             crate::hle::page_pool::containing(title).map(|(handle, pool)| (handle, pool.base)),
             crate::hle::xmem::query_page(title)
         );
@@ -33431,7 +33564,6 @@ mod tests {
             size: 16,
             host_bytes: 32,
             host_handle: 0,
-            resource: 0,
             cpu: upload_bytes.as_mut_ptr() as usize,
             gpu: 0,
         };
