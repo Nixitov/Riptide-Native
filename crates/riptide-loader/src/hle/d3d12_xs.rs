@@ -9619,6 +9619,18 @@ fn create_placed_view_impl(
             unsafe { create(device.host, object.host, host_desc, host_handle) }
         });
     }
+    // DIAGNOSTIC (RIPTIDE_DEVICE_REMOVED_PROBE): the first placed view after
+    // which the device is gone prints everything the host was given.
+    if std::env::var_os("RIPTIDE_DEVICE_REMOVED_PROBE").is_some() && device_reason(device.host) != S_OK
+    {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "PLACED-VIEW-REMOVED label={label} address={address:#x} resource_words={resource_words:?} view_words={view_words:?} host_view_words={host_view_words:?} object_desc={:?}",
+                object.desc
+            );
+        }
+    }
     oracle_after_call(device.host, label);
     copy_view_to_shadow(record, host_handle, handle);
     register_srv_descriptor(resource, object.host, host_handle);
