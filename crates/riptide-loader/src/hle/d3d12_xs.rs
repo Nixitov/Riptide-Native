@@ -18833,6 +18833,7 @@ extern "system" fn list_draw(
         eprintln!("D3D12-LIST DrawInstanced with a compute host pipeline -> E_NOTIMPL");
         return E_NOTIMPL as u32 as u64;
     }
+    draw_diag_emit(this, native, "draw", vertices);
     note_ia_draw_pipelines(native);
     LAST_DRAW_VERTICES.store(vertices as u32, Ordering::Relaxed);
     LAST_DRAW_FIRST.store(first as u32, Ordering::Relaxed);
@@ -19204,6 +19205,7 @@ extern "system" fn list_draw_indexed(
         eprintln!("D3D12-LIST DrawIndexedInstanced with a compute host pipeline -> E_NOTIMPL");
         return E_NOTIMPL as u32 as u64;
     }
+    draw_diag_emit(this, native, "draw_indexed", indices);
     note_ia_draw_pipelines(native);
     LAST_DRAW_VERTICES.store(indices as u32, Ordering::Relaxed);
     LAST_DRAW_FIRST.store(first as u32, Ordering::Relaxed);
@@ -19568,6 +19570,340 @@ fn log_draw_id(native: &crate::hle::native_bind::ListNative, kind: &str, count: 
         pipeline.dsv_format,
         pipeline.rtv_format
     );
+}
+
+/// DIAGNOSTIC: `RIPTIDE_DRAW_DIAG=<from_frame>` names the first 64 draws of
+/// frames `from..from+40`, with the root-table SRV textures and their content
+/// state. Off by default; one line per draw, no host calls of its own.
+struct DrawDiagView<'a> {
+    frame: u64,
+    seq: u64,
+    kind: &'static str,
+    idx_count: usize,
+    pso: usize,
+    ps_len: usize,
+    vs_len: usize,
+    viewport: [f32; 6],
+    scissor: [i32; 4],
+    rtv_fmt: u32,
+    dsv: u32,
+    srv: usize,
+    tex: Vec<(u64, &'a str)>,
+}
+
+struct DrawDiagHeader {
+    frame: u64,
+    rtv: usize,
+    clear: Option<[f32; 4]>,
+    load: &'static str,
+    offscreen_title: u64,
+    offscreen_draws: u64,
+    offscreen_clears: u64,
+}
+
+fn draw_diag_frame_selected(from: u64, frame: u64) -> bool {
+    frame >= from && frame < from.saturating_add(40)
+}
+
+fn draw_diag_seq_selected(seq: u64) -> bool {
+    seq < 64
+}
+
+fn draw_diag_line(view: &DrawDiagView) -> String {
+    let tex = if view.tex.is_empty() {
+        "none".to_owned()
+    } else {
+        view.tex
+            .iter()
+            .map(|(gpu, flag)| format!("{gpu:#x}:{flag}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "DRAW-DIAG frame={} seq={} kind={} idx_count={} pso={:#x} ps_len={} vs_len={} viewport={:.1},{:.1},{:.1},{:.1} scissor={},{},{},{} rtv_fmt={} dsv={} srv={} tex={}",
+        view.frame,
+        view.seq,
+        view.kind,
+        view.idx_count,
+        view.pso,
+        view.ps_len,
+        view.vs_len,
+        view.viewport[0],
+        view.viewport[1],
+        view.viewport[2],
+        view.viewport[3],
+        view.scissor[0],
+        view.scissor[1],
+        view.scissor[2],
+        view.scissor[3],
+        view.rtv_fmt,
+        view.dsv,
+        view.srv,
+        tex
+    )
+}
+
+fn draw_diag_header_line(header: &DrawDiagHeader) -> String {
+    let clear = header.clear.map_or_else(
+        || "none".to_owned(),
+        |color| {
+            format!(
+                "[{:.3},{:.3},{:.3},{:.3}]",
+                color[0], color[1], color[2], color[3]
+            )
+        },
+    );
+    format!(
+        "DRAW-DIAG-FRAME frame={} rtv={:#x} clear={} load={} offscreen_title={:#x} offscreen_draws={} offscreen_clears={}",
+        header.frame,
+        header.rtv,
+        clear,
+        header.load,
+        header.offscreen_title,
+        header.offscreen_draws,
+        header.offscreen_clears
+    )
+}
+
+fn draw_diag_from() -> Option<u64> {
+    static FROM: OnceLock<Option<u64>> = OnceLock::new();
+    *FROM.get_or_init(|| {
+        std::env::var("RIPTIDE_DRAW_DIAG")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    })
+}
+
+static DRAW_DIAG_LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static DRAW_DIAG_SEQ: AtomicU64 = AtomicU64::new(0);
+static DRAW_DIAG_HEADER_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static DRAW_DIAG_PSO: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+type DrawDiagClears = Mutex<HashMap<usize, (u64, [f32; 4])>>;
+type DrawDiagTextures = Mutex<HashSet<(usize, u64)>>;
+static DRAW_DIAG_CLEARS: OnceLock<DrawDiagClears> = OnceLock::new();
+static DRAW_DIAG_TEXTURE_UPLOADS: OnceLock<DrawDiagTextures> = OnceLock::new();
+
+fn draw_diag_note_pso(pipeline: usize, host_pso: usize) {
+    if draw_diag_from().is_some() {
+        DRAW_DIAG_PSO
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(pipeline, host_pso);
+    }
+}
+
+fn draw_diag_note_clear(resource: usize, color: [f32; 4]) {
+    if draw_diag_from().is_some() {
+        DRAW_DIAG_CLEARS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(resource, (frame_count(), color));
+    }
+}
+
+fn draw_diag_note_texture_upload(host: usize, title: u64) {
+    if draw_diag_from().is_some() {
+        DRAW_DIAG_TEXTURE_UPLOADS
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert((host, title));
+    }
+}
+
+/// Content state for one bound SRV resource. `uploaded` uses the small-SRV
+/// upload book (`srv_upload_states`), the root-SRV book and the MAP-UPLOAD
+/// texture marker; `empty` is a host resource with no upload marker.
+fn draw_diag_content(host: usize, title: u64, windowed: bool) -> &'static str {
+    if windowed {
+        return "console";
+    }
+    if host == 0 {
+        return "missing";
+    }
+    let small = srv_upload_states()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .any(|state| state.host == host);
+    let texture = DRAW_DIAG_TEXTURE_UPLOADS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(&(host, title));
+    let root = ROOT_SRV_UPLOADED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .is_some_and(|seen| seen.contains(&(host, title)));
+    if small || texture || root {
+        "uploaded"
+    } else {
+        "empty"
+    }
+}
+
+/// Walk the bound root tables exactly as `DESC-TABLE-RANGE` does: the table
+/// ranges come from `root_table_ranges`, the cells from `heap_record`. A cell's
+/// host descriptor dwords name its `SrvRecord` (host resource and description);
+/// an unresolved nonzero descriptor is a console/window cell.
+fn draw_diag_srvs(
+    this: *mut ListObject,
+    native: &crate::hle::native_bind::ListNative,
+) -> (usize, Vec<(u64, &'static str)>) {
+    // SAFETY: the caller checked the list is non-null and live.
+    let record = unsafe { (*this).heap_record };
+    let stride = u64::from(record.stride.max(32));
+    let mut seen = HashSet::new();
+    let mut textures = Vec::new();
+    let mut count = 0usize;
+    for (slot, root) in native.binding.roots().iter().enumerate() {
+        let Some(riptide_render::roots::TitleRoot::Table { offset }) = root.as_ref() else {
+            continue;
+        };
+        let offset = *offset;
+        let range = root_range_count(this, slot, "graphics table").clamp(4, 32);
+        let windowed = stride != 0 && offset / stride >= u64::from(record.host_count);
+        for cell in 0..range {
+            let off = offset.saturating_add(cell.saturating_mul(stride));
+            let title_at = record.start.saturating_add(off);
+            let host_at = record.host_start.saturating_add(off);
+            let title_words = if !windowed && title_at != 0 && desc_readable(title_at as usize, 32)
+            {
+                // SAFETY: desc_readable checked the 32-byte title cell.
+                Some(unsafe { std::ptr::read_unaligned(title_at as *const [u32; 8]) })
+            } else {
+                None
+            };
+            let host_words = if host_at != 0 && desc_readable(host_at as usize, 32) {
+                // SAFETY: desc_readable checked the 32-byte host cell.
+                Some(unsafe { std::ptr::read_unaligned(host_at as *const [u32; 8]) })
+            } else {
+                None
+            };
+            let Some(words) = title_words.or(host_words) else {
+                continue;
+            };
+            let gpu = u64::from(words[0]) | (u64::from(words[1]) << 32);
+            if gpu == 0 || !seen.insert(gpu) {
+                continue;
+            }
+            let record = host_words.and_then(|words| {
+                srv_descriptors()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&words)
+                    .map(|record| (record.host, record.title, record.desc))
+            });
+            let (is_texture, state) = if let Some((host, title, desc)) = record {
+                if desc.dimension == 1 {
+                    (false, "empty")
+                } else {
+                    (true, draw_diag_content(host, title, windowed))
+                }
+            } else if let Some((host, title, _, desc)) = resource_by_gpu(gpu) {
+                if desc.dimension == 1 {
+                    (false, "empty")
+                } else {
+                    (true, draw_diag_content(host, title, windowed))
+                }
+            } else if windowed || host_words.is_some() {
+                (true, "console")
+            } else {
+                (true, "unknown")
+            };
+            if is_texture {
+                count += 1;
+                if textures.len() < 4 {
+                    textures.push((gpu, state));
+                }
+            }
+        }
+    }
+    (count, textures)
+}
+
+fn draw_diag_emit(
+    this: *mut ListObject,
+    native: &crate::hle::native_bind::ListNative,
+    kind: &'static str,
+    idx_count: usize,
+) {
+    let Some(from) = draw_diag_from() else {
+        return;
+    };
+    let frame = frame_count();
+    if !draw_diag_frame_selected(from, frame) {
+        return;
+    }
+    if DRAW_DIAG_LAST_FRAME.swap(frame, Ordering::AcqRel) != frame {
+        DRAW_DIAG_SEQ.store(0, Ordering::Release);
+    }
+    let seq = DRAW_DIAG_SEQ.fetch_add(1, Ordering::AcqRel);
+    if !draw_diag_seq_selected(seq) {
+        return;
+    }
+    if DRAW_DIAG_HEADER_FRAME.swap(frame, Ordering::AcqRel) != frame {
+        // SAFETY: the caller checked the list is non-null and live.
+        let target = unsafe {
+            if (*this).target_count > 0 {
+                (*this).target_resources[0]
+            } else {
+                0
+            }
+        };
+        let clear = DRAW_DIAG_CLEARS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&target)
+            .copied()
+            .filter(|(at, _)| *at == frame)
+            .map(|(_, color)| color);
+        let header = DrawDiagHeader {
+            frame,
+            rtv: target,
+            clear,
+            load: "unknown",
+            offscreen_title: OFFSCREEN_TITLE.load(Ordering::Relaxed),
+            offscreen_draws: OFFSCREEN_RTV_DRAWS.load(Ordering::Relaxed),
+            offscreen_clears: OFFSCREEN_CLEARS.load(Ordering::Relaxed),
+        };
+        eprintln!("{}", draw_diag_header_line(&header));
+    }
+    let pipeline = &native.binding.pipeline;
+    let pso = DRAW_DIAG_PSO
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&(std::sync::Arc::as_ptr(pipeline) as usize))
+        .copied()
+        .unwrap_or(0);
+    let (srv, tex) = draw_diag_srvs(this, native);
+    let viewport = *LAST_VIEWPORT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let scissor = *LAST_SCISSOR
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let view = DrawDiagView {
+        frame,
+        seq,
+        kind,
+        idx_count,
+        pso,
+        ps_len: pipeline.host.dxil.len(),
+        vs_len: pipeline.vs.as_ref().map_or(0, |vs| vs.dxil.len()),
+        viewport,
+        scissor,
+        rtv_fmt: pipeline.rtv_format,
+        dsv: pipeline.dsv_format,
+        srv,
+        tex,
+    };
+    eprintln!("{}", draw_diag_line(&view));
 }
 
 /// DIAGNOSTIC: `RIPTIDE_SKIP_DRAW_AFTER=<frame>` drops host draws from that
@@ -20126,6 +20462,7 @@ extern "system" fn list_pipeline(
         );
         return E_FAIL as u32 as u64;
     };
+    draw_diag_note_pso(std::sync::Arc::as_ptr(&pipeline) as usize, host_pso);
     if let Some(formats) = pso_input_formats()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -21266,6 +21603,7 @@ extern "system" fn list_clear_rtv(
     ia_trace_touch("clear_rtv", title, 1, true, "ClearRenderTargetView");
     frame_graph_note_clear(resource, color, title);
     order_note_clear(resource, title, color);
+    draw_diag_note_clear(resource, color);
     if frame_probe_active() {
         eprintln!(
             "FRAME-PROBE clear frame={} rtv={handle:#x} resource={resource:#x} title={title:#x} color=[{:.3},{:.3},{:.3},{:.3}] draws_in_frame={} rects={}",
@@ -27313,6 +27651,7 @@ fn upload_texture_shadow(
     // SAFETY: the fence completed, so the copy no longer reads the buffer.
     unsafe { host_release(upload) };
     crate::hle::resource_watch::note_upload(1, footprint.bytes);
+    draw_diag_note_texture_upload(host_resource as usize, title);
     Some(footprint.bytes)
 }
 
@@ -38288,5 +38627,66 @@ mod descriptor_heap_attempt_tests {
     #[test]
     fn an_uncapped_heap_is_created_once_at_its_size() {
         assert_eq!(heap_counts_to_try(4096, 4096), vec![4096]);
+    }
+}
+
+#[cfg(test)]
+mod draw_diag_tests {
+    use super::*;
+
+    #[test]
+    fn the_frame_window_is_forty_frames_from_the_switch_value() {
+        assert!(draw_diag_frame_selected(1200, 1200));
+        assert!(draw_diag_frame_selected(1200, 1239));
+        assert!(!draw_diag_frame_selected(1200, 1199));
+        assert!(!draw_diag_frame_selected(1200, 1240));
+    }
+
+    #[test]
+    fn only_the_first_sixty_four_draws_of_a_frame_are_taken() {
+        assert!(draw_diag_seq_selected(0));
+        assert!(draw_diag_seq_selected(63));
+        assert!(!draw_diag_seq_selected(64));
+        assert!(!draw_diag_seq_selected(1024));
+    }
+
+    #[test]
+    fn the_draw_line_is_the_named_fields_in_order() {
+        let view = DrawDiagView {
+            frame: 1380,
+            seq: 3,
+            kind: "draw_indexed",
+            idx_count: 60,
+            pso: 0x128b93a5990,
+            ps_len: 4724,
+            vs_len: 2736,
+            viewport: [0.0, 0.0, 3840.0, 2160.0, 0.0, 1.0],
+            scissor: [10, 20, 30, 40],
+            rtv_fmt: 28,
+            dsv: 45,
+            srv: 2,
+            tex: vec![(0x571b80000, "uploaded"), (0x571b90000, "console")],
+        };
+        assert_eq!(
+            draw_diag_line(&view),
+            "DRAW-DIAG frame=1380 seq=3 kind=draw_indexed idx_count=60 pso=0x128b93a5990 ps_len=4724 vs_len=2736 viewport=0.0,0.0,3840.0,2160.0 scissor=10,20,30,40 rtv_fmt=28 dsv=45 srv=2 tex=0x571b80000:uploaded,0x571b90000:console"
+        );
+    }
+
+    #[test]
+    fn the_frame_header_names_clear_and_offscreen_state() {
+        let header = DrawDiagHeader {
+            frame: 1380,
+            rtv: 0x1289a232110,
+            clear: Some([0.0, 0.0, 0.0, 1.0]),
+            load: "unknown",
+            offscreen_title: 0xd5cd70000,
+            offscreen_draws: 7,
+            offscreen_clears: 1,
+        };
+        assert_eq!(
+            draw_diag_header_line(&header),
+            "DRAW-DIAG-FRAME frame=1380 rtv=0x1289a232110 clear=[0.000,0.000,0.000,1.000] load=unknown offscreen_title=0xd5cd70000 offscreen_draws=7 offscreen_clears=1"
+        );
     }
 }
