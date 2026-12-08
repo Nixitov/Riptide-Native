@@ -7747,6 +7747,82 @@ struct ConstantUpload {
 
 static CONSTANT_UPLOADS: OnceLock<Mutex<Vec<ConstantUpload>>> = OnceLock::new();
 
+/// Committed-range answers shared by one refresh pass: uploads that fall in
+/// the same `VirtualQuery` region cost one query, not one each. The answer is
+/// read back immediately on this thread, exactly where a per-upload query
+/// would have been read.
+#[derive(Debug, Default)]
+struct RegionAnswers {
+    /// `(base, end, state, protect)` for each queried region.
+    regions: Vec<(u64, u64, u32, u32)>,
+}
+
+impl RegionAnswers {
+    fn lookup(&self, address: u64, len: usize) -> Option<(u32, u32)> {
+        let end = address.checked_add(len as u64)?;
+        self.regions
+            .iter()
+            .find(|&&(base, region_end, _, _)| address >= base && end <= region_end)
+            .map(|&(_, _, state, protect)| (state, protect))
+    }
+
+    fn remember(&mut self, base: u64, end: u64, state: u32, protect: u32) {
+        // A pass visits a handful of title regions; a runaway pass falls back
+        // to one query per upload instead of growing without limit.
+        if self.regions.len() < 256 && end > base {
+            self.regions.push((base, end, state, protect));
+        }
+    }
+}
+
+/// Whether `[address, address+len)` is committed and readable, reusing one
+/// region answer per pass. The query path is the same `query_mbi` (and cache)
+/// the per-upload check used.
+fn constant_source_readable(address: u64, len: usize, regions: &mut RegionAnswers) -> bool {
+    if let Some((state, protect)) = regions.lookup(address, len) {
+        return state == MEM_COMMIT && protect & (PAGE_NOACCESS | PAGE_GUARD) == 0;
+    }
+    crate::hle::cpu_profile::note_refresh_region();
+    let Some((base, _allocation, region, state, protect)) = query_mbi(address) else {
+        return false;
+    };
+    let end = base.saturating_add(region);
+    regions.remember(base as u64, end as u64, state, protect);
+    state == MEM_COMMIT
+        && protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+        && (address as usize) >= base
+        && (address as usize).saturating_add(len) <= end
+}
+
+#[cfg(test)]
+mod region_answers_tests {
+    use super::*;
+
+    fn one_region() -> RegionAnswers {
+        let mut answers = RegionAnswers::default();
+        answers.remember(0x1000, 0x4000, 0x1000, 0x04);
+        answers
+    }
+
+    #[test]
+    fn a_span_inside_one_region_hits() {
+        assert_eq!(one_region().lookup(0x1800, 0x100), Some((0x1000, 0x04)));
+    }
+
+    #[test]
+    fn a_span_outside_every_region_misses() {
+        assert_eq!(one_region().lookup(0x8000, 0x10), None);
+        assert_eq!(RegionAnswers::default().lookup(0x1000, 0x10), None);
+    }
+
+    #[test]
+    fn a_span_starting_before_or_ending_past_the_region_misses() {
+        assert_eq!(one_region().lookup(0x0f00, 0x200), None);
+        assert_eq!(one_region().lookup(0x3f00, 0x200), None);
+        assert_eq!(one_region().lookup(0x3f00, 0x100), Some((0x1000, 0x04)));
+    }
+}
+
 fn constant_uploads() -> &'static Mutex<Vec<ConstantUpload>> {
     CONSTANT_UPLOADS.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -7755,7 +7831,7 @@ fn constant_uploads() -> &'static Mutex<Vec<ConstantUpload>> {
 /// The title VA is read directly; a registered host resource is not required
 /// for constants, but an uncommitted title range is a loud failure, not a
 /// zero-filled substitute.
-fn refresh_constant_upload(upload: &ConstantUpload) -> bool {
+fn refresh_constant_upload(upload: &ConstantUpload, regions: &mut RegionAnswers) -> bool {
     let cpu = upload.cpu as *mut u8;
     // SAFETY: the persistent mapping covers `host_bytes` of upload memory.
     unsafe { std::ptr::write_bytes(cpu, 0, upload.host_bytes as usize) };
@@ -7763,7 +7839,7 @@ fn refresh_constant_upload(upload: &ConstantUpload) -> bool {
     if len == 0 {
         return true;
     }
-    if !desc_readable(upload.title as usize, len as usize) {
+    if !constant_source_readable(upload.title, len as usize, regions) {
         eprintln!(
             "CBV-SOURCE-UNREADABLE title={:#x} size={} page={:?}",
             upload.title,
@@ -7794,7 +7870,8 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
             upload.title == title && upload.size == size && upload.host_handle == host_handle
         }) {
             drop(uploads);
-            return refresh_constant_upload(&upload).then_some(upload.gpu);
+            let mut regions = RegionAnswers::default();
+            return refresh_constant_upload(&upload, &mut regions).then_some(upload.gpu);
         }
     }
 
@@ -7887,7 +7964,8 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
         cpu: cpu as usize,
         gpu,
     };
-    if !refresh_constant_upload(&upload) {
+    let mut regions = RegionAnswers::default();
+    if !refresh_constant_upload(&upload, &mut regions) {
         // SAFETY: the resource we just created and mapped.
         unsafe { host_release(resource) };
         return None;
@@ -7932,8 +8010,12 @@ fn refresh_constant_uploads() {
     let log = std::env::var_os("RIPTIDE_CBV_SUBMIT").is_some();
     let scale = std::env::var_os("RIPTIDE_SCENE_SCALE").is_some();
     static LOGGED: AtomicU64 = AtomicU64::new(0);
+    // One region answer per pass: uploads that share a committed region share
+    // its query. The answer is used on this thread immediately.
+    let mut regions = RegionAnswers::default();
     for upload in uploads.iter() {
-        refresh_constant_upload(upload);
+        crate::hle::cpu_profile::note_refresh_upload();
+        refresh_constant_upload(upload, &mut regions);
         if scale && upload.size == 1536 {
             // Diagnostic: give the per-vertex transform block a 1/32768 scale
             // and no offset, so the fixed-point positions span clip space.
@@ -33009,13 +33091,19 @@ mod tests {
             cpu: upload_bytes.as_mut_ptr() as usize,
             gpu: 0,
         };
-        assert!(refresh_constant_upload(&upload));
+        assert!(refresh_constant_upload(
+            &upload,
+            &mut RegionAnswers::default()
+        ));
         assert_eq!(&upload_bytes[..16], &[0x5Au8; 16]);
         assert_eq!(&upload_bytes[16..], &[0u8; 16]);
 
         // The same persistent upload is refreshed again at the next submit.
         source.fill(0xA5);
-        assert!(refresh_constant_upload(&upload));
+        assert!(refresh_constant_upload(
+            &upload,
+            &mut RegionAnswers::default()
+        ));
         assert_eq!(&upload_bytes[..16], &[0xA5u8; 16]);
         assert_eq!(&upload_bytes[16..], &[0u8; 16]);
     }
