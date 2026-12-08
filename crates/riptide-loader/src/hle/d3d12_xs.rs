@@ -9539,6 +9539,26 @@ fn create_placed_view_impl(
     );
     let mut host_view_words = view_words;
     host_view_words[0] = host_view_format(view_words[0], resource_host_format, true);
+    if object.desc.dimension == 1 {
+        if let Err(reason) = clamp_buffer_view(&mut host_view_words, object.desc.width) {
+            eprintln!(
+                "D3D12-VIEW {label} refused: {reason} view_words={view_words:?} width={} -> null view",
+                object.desc.width
+            );
+            write_null_view(label, record, host_handle, handle);
+            return 0;
+        }
+        if host_view_words[6] != view_words[6] {
+            static CLAMPED: AtomicU64 = AtomicU64::new(0);
+            let count = CLAMPED.fetch_add(1, Ordering::Relaxed) + 1;
+            if count <= 8 || count.is_multiple_of(1024) {
+                eprintln!(
+                    "D3D12-VIEW {label} buffer range clamped n={count} elements={} -> {} stride={} width={}",
+                    view_words[6], host_view_words[6], view_words[7], object.desc.width
+                );
+            }
+        }
+    }
     if !unordered {
         let host_shape = host_resource_desc(&object.desc);
         let resource_mips = u32::from(host_shape.mip_levels);
@@ -22310,6 +22330,48 @@ fn outside_pool_placement(class: ResourceClass, page_mapped: bool) -> OutsidePoo
 /// arrays; for a cube array words 6 and 7 are `First2DArrayFace` and
 /// `NumCubes`). The console writes `4095` for "every slice" (run placed-2: a
 /// 32-slice BC7 array viewed with `ArraySize = 4095` removed the device).
+/// A buffer view (dimension 1, SRV and UAV alike) must stay inside its buffer:
+/// `(FirstElement + NumElements) * element size <= width`, or the host treats
+/// the call as invalid and removes the device (run story-2, a 104-byte placed
+/// buffer). The element is the structure stride, 4 bytes for a raw view, or
+/// the typed format's size; an unknown typed format is left alone.
+fn clamp_buffer_view(words: &mut [u32], width: u64) -> Result<(), &'static str> {
+    if words.len() < 9 || words[1] != 1 {
+        return Ok(());
+    }
+    const RAW: u32 = 1;
+    let element = if words[7] != 0 {
+        u64::from(words[7])
+    } else if words[8] & RAW != 0 {
+        4
+    } else {
+        match words[0] {
+            // R32G32B32A32 typeless/float/uint/sint.
+            1..=4 => 16,
+            // R32G32B32.
+            5..=8 => 12,
+            // R16G16B16A16, R32G32.
+            9..=18 => 8,
+            // R10G10B10A2, R11G11B10, R8G8B8A8, R16G16, R32.
+            23..=43 => 4,
+            // R8G8, R16.
+            48..=59 => 2,
+            // R8, A8.
+            60..=65 => 1,
+            _ => return Ok(()),
+        }
+    };
+    let first = u64::from(words[4]) | (u64::from(words[5]) << 32);
+    let fits = (width / element).saturating_sub(first);
+    if fits == 0 {
+        return Err("no element fits in the buffer");
+    }
+    if u64::from(words[6]) > fits {
+        words[6] = fits as u32;
+    }
+    Ok(())
+}
+
 fn clamp_srv_range(
     words: &mut [u32],
     resource_mips: u32,
@@ -32194,6 +32256,54 @@ mod tests {
             flags: 0x30_0000,
             _pad1: 0,
         }
+    }
+
+    /// A buffer SRV description: format, BUFFER (1), mapping, pad,
+    /// FirstElement (u64), NumElements, StructureByteStride, Flags.
+    fn buffer_view(format: u32, first: u64, count: u32, stride: u32, flags: u32) -> [u32; 16] {
+        let mut words = [0u32; 16];
+        words[0] = format;
+        words[1] = 1;
+        words[2] = 0x1688;
+        words[4] = first as u32;
+        words[5] = (first >> 32) as u32;
+        words[6] = count;
+        words[7] = stride;
+        words[8] = flags;
+        words
+    }
+
+    #[test]
+    fn a_buffer_view_past_its_buffer_is_clamped_to_the_buffer() {
+        // Run story-2: a 104-byte placed buffer; a view past its end removed
+        // the device (INVALID_CALL).
+        let mut structured = buffer_view(0, 0, 2, 112, 0);
+        assert_eq!(
+            clamp_buffer_view(&mut structured, 104),
+            Err("no element fits in the buffer")
+        );
+        let mut raw = buffer_view(1, 0, 28, 0, 1); // R32_TYPELESS raw, 112 bytes
+        assert_eq!(clamp_buffer_view(&mut raw, 104), Ok(()));
+        assert_eq!(raw[6], 26);
+        let mut typed = buffer_view(2, 1, 8, 0, 0); // R32G32B32A32_FLOAT, 16 B
+        assert_eq!(clamp_buffer_view(&mut typed, 104), Ok(()));
+        assert_eq!(typed[6], 5);
+        let mut fits = buffer_view(0, 0, 13, 8, 0);
+        assert_eq!(clamp_buffer_view(&mut fits, 104), Ok(()));
+        assert_eq!(fits[6], 13);
+        let mut past = buffer_view(0, 13, 1, 8, 0);
+        assert_eq!(
+            clamp_buffer_view(&mut past, 104),
+            Err("no element fits in the buffer")
+        );
+        // Unknown element size, or not a buffer view: untouched.
+        let mut unknown = buffer_view(999, 0, 1000, 0, 0);
+        assert_eq!(clamp_buffer_view(&mut unknown, 104), Ok(()));
+        assert_eq!(unknown[6], 1000);
+        let mut texture = buffer_view(0, 0, 1000, 8, 0);
+        texture[1] = 4;
+        assert_eq!(clamp_buffer_view(&mut texture, 104), Ok(()));
+        assert_eq!(texture[6], 1000);
     }
 
     #[test]
