@@ -8095,14 +8095,18 @@ fn verify_view_equality(view: &ViewEquality) {
     if is_uav {
         let create =
             unsafe { host_method::<HostCreateUav>(host, pc::device::CREATE_UNORDERED_ACCESS_VIEW) };
-        // SAFETY: the same host resource, counter, description and handle the
-        // wrapper just used.
-        unsafe { create(host, resource, counter, desc, host_handle) };
+        bracket_call(host, "verify UAV re-create", || {
+            // SAFETY: the same host resource, counter, description and handle
+            // the wrapper just used.
+            unsafe { create(host, resource, counter, desc, host_handle) }
+        });
     } else {
         let create =
             unsafe { host_method::<HostCreateView>(host, pc::device::CREATE_SHADER_RESOURCE_VIEW) };
-        // SAFETY: as above.
-        unsafe { create(host, resource, desc, host_handle) };
+        bracket_call(host, "verify SRV re-create", || {
+            // SAFETY: as above.
+            unsafe { create(host, resource, desc, host_handle) }
+        });
     }
     let mut direct = [0u8; 32];
     // SAFETY: the same 32-byte host slot.
@@ -9010,19 +9014,21 @@ extern "system" fn copy_descriptors(
         src_host.push(host_start);
     }
     let call = unsafe { host_method::<HostCopyDescriptors>(host, pc::device::COPY_DESCRIPTORS) };
-    // SAFETY: the host device, the mapped start arrays and the sizes arrays.
-    unsafe {
-        call(
-            host,
-            dst_ranges,
-            dst_host.as_ptr(),
-            dst_sizes.as_ptr(),
-            src_ranges,
-            src_host.as_ptr(),
-            src_sizes.as_ptr(),
-            kind as u32,
-        )
-    };
+    bracket_call(host, "Device.CopyDescriptors", || {
+        // SAFETY: the host device, the mapped start arrays and the sizes arrays.
+        unsafe {
+            call(
+                host,
+                dst_ranges,
+                dst_host.as_ptr(),
+                dst_sizes.as_ptr(),
+                src_ranges,
+                src_host.as_ptr(),
+                src_sizes.as_ptr(),
+                kind as u32,
+            )
+        }
+    });
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
         eprintln!(
@@ -9100,9 +9106,11 @@ extern "system" fn copy_descriptors_simple(
     let call = unsafe {
         host_method::<HostCopyDescriptorsSimple>(host, pc::device::COPY_DESCRIPTORS_SIMPLE)
     };
-    // SAFETY: the host device and the mapped CPU handles; the host copies the
-    // `count` descriptors of `kind`.
-    unsafe { call(host, count, dst_host, src_host, kind as u32) };
+    bracket_call(host, "Device.CopyDescriptorsSimple", || {
+        // SAFETY: the host device and the mapped CPU handles; the host copies
+        // the `count` descriptors of `kind`.
+        unsafe { call(host, count, dst_host, src_host, kind as u32) }
+    });
     propagate_twin_views(
         src as u64,
         dst as u64,
@@ -9291,9 +9299,11 @@ fn create_sampler_impl(
     };
     let create =
         unsafe { host_method::<HostCreateSampler>(device.host, pc::device::CREATE_SAMPLER) };
-    // SAFETY: a host device, the translated sampler description and the host
-    // sampler heap slot.
-    unsafe { create(device.host, &host_desc, host_handle) };
+    bracket_call(device.host, "Device.CreateSampler", || {
+        // SAFETY: a host device, the translated sampler description and the
+        // host sampler heap slot.
+        unsafe { create(device.host, &host_desc, host_handle) }
+    });
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
         eprintln!(
@@ -9565,25 +9575,29 @@ fn create_placed_view_impl(
             host_method::<HostCreateUav>(device.host, pc::device::CREATE_UNORDERED_ACCESS_VIEW)
         };
         log_view_function(create as usize, 19, device.host);
-        // SAFETY: a host device, the host resource, no counter, the title's
-        // view description and a host descriptor handle.
-        unsafe {
-            create(
-                device.host,
-                object.host,
-                std::ptr::null_mut(),
-                host_desc,
-                host_handle,
-            )
-        };
+        bracket_call(device.host, "Device.CreatePlacedUAVX host", || {
+            // SAFETY: a host device, the host resource, no counter, the
+            // title's view description and a host descriptor handle.
+            unsafe {
+                create(
+                    device.host,
+                    object.host,
+                    std::ptr::null_mut(),
+                    host_desc,
+                    host_handle,
+                )
+            }
+        });
     } else {
         let create = unsafe {
             host_method::<HostCreateView>(device.host, pc::device::CREATE_SHADER_RESOURCE_VIEW)
         };
         log_view_function(create as usize, 18, device.host);
-        // SAFETY: a host device, the host resource, the title's view
-        // description and a host descriptor handle.
-        unsafe { create(device.host, object.host, host_desc, host_handle) };
+        bracket_call(device.host, "Device.CreatePlacedSRVX host", || {
+            // SAFETY: a host device, the host resource, the title's view
+            // description and a host descriptor handle.
+            unsafe { create(device.host, object.host, host_desc, host_handle) }
+        });
     }
     oracle_after_call(device.host, label);
     copy_view_to_shadow(record, host_handle, handle);
