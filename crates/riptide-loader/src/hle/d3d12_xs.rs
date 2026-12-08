@@ -5923,9 +5923,12 @@ fn mirror_bound_table(
     }
     // The console's logical heap is larger than the host cap. A table whose
     // base cell is past the host heap cannot be read through the bound host
-    // heap, so copy the declared cells into the reserved tail window and rebase
-    // the table's b0 offset to it. In-range tables keep the title offset.
-    if let Some(window) = table_window_offset(record, slot, offset, range) {
+    // heap, so copy the title's cells into the reserved tail window and rebase
+    // the table's b0 offset to it. In-range tables keep the title offset. The
+    // whole window is copied, not just the declared range: a shader that reads
+    // past its declared cells sees the title's neighbours there in the real
+    // heap, and must not see another window's cells of another type instead.
+    if let Some(window) = table_window_offset(record, slot, offset, TABLE_WINDOW_CELLS) {
         native.binding.set_table_offset(slot as u8, window);
         dump_bound_table_srv(label, record, window);
         upload_bound_table_srv(this, label, record, window);
@@ -12235,8 +12238,16 @@ fn show_present_window(hwnd: HWND, swap_width: u32, swap_height: u32) {
             rect.bottom - rect.top,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
+        // `RIPTIDE_PRESENT_BACKGROUND=1`: open without activating or taking
+        // the foreground (an unattended run must not pull focus from whoever
+        // is using the machine). Default: shown and focused, for play.
+        if std::env::var_os("RIPTIDE_PRESENT_BACKGROUND").is_some_and(|value| value == "1") {
+            const SW_SHOWNOACTIVATE: i32 = 4;
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+        }
         GetClientRect(hwnd, &mut actual);
     }
     if !LOGGED.swap(true, Ordering::Relaxed) {
@@ -13871,6 +13882,7 @@ fn create_queue_object(
         host_desc.node_mask
     );
     fence_oracle_init(device.host, host_queue);
+    register_upload_queue(host_desc.kind, device.host, host_queue);
     oracle_after_call(device.host, source);
     S_OK
 }
@@ -18098,6 +18110,10 @@ extern "system" fn list_draw(
         );
         return S_OK as u32 as u64;
     }
+    log_draw_id(native, "draw", vertices);
+    if skip_draw_now() {
+        return S_OK as u32 as u64;
+    }
     if !draw_rectangles(this, host, native, vertices, instances, first) {
         let call = unsafe { host_method::<HostDrawInstanced>(host, pc::list::DRAW_INSTANCED) };
         // SAFETY: a live host list with the bound graphics PSO.
@@ -18465,6 +18481,10 @@ extern "system" fn list_draw_indexed(
         );
         return S_OK as u32 as u64;
     }
+    log_draw_id(native, "indexed", indices);
+    if skip_draw_now() {
+        return S_OK as u32 as u64;
+    }
     let call =
         unsafe { host_method::<HostDrawIndexedInstanced>(host, pc::list::DRAW_INDEXED_INSTANCED) };
     // SAFETY: a live host list with the bound graphics PSO.
@@ -18501,6 +18521,58 @@ extern "system" fn list_draw_indexed(
         );
     }
     S_OK as u32 as u64
+}
+
+/// DIAGNOSTIC: `RIPTIDE_DRAW_LOG_FROM=<frame>` names every draw from that frame
+/// on by its shaders' DXIL lengths (the key `RIPTIDE_SKIP_VS` matches), to find
+/// the draw that hangs the GPU after the game starts.
+fn log_draw_id(native: &crate::hle::native_bind::ListNative, kind: &str, count: usize) {
+    static FROM: OnceLock<Option<u64>> = OnceLock::new();
+    let Some(from) = *FROM.get_or_init(|| {
+        std::env::var("RIPTIDE_DRAW_LOG_FROM")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    }) else {
+        return;
+    };
+    let frame = frame_count();
+    if frame < from {
+        return;
+    }
+    let pipeline = &native.binding.pipeline;
+    let vs = pipeline.vs.as_ref().map_or(0, |vs| vs.dxil.len());
+    let ms = pipeline.ms.as_ref().map_or(0, |ms| ms.dxil.len());
+    eprintln!(
+        "DRAW-ID frame={frame} kind={kind} count={count} vs={vs} ms={ms} ps={} dsv={} rtv={}",
+        pipeline.host.dxil.len(),
+        pipeline.dsv_format,
+        pipeline.rtv_format
+    );
+}
+
+/// DIAGNOSTIC: `RIPTIDE_SKIP_DRAW_AFTER=<frame>` drops host draws from that
+/// frame on, to bisect the post-start GPU hang. Not a fix.
+fn skip_draw_now() -> bool {
+    static SKIP_AFTER: OnceLock<Option<u64>> = OnceLock::new();
+    let Some(after) = *SKIP_AFTER.get_or_init(|| {
+        std::env::var("RIPTIDE_SKIP_DRAW_AFTER")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    }) else {
+        return false;
+    };
+    if frame_count() < after {
+        return false;
+    }
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    let count = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= 4 || count.is_multiple_of(1024) {
+        eprintln!(
+            "D3D12-LIST draw skipped n={count} frame={} (RIPTIDE_SKIP_DRAW_AFTER)",
+            frame_count()
+        );
+    }
+    true
 }
 
 extern "system" fn list_dispatch(
@@ -18541,6 +18613,38 @@ extern "system" fn list_dispatch(
         return E_NOTIMPL as u32 as u64;
     }
     let call = unsafe { host_method::<HostDispatch>(host, pc::list::DISPATCH) };
+    // DIAGNOSTIC: `RIPTIDE_SKIP_DISPATCH_AFTER=<frame>` drops host dispatches
+    // from that frame on, to bisect the post-start GPU hang (the hung list
+    // always holds six draws and one dispatch). Not a fix.
+    static SKIP_AFTER: OnceLock<Option<u64>> = OnceLock::new();
+    let skip_after = *SKIP_AFTER.get_or_init(|| {
+        std::env::var("RIPTIDE_SKIP_DISPATCH_AFTER")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    });
+    let groups = (x as u64).saturating_mul(y as u64).saturating_mul(z as u64);
+    if groups > 1 << 20 {
+        static HUGE: AtomicU64 = AtomicU64::new(0);
+        let count = HUGE.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 8 || count.is_multiple_of(1024) {
+            eprintln!(
+                "D3D12-LIST huge dispatch n={count} frame={} x={x} y={y} z={z} groups={groups} from={}",
+                frame_count(),
+                describe_caller()
+            );
+        }
+    }
+    if skip_after.is_some_and(|after| frame_count() >= after) {
+        static SKIPPED: AtomicU64 = AtomicU64::new(0);
+        let count = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 4 || count.is_multiple_of(1024) {
+            eprintln!(
+                "D3D12-LIST dispatch skipped n={count} frame={} (RIPTIDE_SKIP_DISPATCH_AFTER)",
+                frame_count()
+            );
+        }
+        return 0;
+    }
     // SAFETY: a live host list, the bound compute PSO and the three counts.
     unsafe { call(host, x as u32, y as u32, z as u32) };
     PLANE_TWIN_WRITTEN.store(true, Ordering::Relaxed);
@@ -24147,49 +24251,555 @@ fn mapped_shadows() -> &'static Mutex<HashMap<usize, MappedShadow>> {
     MAPPED_SHADOWS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The host allocation size of a resource, used to size a `Map` shadow.
-fn resource_host_size(this: *mut ResourceObject) -> Option<usize> {
-    if this.is_null() {
-        return None;
-    }
-    // SAFETY: the caller holds a live resource wrapper.
-    let device = unsafe { (*this).device };
-    if device.is_null() {
-        return None;
-    }
-    // SAFETY: the device lives with its resources.
-    let host_device = unsafe { (*device).host };
-    if host_device.is_null() {
-        return None;
-    }
-    let desc = host_resource_desc(&unsafe { (*this).desc });
-    let get = unsafe {
-        host_method::<HostAllocationInfo>(host_device, pc::device::GET_RESOURCE_ALLOCATION_INFO)
-    };
-    let mut info = ResourceAllocationInfo::default();
-    // SAFETY: a live device, its description and our out value.
-    unsafe { get(host_device, &mut info, 0, 0, &desc) };
-    if info.size == 0 || info.size > (64 << 20) {
-        return None;
-    }
-    usize::try_from(info.size).ok()
+/// How a console resource's bytes become host linear rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadPath {
+    /// The resource is already in linear rows (console layout 1 or `0x100`).
+    Linear,
+    /// The resource is tiled in this console swizzle mode.
+    Detile(u32),
+    /// A layout word this crate cannot address or does not know.
+    Unsupported,
 }
 
-/// A CPU shadow length from the resource description: buffers use `width`
-/// bytes, textures `width * height * 4` (RGBA8). Capped at 64 MiB.
-fn desc_shadow_len(desc: &ResourceDesc) -> Option<usize> {
-    let bytes = match desc.dimension {
-        1 => desc.width,
+/// One subresource's host upload footprint: linear rows at the 256-byte pitch
+/// `CopyTextureRegion` requires for a buffer-to-texture copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UploadFootprint {
+    width: u32,
+    height: u32,
+    depth: u32,
+    row_pitch: u32,
+    /// `row_pitch * height * depth`, the bytes the copy reads.
+    bytes: u64,
+}
+
+fn upload_path(layout: u32) -> UploadPath {
+    // 1 is D3D12_TEXTURE_LAYOUT_ROW_MAJOR; the console writes `0x100 | mode`.
+    if layout == 1 {
+        return UploadPath::Linear;
+    }
+    if layout & !0xff != 0x100 {
+        return UploadPath::Unsupported;
+    }
+    let mode = layout & 0xff;
+    // `XGSuggestSwizzleMode` returns `0x100 | 0` for a linear surface.
+    if mode == 0 {
+        return UploadPath::Linear;
+    }
+    match riptide_texture::Swizzle(mode).block_log2() {
+        Some(_) => UploadPath::Detile(mode),
+        None => UploadPath::Unsupported,
+    }
+}
+
+/// The bytes a console resource would take as linear rows with each row
+/// rounded to the 256-byte console pitch. This is the fallback when the
+/// layout library does not know the format or layout.
+fn linear_shadow_bytes(desc: &ResourceDesc) -> Option<u64> {
+    if desc.dimension == 1 {
+        return Some(desc.width);
+    }
+    let element = riptide_texture::format(desc.format).ok()?;
+    let block = u64::from(element.block);
+    let mips = u32::from(desc.mip_levels.max(1));
+    let mut total = 0u64;
+    for mip in 0..mips {
+        let width = (desc.width >> mip).max(1).div_ceil(block);
+        let height = (u64::from(desc.height) >> mip).max(1).div_ceil(block);
+        let depth = if desc.dimension == 4 {
+            (u64::from(desc.depth_or_array_size) >> mip).max(1)
+        } else {
+            1
+        };
+        let row = width.checked_mul(u64::from(element.bytes))?;
+        let pitch = row.next_multiple_of(256);
+        total = total.checked_add(pitch.checked_mul(height)?.checked_mul(depth)?)?;
+    }
+    if desc.dimension == 4 {
+        Some(total)
+    } else {
+        total.checked_mul(u64::from(desc.depth_or_array_size.max(1)))
+    }
+}
+
+/// The last-resort CPU shadow for a shape whose format or layout the texture
+/// library does not know: the old RGBA8 estimate for a 2D texture, a buffer's
+/// byte width otherwise. A named guess, never used for a format it can size.
+fn estimated_shadow_bytes(desc: &ResourceDesc) -> Option<u64> {
+    match desc.dimension {
+        1 => Some(desc.width),
         3 => desc
             .width
             .checked_mul(u64::from(desc.height))?
-            .checked_mul(4)?,
-        _ => return None,
-    };
+            .checked_mul(4),
+        _ => None,
+    }
+}
+
+/// The CPU shadow length for a `Map`ped console resource: the console
+/// allocation when the layout library knows it (tiled mips, the 256-byte row
+/// pitch), else the linear rows, else the old estimate. Capped at 64 MiB like
+/// the old shadow.
+fn shadow_bytes(desc: &ResourceDesc) -> Option<usize> {
+    let bytes = console_allocation(desc)
+        .map(|(size, _)| size)
+        .or_else(|| linear_shadow_bytes(desc))
+        .or_else(|| estimated_shadow_bytes(desc))?;
     if bytes == 0 || bytes > (64 << 20) {
         return None;
     }
     usize::try_from(bytes).ok()
+}
+
+/// The footprint of mip `mip` of `layout` as linear rows: the host copy reads
+/// `row_pitch * height * depth` bytes and requires 256-byte row alignment.
+fn upload_footprint(
+    desc: &ResourceDesc,
+    mip: u32,
+    layout: &riptide_texture::Layout,
+) -> Option<UploadFootprint> {
+    let m = layout.mips().get(mip as usize)?;
+    let row = u64::from(m.width).checked_mul(u64::from(layout.desc().element_bytes))?;
+    let row_pitch = u32::try_from(row.next_multiple_of(256)).ok()?;
+    let depth = if desc.dimension == 4 { m.depth } else { 1 };
+    let bytes = u64::from(row_pitch)
+        .checked_mul(u64::from(m.height))?
+        .checked_mul(u64::from(depth))?;
+    Some(UploadFootprint {
+        width: m.width,
+        height: m.height,
+        depth,
+        row_pitch,
+        bytes,
+    })
+}
+
+/// `RIPTIDE_MAP_UPLOAD=1` runs the CPU shadow of a mapped console texture into
+/// the host texture. Off by default: no host object is created and no queue is
+/// registered.
+fn map_upload_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RIPTIDE_MAP_UPLOAD").is_some())
+}
+
+/// The host direct queue the title submits to, so the upload copy lands before
+/// the title's next submission by queue order.
+#[derive(Clone, Copy)]
+struct UploadQueue {
+    device: usize,
+    queue: usize,
+}
+
+static UPLOAD_QUEUE: OnceLock<Mutex<Option<UploadQueue>>> = OnceLock::new();
+
+fn upload_queue() -> &'static Mutex<Option<UploadQueue>> {
+    UPLOAD_QUEUE.get_or_init(|| Mutex::new(None))
+}
+
+/// Remember the first host DIRECT queue a device makes. Compute, copy and
+/// bundle queues would not order against the title's direct submissions.
+fn register_upload_queue(kind: u32, device: *mut c_void, queue: *mut c_void) {
+    if !map_upload_enabled() || kind != 0 || device.is_null() || queue.is_null() {
+        return;
+    }
+    let mut slot = upload_queue()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if slot.is_none() {
+        *slot = Some(UploadQueue {
+            device: device as usize,
+            queue: queue as usize,
+        });
+        eprintln!(
+            "MAP-UPLOAD queue device={device:p} direct={queue:p} (uploads run on the title's direct queue)"
+        );
+    }
+}
+
+/// The console texture a resource describes, in the swizzle its layout word
+/// names. `None` for a layout or format the texture library cannot address.
+fn resource_texture(desc: &ResourceDesc) -> Option<riptide_texture::Texture> {
+    let swizzle = match upload_path(desc.layout) {
+        UploadPath::Linear => riptide_texture::Swizzle::LINEAR,
+        UploadPath::Detile(mode) => riptide_texture::Swizzle(mode),
+        UploadPath::Unsupported => return None,
+    };
+    let dimension = match desc.dimension {
+        2 => riptide_texture::Dimension::Tex1d,
+        3 => riptide_texture::Dimension::Tex2d,
+        4 => riptide_texture::Dimension::Tex3d,
+        _ => return None,
+    };
+    let texture = riptide_texture::Texture::new(&riptide_texture::TextureDesc {
+        dimension,
+        width: u32::try_from(desc.width).ok()?,
+        height: desc.height,
+        depth_or_array: u32::from(desc.depth_or_array_size),
+        mips: u32::from(desc.mip_levels.max(1)),
+        format: desc.format,
+        samples: desc.sample_count.max(1),
+        swizzle,
+    })
+    .ok()?;
+    texture.planes.first()?;
+    Some(texture)
+}
+
+/// The mip and array slice a subresource index names. A 3D texture's subresource
+/// is its mip (`slice` is 0 and every depth slice is copied together).
+fn subresource_mip_slice(desc: &ResourceDesc, subresource: u32) -> Option<(u32, u32)> {
+    let mips = u32::from(desc.mip_levels.max(1));
+    if desc.dimension == 4 {
+        return (subresource < mips).then_some((subresource, 0));
+    }
+    let mip = subresource % mips;
+    let slice = subresource / mips;
+    let slices = u32::from(desc.depth_or_array_size.max(1));
+    (slice < slices).then_some((mip, slice))
+}
+
+/// Convert one subresource of the console shadow (tiled or linear) into the
+/// linear rows its host footprint expects. Padding rows stay zero.
+fn detile_shadow(
+    layout: &riptide_texture::Layout,
+    shadow: &[u8],
+    mip: u32,
+    slice: u32,
+    footprint: UploadFootprint,
+) -> Option<Vec<u8>> {
+    let row_pitch = footprint.row_pitch as usize;
+    let depth_pitch = row_pitch.checked_mul(footprint.height as usize)?;
+    let mut linear = vec![0u8; usize::try_from(footprint.bytes).ok()?];
+    layout
+        .detile(shadow, mip, slice, &mut linear, row_pitch, depth_pitch)
+        .ok()?;
+    Some(linear)
+}
+
+/// A host UPLOAD buffer of `len` bytes for the copy source.
+fn create_map_upload_buffer(device: *mut c_void, len: u64) -> Option<*mut c_void> {
+    let heap = HeapProperties {
+        heap_type: D3D12_HEAP_TYPE_UPLOAD,
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 0,
+        visible_node_mask: 0,
+    };
+    let desc = ResourceDesc {
+        dimension: 1,
+        width: len,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 1,
+        flags: 0,
+        ..ResourceDesc::default()
+    };
+    let create = unsafe {
+        host_method::<HostCreateCommittedResource>(device, pc::device::CREATE_COMMITTED_RESOURCE)
+    };
+    let mut resource: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the host device, an UPLOAD heap and buffer description, the
+    // GENERIC_READ initial state and the resource IID.
+    let hr = unsafe {
+        create(
+            device,
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            std::ptr::null(),
+            &IID_ID3D12_RESOURCE,
+            &mut resource,
+        )
+    };
+    if hr < 0 || resource.is_null() {
+        eprintln!("MAP-UPLOAD upload buffer create failed hr={hr:#x} len={len}");
+        return None;
+    }
+    Some(resource)
+}
+
+/// Write `linear` into a mapped UPLOAD buffer. The mapping is released before
+/// the GPU copy reads it.
+fn fill_map_upload_buffer(upload: *mut c_void, linear: &[u8]) -> bool {
+    let map = unsafe { host_method::<HostResourceMap>(upload, pc::resource::MAP) };
+    let mut cpu: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a host upload resource, subresource 0 and the whole range.
+    let hr = unsafe { map(upload, 0, std::ptr::null(), &mut cpu) };
+    if hr < 0 || cpu.is_null() {
+        eprintln!(
+            "MAP-UPLOAD upload buffer map failed hr={hr:#x} len={}",
+            linear.len()
+        );
+        return false;
+    }
+    // SAFETY: the mapping holds the buffer's bytes and `linear` fits them.
+    unsafe { std::ptr::copy_nonoverlapping(linear.as_ptr(), cpu.cast::<u8>(), linear.len()) };
+    let unmap = unsafe { host_method::<HostResourceUnmap>(upload, pc::resource::UNMAP) };
+    // SAFETY: the same resource and subresource; the copy is complete.
+    unsafe { unmap(upload, 0, std::ptr::null()) };
+    true
+}
+
+/// What happened to a copy that could not report a simple success: `Safe`
+/// means nothing ran and every host object can be freed, `Leaked` means the
+/// queue may still run the list and the upload buffer must stay alive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapUploadOutcome {
+    Done,
+    Safe,
+    Leaked,
+}
+
+/// Record, execute and wait for a buffer-to-texture copy into the host texture.
+/// The texture is in COPY_DEST for the copy and back in the state this loader
+/// last recorded before it returned. The UPLOAD buffer is alive until the fence
+/// completes; on a fence timeout the objects are leaked rather than freed under
+/// a running copy.
+fn copy_map_upload(
+    device: *mut c_void,
+    queue: *mut c_void,
+    texture: *mut c_void,
+    upload: *mut c_void,
+    format: u32,
+    footprint: UploadFootprint,
+    subresource: u32,
+) -> MapUploadOutcome {
+    let create_allocator = unsafe {
+        host_method::<HostCreateCommandAllocator>(device, pc::device::CREATE_COMMAND_ALLOCATOR)
+    };
+    let mut allocator: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the host device, a DIRECT allocator and the allocator IID.
+    let hr = unsafe { create_allocator(device, 0, &IID_ID3D12_COMMAND_ALLOCATOR, &mut allocator) };
+    if hr < 0 || allocator.is_null() {
+        eprintln!("MAP-UPLOAD allocator create failed hr={hr:#x}");
+        return MapUploadOutcome::Safe;
+    }
+    let create_list =
+        unsafe { host_method::<HostCreateCommandList>(device, pc::device::CREATE_COMMAND_LIST) };
+    let mut list: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the host device, node mask 0, a DIRECT list, the allocator, no
+    // initial pipeline and the host graphics-list IID.
+    let hr = unsafe {
+        create_list(
+            device,
+            0,
+            0,
+            allocator,
+            std::ptr::null_mut(),
+            &IID_ID3D12_GRAPHICS_COMMAND_LIST,
+            &mut list,
+        )
+    };
+    if hr < 0 || list.is_null() {
+        eprintln!("MAP-UPLOAD list create failed hr={hr:#x}");
+        unsafe { host_release(allocator) };
+        return MapUploadOutcome::Safe;
+    }
+    let create_fence = unsafe { host_method::<HostCreateFence>(device, pc::device::CREATE_FENCE) };
+    let mut fence: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe { create_fence(device, 0, 0, &IID_ID3D12_FENCE, &mut fence) };
+    if hr < 0 || fence.is_null() {
+        eprintln!("MAP-UPLOAD fence create failed hr={hr:#x}");
+        unsafe {
+            host_release(list);
+            host_release(allocator);
+        }
+        return MapUploadOutcome::Safe;
+    }
+
+    let before = resource_state(texture);
+    transition_resource_to(list, texture, D3D12_RESOURCE_STATE_COPY_DEST);
+    let copy = unsafe { host_method::<HostCopyTextureRegion>(list, pc::list::COPY_TEXTURE_REGION) };
+    let destination = TextureCopyLocation {
+        resource: texture,
+        kind: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        _pad: 0,
+        placed: PlacedFootprint::default(),
+    };
+    let source = TextureCopyLocation {
+        resource: upload,
+        kind: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        _pad: 0,
+        placed: PlacedFootprint {
+            offset: 0,
+            footprint: SubresourceFootprint {
+                format,
+                width: footprint.width,
+                height: footprint.height,
+                depth: footprint.depth,
+                row_pitch: footprint.row_pitch,
+            },
+        },
+    };
+    let region = Box3 {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: footprint.width,
+        bottom: footprint.height,
+        back: footprint.depth,
+    };
+    // SAFETY: a live list, the texture in COPY_DEST, the mapped-and-unmapped
+    // UPLOAD buffer and the region the footprint describes.
+    unsafe { copy(list, &destination, 0, 0, 0, &source, &region) };
+    transition_resource_to(list, texture, before);
+    let close = unsafe { host_method::<HostListClose>(list, pc::list::CLOSE) };
+    let hr = unsafe { close(list) };
+    if hr < 0 {
+        eprintln!("MAP-UPLOAD list close failed hr={hr:#x}");
+        unsafe {
+            host_release(fence);
+            host_release(list);
+            host_release(allocator);
+        }
+        return MapUploadOutcome::Safe;
+    }
+    let execute =
+        unsafe { host_method::<HostExecuteCommandLists>(queue, pc::queue::EXECUTE_COMMAND_LISTS) };
+    // SAFETY: the title's host direct queue and our closed host list.
+    unsafe { execute(queue, 1, &list) };
+    let signal = unsafe { host_method::<HostQueueSignal>(queue, pc::queue::SIGNAL) };
+    // SAFETY: the same host queue and our fence.
+    let hr = unsafe { signal(queue, fence, 1) };
+    if hr < 0 {
+        eprintln!("MAP-UPLOAD queue signal failed hr={hr:#x} (objects leaked)");
+        // The list may already be running; freeing it, its allocator or the
+        // fence under the GPU is a use-after-free.
+        return MapUploadOutcome::Leaked;
+    }
+    let get =
+        unsafe { host_method::<HostGetCompletedValue>(fence, pc::fence::GET_COMPLETED_VALUE) };
+    let deadline = Instant::now() + Duration::from_secs(submit_wait_secs());
+    let mut completed = unsafe { get(fence) };
+    while completed < 1 {
+        if completed == u64::MAX || Instant::now() >= deadline {
+            eprintln!(
+                "MAP-UPLOAD copy did not retire completed={completed:#x} subresource={subresource} (objects leaked)"
+            );
+            return MapUploadOutcome::Leaked;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+        completed = unsafe { get(fence) };
+    }
+    unsafe {
+        host_release(fence);
+        host_release(list);
+        host_release(allocator);
+    }
+    MapUploadOutcome::Done
+}
+
+/// Move a mapped console texture's bytes into the host texture after Unmap.
+fn upload_shadow(this: *mut ResourceObject, subresource: u32, shadow: &[u8]) {
+    // SAFETY: the caller holds a live resource.
+    let (host_resource, desc, device, title) = unsafe {
+        (
+            (*this).host,
+            (*this).desc,
+            (*this).device,
+            (*this).title_address,
+        )
+    };
+    if host_resource.is_null() || device.is_null() {
+        return;
+    }
+    // SAFETY: the device lives with its resources.
+    let device_host = unsafe { (*device).host };
+    if device_host.is_null() {
+        return;
+    }
+    let queue = {
+        *upload_queue()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    };
+    let Some(queue) = queue else {
+        static ONCE: OnceLock<()> = OnceLock::new();
+        ONCE.get_or_init(|| {
+            eprintln!("MAP-UPLOAD no host direct queue registered; uploads skipped");
+        });
+        return;
+    };
+    if queue.device != device_host as usize {
+        static ONCE: OnceLock<()> = OnceLock::new();
+        ONCE.get_or_init(|| {
+            eprintln!("MAP-UPLOAD the registered queue belongs to another device; uploads skipped");
+        });
+        return;
+    }
+    let Some(texture) = resource_texture(&desc) else {
+        eprintln!(
+            "MAP-UPLOAD unsupported layout={:#x} format={} dim={} title={title:#x}",
+            desc.layout, desc.format, desc.dimension
+        );
+        return;
+    };
+    if texture.planes.len() != 1 {
+        return;
+    }
+    let layout = &texture.planes[0].layout;
+    let Some((mip, slice)) = subresource_mip_slice(&desc, subresource) else {
+        return;
+    };
+    let Some(footprint) = upload_footprint(&desc, mip, layout) else {
+        return;
+    };
+    let host_format = host_resource_desc(&desc).format;
+    if riptide_texture::format(host_format)
+        .map(|element| element.bytes)
+        .ok()
+        != Some(layout.desc().element_bytes)
+    {
+        return;
+    }
+    let Some(linear) = detile_shadow(layout, shadow, mip, slice, footprint) else {
+        eprintln!(
+            "MAP-UPLOAD detile failed title={title:#x} mip={mip} slice={slice} layout={:#x}",
+            desc.layout
+        );
+        return;
+    };
+    let buffer_len = footprint.bytes.next_multiple_of(512).max(512);
+    let Some(upload) = create_map_upload_buffer(device_host, buffer_len) else {
+        return;
+    };
+    if !fill_map_upload_buffer(upload, &linear) {
+        unsafe { host_release(upload) };
+        return;
+    }
+    match copy_map_upload(
+        device_host,
+        queue.queue as *mut c_void,
+        host_resource,
+        upload,
+        host_format,
+        footprint,
+        subresource,
+    ) {
+        MapUploadOutcome::Done => {}
+        MapUploadOutcome::Safe => {
+            unsafe { host_release(upload) };
+            return;
+        }
+        MapUploadOutcome::Leaked => return,
+    }
+    // SAFETY: the fence completed, so the copy no longer reads the buffer.
+    unsafe { host_release(upload) };
+    crate::hle::resource_watch::note_upload(1, footprint.bytes);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let seen = LOGGED.fetch_add(1, Ordering::Relaxed);
+    if seen < 8 {
+        eprintln!(
+            "MAP-UPLOAD title={title:#x} width={} height={} format={} layout={:#x} bytes={} mip={mip} slice={slice} subresource={subresource}",
+            footprint.width, footprint.height, host_format, desc.layout, footprint.bytes
+        );
+    }
 }
 
 /// Provide a page-table-backed CPU shadow in place of the host's E_INVALIDARG
@@ -24201,7 +24811,7 @@ fn map_shadow(this: *mut ResourceObject) -> Option<(*mut c_void, usize, usize)> 
     // SAFETY: the caller holds a live resource wrapper.
     let title = unsafe { (*this).title_address };
     let desc = unsafe { (*this).desc };
-    let len = resource_host_size(this).or_else(|| desc_shadow_len(&desc))?;
+    let len = shadow_bytes(&desc)?;
     if len == 0 {
         return None;
     }
@@ -24321,29 +24931,42 @@ extern "system" fn resource_unmap(
         note_missing("Resource.Unmap");
         return;
     }
-    if let Some(shadow) = mapped_shadows()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&(this as usize))
+    let mut shadowed = false;
+    let mut upload = None;
     {
-        let data_len = shadow.buffer.data_len();
-        let alloc_len = shadow.buffer.alloc_len();
-        if shadow.title != 0 {
-            ia_trace_count("unmap_shadow");
-            ia_trace_touch(
-                "unmap_shadow",
+        let shadows = mapped_shadows()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(shadow) = shadows.get(&(this as usize)) {
+            shadowed = true;
+            let data_len = shadow.buffer.data_len();
+            let alloc_len = shadow.buffer.alloc_len();
+            if shadow.title != 0 {
+                ia_trace_count("unmap_shadow");
+                ia_trace_touch(
+                    "unmap_shadow",
+                    shadow.title,
+                    data_len as u64,
+                    true,
+                    "UMA shadow write-back",
+                );
+                crate::hle::xmem::note_mapping("UMA-Shadow", shadow.title, alloc_len as u64, 0);
+                crate::hle::xmem::write(shadow.title, shadow.buffer.data());
+            }
+            eprintln!(
+                "D3D12-RESOURCE unmap UMA shadow subresource={subresource} title={:#x} bytes={data_len} alloc={alloc_len} (retained)",
                 shadow.title,
-                data_len as u64,
-                true,
-                "UMA shadow write-back",
             );
-            crate::hle::xmem::note_mapping("UMA-Shadow", shadow.title, alloc_len as u64, 0);
-            crate::hle::xmem::write(shadow.title, shadow.buffer.data());
+            if map_upload_enabled() {
+                upload = Some(shadow.buffer.data().to_vec());
+            }
         }
-        eprintln!(
-            "D3D12-RESOURCE unmap UMA shadow subresource={subresource} title={:#x} bytes={data_len} alloc={alloc_len} (retained)",
-            shadow.title,
-        );
+    }
+    if shadowed {
+        // The shadow lock is released: the upload waits on a GPU fence.
+        if let Some(data) = upload {
+            upload_shadow(this, subresource, &data);
+        }
         return;
     }
     let title = unsafe { (*this).title_address };
@@ -28527,6 +29150,110 @@ mod tests {
         stream[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
+    /// An R8 movie plane as the title creates it (`XG-TEXTURE create
+    /// width=... height=... format=61`, console layout 0x100/0x10a).
+    fn r8_plane(width: u64, height: u32, layout: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 61,
+            sample_count: 1,
+            layout,
+            ..ResourceDesc::default()
+        }
+    }
+
+    fn r8_layout(
+        width: u32,
+        height: u32,
+        swizzle: riptide_texture::Swizzle,
+    ) -> riptide_texture::Layout {
+        riptide_texture::Texture::new(&riptide_texture::TextureDesc {
+            dimension: riptide_texture::Dimension::Tex2d,
+            width,
+            height,
+            depth_or_array: 1,
+            mips: 1,
+            format: 61,
+            samples: 1,
+            swizzle,
+        })
+        .expect("R8 plane layout")
+        .planes[0]
+            .layout
+            .clone()
+    }
+
+    #[test]
+    fn a_linear_r8_shadow_is_sized_by_the_console_row_pitch() {
+        // 3840 is already a multiple of the 256-byte console row alignment.
+        assert_eq!(
+            linear_shadow_bytes(&r8_plane(3840, 2160, 0x100)),
+            Some(8_294_400)
+        );
+        assert_eq!(shadow_bytes(&r8_plane(3840, 2160, 0x100)), Some(8_294_400));
+        // 1080p rows round up to 2048 bytes: 2048 * 1080.
+        assert_eq!(
+            linear_shadow_bytes(&r8_plane(1920, 1080, 0x100)),
+            Some(2_211_840)
+        );
+        assert_eq!(shadow_bytes(&r8_plane(1920, 1080, 0x100)), Some(2_211_840));
+    }
+
+    #[test]
+    fn a_tiled_console_shadow_is_sized_from_its_tiled_plane() {
+        // SW_64KB_D keeps whole 256x256 element blocks: 2160 rows round to 2304.
+        let tiled = r8_plane(3840, 2160, 0x10a);
+        assert_eq!(
+            console_allocation(&tiled).map(|(size, _)| size),
+            Some(8_847_360)
+        );
+        assert_eq!(shadow_bytes(&tiled), Some(8_847_360));
+        assert!(shadow_bytes(&tiled).unwrap() as u64 > linear_shadow_bytes(&tiled).unwrap());
+    }
+
+    #[test]
+    fn a_buffer_shadow_is_its_byte_width_and_an_unknown_texture_has_none() {
+        let buffer = ResourceDesc {
+            dimension: 1,
+            width: 4096,
+            ..Default::default()
+        };
+        assert_eq!(shadow_bytes(&buffer), Some(4096));
+        assert_eq!(shadow_bytes(&ResourceDesc::default()), None);
+    }
+
+    #[test]
+    fn an_upload_footprint_pads_rows_to_256_bytes() {
+        let layout = r8_layout(1920, 1080, riptide_texture::Swizzle::LINEAR);
+        let footprint =
+            upload_footprint(&r8_plane(1920, 1080, 0x100), 0, &layout).expect("1080p footprint");
+        assert_eq!(footprint.width, 1920);
+        assert_eq!(footprint.height, 1080);
+        assert_eq!(footprint.depth, 1);
+        assert_eq!(footprint.row_pitch, 2048);
+        assert_eq!(footprint.bytes, 2_211_840);
+
+        let four_k = r8_layout(3840, 2160, riptide_texture::Swizzle::LINEAR);
+        let footprint =
+            upload_footprint(&r8_plane(3840, 2160, 0x100), 0, &four_k).expect("4K footprint");
+        assert_eq!(footprint.row_pitch, 3840);
+        assert_eq!(footprint.bytes, 8_294_400);
+    }
+
+    #[test]
+    fn the_console_layout_chooses_linear_or_detile() {
+        assert_eq!(upload_path(1), UploadPath::Linear);
+        assert_eq!(upload_path(0x100), UploadPath::Linear);
+        assert_eq!(upload_path(0x10a), UploadPath::Detile(10));
+        assert_eq!(upload_path(0x101), UploadPath::Detile(1));
+        assert_eq!(upload_path(0), UploadPath::Unsupported);
+        assert_eq!(upload_path(0x1ff), UploadPath::Unsupported);
+    }
+
     #[test]
     fn stream_shader_pairing_reads_the_header_and_two_stages() {
         let mut stream = stream_fixture();
@@ -30657,22 +31384,27 @@ mod tests {
         let mut bytes = [0u8; 256];
         let address = bytes.as_mut_ptr() as u64;
         assert!(upload_committed_ia(std::ptr::null_mut(), "test", address, 16).is_none());
-        // A Map shadow is sized from the description: a buffer by its byte
-        // width, a texture by width*height*4; unknown shapes are refused.
+        // A Map shadow is sized from the console description: a buffer by its
+        // byte width, a texture by its format's bytes and 256-byte row pitch;
+        // unknown shapes are refused.
         let buffer = ResourceDesc {
             dimension: 1,
             width: 4096,
             ..Default::default()
         };
-        assert_eq!(desc_shadow_len(&buffer), Some(4096));
+        assert_eq!(shadow_bytes(&buffer), Some(4096));
         let texture = ResourceDesc {
             dimension: 3,
             width: 256,
             height: 1,
+            format: 61,
+            sample_count: 1,
+            mip_levels: 1,
+            layout: 0x100,
             ..Default::default()
         };
-        assert_eq!(desc_shadow_len(&texture), Some(1024));
-        assert_eq!(desc_shadow_len(&ResourceDesc::default()), None);
+        assert_eq!(shadow_bytes(&texture), Some(256));
+        assert_eq!(shadow_bytes(&ResourceDesc::default()), None);
         let mut views = HashSet::new();
         assert!(views.insert((0x1000usize, 0x400u64, 4080u32)));
         assert!(!views.insert((0x1000usize, 0x400u64, 4080u32)));
