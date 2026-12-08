@@ -25155,6 +25155,20 @@ fn reupload_dirty_shadows(device_host: *mut c_void, queue_host: *mut c_void) {
                 );
             }
         }
+        // DIAGNOSTIC: `RIPTIDE_MAP_REUPLOAD_TRACE=1` logs every re-upload with
+        // the frame and a hash of the plane's middle 64 KiB, to tell a frozen
+        // movie (same bytes) from a stale upload (bytes change, picture not).
+        if std::env::var_os("RIPTIDE_MAP_REUPLOAD_TRACE").is_some() {
+            let middle = data.len() / 2;
+            let sample =
+                &data[middle.saturating_sub(32 * 1024)..(middle + 32 * 1024).min(data.len())];
+            eprintln!(
+                "MAP-REUPLOAD-TRACE frame={} title={title:#x} dirty_pages={dirty_pages} ok={} sample={:#018x}",
+                frame_count(),
+                bytes.is_some(),
+                fnv1a(sample)
+            );
+        }
     }
 }
 
