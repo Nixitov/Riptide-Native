@@ -27975,6 +27975,16 @@ fn create_placed_resource_impl(
         "D3D12-RESOURCE allocation va={address:#x} size={:#x} alignment={:#x}",
         info.size, info.alignment
     );
+    // This path opens a host heap over the title's own pages, which the GPU
+    // then reads directly: every lazily reserved page of the range must be
+    // committed before the host looks at it.
+    let committed = crate::hle::xmem::ensure_committed(address, info.size);
+    if committed != 0 {
+        eprintln!(
+            "XMEM-LAZY placed-range va={address:#x} bytes={} committed={committed}",
+            info.size
+        );
+    }
 
     // The committed range the title gave us.
     let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -31197,6 +31207,9 @@ pub(crate) fn host_serialize_versioned_root_signature()
 }
 
 fn desc_readable(address: usize, len: usize) -> bool {
+    // A lazily reserved title page becomes readable on first need: commit it
+    // here, before the VirtualQuery below would refuse a reserved page.
+    crate::hle::xmem::ensure_committed(address as u64, len as u64);
     let Some((base, _, region, state, protect)) = query_mbi(address as u64) else {
         return false;
     };

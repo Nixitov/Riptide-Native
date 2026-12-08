@@ -477,6 +477,12 @@ pub fn unwatch(address: u64) {
     }
 }
 
+/// Install the process-wide exception handler even when no resource watch is
+/// requested: a lazily backed xmem page commits from it.
+pub(crate) fn install_handler() {
+    install();
+}
+
 fn install() {
     INSTALL.call_once(|| {
         // SAFETY: a process-wide handler; it returns search for every exception
@@ -522,6 +528,11 @@ unsafe extern "system" fn guard_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     };
     // SAFETY: the context record is valid for the duration of the handler.
     let context = unsafe { (*info).ContextRecord };
+    // A lazily reserved xmem page becomes readable on its first touch: the
+    // handler commits it and resumes the instruction that faulted.
+    if code == STATUS_ACCESS_VIOLATION && crate::hle::xmem::lazy_commit(at) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if code == STATUS_ACCESS_VIOLATION && write {
         // When any write AV is raised, show what a watched slot holds. A low
         // fault address is where a null destination shows up, so it is always

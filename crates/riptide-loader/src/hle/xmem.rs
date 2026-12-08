@@ -8,13 +8,13 @@
 //! title's placeholders.
 //!
 //! The translator's `xmem.rs` is the behavioural reference. Deliberately not
-//! ported yet: the 3 GiB page cache, lazy/soft views and the write-watch
-//! shortcuts. Those are performance and observation machinery, not the ABI; N2
-//! owns the policy that replaces them.
+//! ported yet: the 3 GiB page cache and the write-watch shortcuts. Those are
+//! performance and observation machinery, not the ABI; N2 owns the policy that
+//! replaces them. Lazy page backing exists behind `RIPTIDE_LAZY_XMEM`.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use riptide_mem::{AddressSpace, MAX_ADDRESS, MemoryBudget, MemoryUsage, PAGE_SIZE, PageNumber};
@@ -562,6 +562,189 @@ fn pool_state(address: usize) -> String {
     )
 }
 
+/// `RIPTIDE_LAZY_XMEM=1`: reserve a console allocation's address range and
+/// commit each 64 KiB page on its first CPU touch. Off by default, so every
+/// page keeps the eager backing the console asks for.
+fn lazy_xmem_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RIPTIDE_LAZY_XMEM").is_some_and(|value| value == "1"))
+}
+
+/// The console page a fault address belongs to.
+fn lazy_page_base(address: u64) -> u64 {
+    address & !(PAGE as u64 - 1)
+}
+
+/// Whether an `XMemVirtualAlloc` request can be backed lazily: a fresh
+/// reserve+commit whose base the host chooses, not a placeholder replace and
+/// not a commit at a fixed address.
+fn lazy_backing_decision(kind: u32, fixed_base: bool, placeholder: bool) -> bool {
+    !fixed_base && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_REPLACE_PLACEHOLDER == 0
+}
+
+/// The address ranges whose host pages are reserved but not committed yet.
+#[derive(Default)]
+struct LazyRanges {
+    ranges: Vec<(u64, u64)>,
+}
+
+impl LazyRanges {
+    fn insert(&mut self, start: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        self.ranges.push((start, start.saturating_add(size)));
+    }
+
+    fn contains(&self, page: u64) -> bool {
+        self.ranges
+            .iter()
+            .any(|&(start, end)| page >= start && page < end)
+    }
+
+    fn forget(&mut self, start: u64, size: u64) {
+        let end = start.saturating_add(size);
+        self.ranges
+            .retain(|&(range_start, range_end)| range_end <= start || range_start >= end);
+    }
+}
+
+static LAZY_RANGES: OnceLock<Mutex<LazyRanges>> = OnceLock::new();
+
+fn lazy_ranges() -> &'static Mutex<LazyRanges> {
+    LAZY_RANGES.get_or_init(|| Mutex::new(LazyRanges::default()))
+}
+
+/// Commit one lazily reserved page: its host page and its model backing, then
+/// the same bookkeeping a normal commit gets.
+fn commit_lazy_page(page: u64) -> bool {
+    // A page outside the model's reservations was released (possibly through
+    // the title's own free hook): never resurrect it.
+    if matches!(query_page(page), riptide_mem::PageState::Free) {
+        return false;
+    }
+    // SAFETY: `page` is inside a reservation this process made.
+    let committed = unsafe { VirtualAlloc(page as *mut c_void, PAGE, MEM_COMMIT, PAGE_READWRITE) };
+    if committed.is_null() {
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        LOGGED.get_or_init(|| {
+            eprintln!(
+                "XMEM-LAZY host commit failed page={page:#x} error={:?}",
+                std::io::Error::last_os_error()
+            );
+        });
+        return false;
+    }
+    {
+        let mut space = space();
+        if let Err(error) = space.commit(page..page + PAGE as u64)
+            && !matches!(error, riptide_mem::MemError::AlreadyCommitted(_))
+        {
+            eprintln!("XMEM-LAZY model commit failed page={page:#x} error={error:?}");
+            return false;
+        }
+    }
+    note_mapping("XMemVirtualAlloc.commit", page, PAGE as u64, page);
+    super::resource_watch::on_mapped(page, PAGE as u64);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_multiple_of(1024) {
+        eprintln!("XMEM-LAZY commit n={n} page={page:#x}");
+    }
+    true
+}
+
+/// A fault handler entry: commit `address`'s page when it lies in a lazily
+/// reserved range. False for every other address, so the default AV behaviour
+/// stays.
+pub(crate) fn lazy_commit(address: u64) -> bool {
+    if !lazy_xmem_enabled() || address == 0 {
+        return false;
+    }
+    let page = lazy_page_base(address);
+    let lazy = lazy_ranges()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(page);
+    if !lazy {
+        return false;
+    }
+    commit_lazy_page(page)
+}
+
+/// Commit every lazily reserved page in `[address, address + bytes)`. Used
+/// before a host call that reads the title range directly (a placed resource
+/// opened over the title's pages), where no CPU fault will happen first.
+pub(crate) fn ensure_committed(address: u64, bytes: u64) -> u64 {
+    if !lazy_xmem_enabled() || bytes == 0 {
+        return 0;
+    }
+    let start = lazy_page_base(address);
+    let end = address.saturating_add(bytes);
+    let mut committed = 0;
+    let mut page = start;
+    while page < end {
+        let lazy = lazy_ranges()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(page);
+        if lazy
+            && matches!(query_page(page), riptide_mem::PageState::Reserved)
+            && commit_lazy_page(page)
+        {
+            committed += PAGE as u64;
+        }
+        page = page.saturating_add(PAGE as u64);
+    }
+    committed
+}
+
+/// Bytes of committed and mapped title pages, for the memory profile.
+pub(crate) fn committed_bytes() -> u64 {
+    space().committed_bytes()
+}
+
+pub(crate) fn mapped_bytes() -> u64 {
+    space().mapped_bytes()
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_commit_can_be_backed_lazily() {
+        assert!(lazy_backing_decision(0x2000_3000, false, false));
+        assert!(lazy_backing_decision(0x2040_3000, false, false));
+    }
+
+    #[test]
+    fn a_reserve_placeholder_replace_or_fixed_base_is_not_lazy() {
+        assert!(!lazy_backing_decision(0x2040_2000, false, true));
+        assert!(!lazy_backing_decision(0x2040_6000, false, true));
+        assert!(!lazy_backing_decision(0x2000_3000, true, false));
+        assert!(!lazy_backing_decision(0x2000_2000, false, false));
+    }
+
+    #[test]
+    fn the_page_base_is_the_console_page() {
+        assert_eq!(lazy_page_base(0x1234_5678), 0x1234_0000);
+        assert_eq!(lazy_page_base(0x1234_0000), 0x1234_0000);
+    }
+
+    #[test]
+    fn a_range_contains_only_its_own_pages_and_can_be_forgotten() {
+        let mut ranges = LazyRanges::default();
+        ranges.insert(0x10_0000, 0x2_0000);
+        assert!(ranges.contains(0x10_0000));
+        assert!(ranges.contains(0x11_0000));
+        assert!(!ranges.contains(0x12_0000));
+        assert!(!ranges.contains(0x0f_0000));
+        ranges.forget(0x10_0000, 0x2_0000);
+        assert!(!ranges.contains(0x10_0000));
+    }
+}
+
 extern "system" fn xmem_virtual_alloc(
     base: *mut c_void,
     size: usize,
@@ -597,6 +780,7 @@ extern "system" fn xmem_virtual_alloc(
         protection => protection,
     };
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    let lazy = lazy_xmem_enabled() && lazy_backing_decision(kind, !base.is_null(), placeholder);
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             if !base.is_null() {
@@ -626,6 +810,15 @@ extern "system" fn xmem_virtual_alloc(
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
         }
+    }
+    if lazy {
+        // Reserve only; the first touch commits the page (see `lazy_commit`).
+        // The commit runs in the process exception handler, which must exist
+        // even when no resource watch was requested.
+        super::resource_watch::install_handler();
+        kind &= !MEM_COMMIT;
+        kind |= MEM_RESERVE;
+        protect = PAGE_NOACCESS;
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
@@ -658,8 +851,15 @@ extern "system" fn xmem_virtual_alloc(
     }
     if !at.is_null() {
         let start = at as usize;
-        if model_reserve(start, size, placeholder) && kind & MEM_COMMIT != 0 && !placeholder {
+        let reserved = model_reserve(start, size, placeholder);
+        if reserved && kind & MEM_COMMIT != 0 && !placeholder {
             model_commit(start, size);
+        }
+        if reserved && lazy {
+            lazy_ranges()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(start as u64, size as u64);
         }
         note_mapping(
             if kind & MEM_COMMIT != 0 {
@@ -738,6 +938,10 @@ extern "system" fn xmem_free_default(address: *mut c_void, attributes: u64) {
         let reserved = reservations().remove(&(address as usize));
         if let Some(reserved) = reserved {
             model_release(address as usize, reserved.size);
+            lazy_ranges()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .forget(address as u64, reserved.size as u64);
             crate::hle::region_cache::forget(address as u64);
             crate::hle::d3d12_xs::title_pages_replaced(
                 address as u64,

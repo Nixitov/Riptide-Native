@@ -57,6 +57,9 @@ pub(crate) struct Counts {
     pub(crate) parked_uploads: u64,
     pub(crate) parked_bytes: u64,
     pub(crate) xmem_bytes: u64,
+    /// The committed and mapped shares of `xmem_bytes`.
+    pub(crate) xmem_committed: u64,
+    pub(crate) xmem_mapped: u64,
     pub(crate) private_bytes: u64,
     pub(crate) working_set: u64,
 }
@@ -87,6 +90,8 @@ impl Counts {
         parked_uploads: 0,
         parked_bytes: 0,
         xmem_bytes: 0,
+        xmem_committed: 0,
+        xmem_mapped: 0,
         private_bytes: 0,
         working_set: 0,
     };
@@ -119,6 +124,8 @@ impl Counts {
             parked_uploads: self.parked_uploads,
             parked_bytes: self.parked_bytes,
             xmem_bytes: self.xmem_bytes,
+            xmem_committed: self.xmem_committed,
+            xmem_mapped: self.xmem_mapped,
             private_bytes: self.private_bytes,
             working_set: self.working_set,
         }
@@ -174,6 +181,11 @@ counter!(
     XMEM_BYTES,
     "Title pages with a backing in the xmem page table."
 );
+counter!(
+    XMEM_COMMITTED,
+    "Title pages committed with a backing of their own."
+);
+counter!(XMEM_MAPPED, "Title pages mapped to physical pages.");
 counter!(
     PRIVATE_BYTES,
     "Process private bytes (K32GetProcessMemoryInfo pagefile usage)."
@@ -347,6 +359,13 @@ pub(crate) fn note_xmem_bytes(bytes: u64) {
     XMEM_BYTES.store(bytes, Ordering::Relaxed);
 }
 
+/// The committed and mapped shares of `xmem_bytes`, sampled only when a
+/// profile line is due (the split walks the page table).
+pub(crate) fn note_xmem_split(committed: u64, mapped: u64) {
+    XMEM_COMMITTED.store(committed, Ordering::Relaxed);
+    XMEM_MAPPED.store(mapped, Ordering::Relaxed);
+}
+
 /// Process private bytes and working set from the OS.
 pub(crate) fn note_process_memory(private: u64, working_set: u64) {
     PRIVATE_BYTES.store(private, Ordering::Relaxed);
@@ -390,6 +409,8 @@ pub(crate) fn snapshot() -> Counts {
         parked_uploads: PARKED_UPLOADS.load(Ordering::Relaxed),
         parked_bytes: PARKED_BYTES.load(Ordering::Relaxed),
         xmem_bytes: XMEM_BYTES.load(Ordering::Relaxed),
+        xmem_committed: XMEM_COMMITTED.load(Ordering::Relaxed),
+        xmem_mapped: XMEM_MAPPED.load(Ordering::Relaxed),
         private_bytes: PRIVATE_BYTES.load(Ordering::Relaxed),
         working_set: WORKING_SET.load(Ordering::Relaxed),
     }
@@ -398,7 +419,7 @@ pub(crate) fn snapshot() -> Counts {
 /// The one `CPU-PROFILE` line, integers only, microseconds from nanoseconds.
 pub(crate) fn render(frame: u64, window: Counts) -> String {
     format!(
-        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} private_bytes={} working_set={}",
+        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
         window.vq_calls,
         window.vq_ns / 1_000,
         window.refresh_ns / 1_000,
@@ -423,6 +444,8 @@ pub(crate) fn render(frame: u64, window: Counts) -> String {
         window.parked_uploads,
         window.parked_bytes,
         window.xmem_bytes,
+        window.xmem_committed,
+        window.xmem_mapped,
         window.private_bytes,
         window.working_set
     )
@@ -433,6 +456,10 @@ pub(crate) fn report(frame: u64) {
     if !enabled() || !frame.is_multiple_of(60) {
         return;
     }
+    note_xmem_split(
+        crate::hle::xmem::committed_bytes(),
+        crate::hle::xmem::mapped_bytes(),
+    );
     static PREVIOUS: std::sync::Mutex<Counts> = std::sync::Mutex::new(Counts::ZERO);
     let now = snapshot();
     let mut earlier = PREVIOUS.lock().unwrap_or_else(|error| error.into_inner());
@@ -471,6 +498,8 @@ mod tests {
             parked_uploads: 0,
             parked_bytes: 0,
             xmem_bytes: 0,
+            xmem_committed: 0,
+            xmem_mapped: 0,
             private_bytes: 0,
             working_set: 0,
         }
@@ -523,12 +552,14 @@ mod tests {
             parked_uploads: 4,
             parked_bytes: 2048,
             xmem_bytes: 65536,
+            xmem_committed: 32768,
+            xmem_mapped: 32768,
             private_bytes: 100_000,
             working_set: 200_000,
         };
         assert_eq!(
             render(120, window),
-            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 private_bytes=100000 working_set=200000"
+            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
         );
     }
 
@@ -536,7 +567,7 @@ mod tests {
     fn a_render_of_zero_counters_still_names_the_frame() {
         assert_eq!(
             render(60, Counts::ZERO),
-            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 private_bytes=0 working_set=0"
+            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
         );
     }
 }

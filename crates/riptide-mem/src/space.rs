@@ -100,6 +100,25 @@ impl AddressSpace {
         self.pages.len() as u64 * PAGE_SIZE
     }
 
+    /// Virtual pages committed with a backing of their own, in bytes.
+    pub fn committed_bytes(&self) -> u64 {
+        self.pages
+            .values()
+            .filter(|state| matches!(state, PageState::Committed { .. }))
+            .count() as u64
+            * PAGE_SIZE
+    }
+
+    /// Virtual pages mapped to physical pages, in bytes. The same physical
+    /// page mapped at several VAs counts once per VA.
+    pub fn mapped_bytes(&self) -> u64 {
+        self.pages
+            .values()
+            .filter(|state| matches!(state, PageState::Mapped { .. }))
+            .count() as u64
+            * PAGE_SIZE
+    }
+
     /// N2 staging consumers reserve bytes here before allocating or uploading.
     /// This is accounting only; it does not allocate a buffer.
     pub fn reserve_staging(&mut self, bytes: u64) -> Result<(), MemError> {
@@ -685,6 +704,22 @@ mod physical_limit_tests {
         space.free_physical(&[last]).unwrap();
         let [reused] = space.allocate_physical(1).unwrap().try_into().unwrap();
         assert_eq!(reused, last);
+    }
+
+    #[test]
+    fn committed_and_mapped_bytes_split_the_backed_pages() {
+        let mut space = AddressSpace::new();
+        assert_eq!(space.committed_bytes(), 0);
+        assert_eq!(space.mapped_bytes(), 0);
+        space.reserve(0x1_0000..0x4_0000).unwrap();
+        space.commit(0x1_0000..0x2_0000).unwrap();
+        assert_eq!(space.committed_bytes(), PAGE_SIZE);
+        assert_eq!(space.mapped_bytes(), 0);
+        let [physical] = space.allocate_physical(1).unwrap().try_into().unwrap();
+        space.map(0x2_0000, &[physical]).unwrap();
+        assert_eq!(space.committed_bytes(), PAGE_SIZE);
+        assert_eq!(space.mapped_bytes(), PAGE_SIZE);
+        assert_eq!(space.backed_bytes(), 2 * PAGE_SIZE);
     }
 
     #[test]
