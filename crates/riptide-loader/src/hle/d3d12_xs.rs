@@ -31,7 +31,8 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    GetWriteWatch, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+    PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery,
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -10854,6 +10855,15 @@ fn execute_lists(
     let execute =
         unsafe { host_method::<HostExecuteCommandLists>(host, pc::queue::EXECUTE_COMMAND_LISTS) };
     reason_now("before");
+    // Persistent `Map`s keep the title's CPU pointer; the bytes it wrote since
+    // the last submit are still only in our shadow. Execute the changed copies
+    // first on this same host queue, so queue order puts them before the
+    // title's lists that sample the textures. Only a DIRECT queue orders
+    // against the title's direct sampling work.
+    // SAFETY: checked non-null at the top; the queue lives for the call.
+    if unsafe { (*this).kind } == 0 {
+        reupload_dirty_shadows(device, host);
+    }
     bracket_call(device, "Queue.ExecuteCommandLists", || {
         // SAFETY: the host queue and the host lists are live; the lists are closed.
         unsafe { execute(host, count, host_lists.as_ptr()) }
@@ -11368,6 +11378,32 @@ fn dump_present_now(dumped: u64, any_nonzero: bool) -> bool {
     dumped == 0 || any_nonzero
 }
 
+/// `RIPTIDE_PRESENT_DUMP_EVERY=<n>`: the period of the quarter-size dumps.
+fn present_dump_every() -> Option<u64> {
+    std::env::var("RIPTIDE_PRESENT_DUMP_EVERY")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
+fn periodic_dump_due(every: Option<u64>, frame: u64) -> bool {
+    every.is_some_and(|every| every > 0 && frame > 0 && frame.is_multiple_of(every))
+}
+
+/// Every fourth pixel of every fourth row: a 960x540 BGRA frame from a 4K one,
+/// small enough to keep one every few frames across a whole run.
+fn quarter_pixels(pixels: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity((width / 4) * (height / 4) * 4);
+    for y in (0..height).step_by(4) {
+        for x in (0..width).step_by(4) {
+            let at = (y * width + x) * 4;
+            if let Some(pixel) = pixels.get(at..at + 4) {
+                out.extend_from_slice(pixel);
+            }
+        }
+    }
+    out
+}
+
 fn present_copy_and_readback(
     device: *mut c_void,
     queue: *mut c_void,
@@ -11393,6 +11429,14 @@ fn present_copy_and_readback(
             && !dump_readback_needed(Some(target), frame_count())
         {
             cpu_readback = false;
+        }
+        // A periodic dump reads back only on the frames it keeps.
+        if cpu_readback
+            && std::env::var_os("RIPTIDE_PRESENT_STATS").is_none()
+            && present_dump_at().is_none()
+            && present_dump_every().is_some()
+        {
+            cpu_readback = periodic_dump_due(present_dump_every(), frame_count());
         }
         let (width, height, row_pitch, bytes) = (
             readback.width,
@@ -12063,6 +12107,16 @@ fn present_copy_and_readback(
                 ));
             }
             if let Some(path) = std::env::var_os("RIPTIDE_PRESENT_DUMP") {
+                // `RIPTIDE_PRESENT_DUMP_EVERY=<n>`: a quarter-size frame every n
+                // frames, written beside the dump path as `<path>.<frame>`.
+                if periodic_dump_due(present_dump_every(), frame_count()) {
+                    let mut periodic = path.clone();
+                    periodic.push(format!(".{}", frame_count()));
+                    let quarter = quarter_pixels(&presented, width as usize, height as usize);
+                    if let Err(error) = std::fs::write(&periodic, &quarter) {
+                        readback_note(format_args!("D3D12-PRESENT periodic dump failed: {error}"));
+                    }
+                }
                 static DUMPED: AtomicU64 = AtomicU64::new(0);
                 static AT_DONE: AtomicBool = AtomicBool::new(false);
                 let rgb_nonzero = presented
@@ -24128,6 +24182,18 @@ extern "system" fn resource_release(this: *mut ResourceObject) -> u32 {
         // SAFETY: the last reference releases the host resource and the wrapper.
         let (host, title_address) = unsafe { ((*this).host, (*this).title_address) };
         crate::hle::resource_watch::unwatch(title_address);
+        // A released resource must not stay in the re-upload registry; the
+        // host resource behind the shadow is about to be released.
+        if map_upload_enabled() {
+            shadow_maps()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(this as usize);
+            mapped_shadows()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&(this as usize));
+        }
         if let Some(twin) = take_depth_twin(this) {
             if twin.depth != 0 {
                 // SAFETY: the depth twin came from CreateCommittedResource.
@@ -24168,6 +24234,11 @@ extern "system" fn resource_parent_device(this: *mut ResourceObject) -> *mut c_v
 /// from the page-table backing and written back on Unmap.
 const SHADOW_PAGE: usize = 0x1000;
 
+/// `MEM_WRITE_WATCH` and `WRITE_WATCH_FLAG_RESET` from `memoryapi.h`; asking
+/// `GetWriteWatch` for the written pages resets the watch in the same call.
+const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+const WRITE_WATCH_FLAG_RESET: u32 = 0x1;
+
 fn shadow_allocation_len(data_len: usize) -> usize {
     data_len.max(SHADOW_PAGE).next_multiple_of(SHADOW_PAGE)
 }
@@ -24180,6 +24251,11 @@ struct ShadowBuffer {
     ptr: *mut u8,
     alloc_len: usize,
     data_len: usize,
+    /// From `VirtualAlloc`, so 64 KiB alignment and `VirtualFree` on drop.
+    virtual_alloc: bool,
+    /// Allocated with `MEM_WRITE_WATCH`: the CPU pages the title wrote since
+    /// the last `GetWriteWatch`.
+    write_watch: bool,
 }
 
 // SAFETY: the buffer is only used under the `mapped_shadows` mutex and the
@@ -24189,6 +24265,28 @@ unsafe impl Send for ShadowBuffer {}
 impl ShadowBuffer {
     fn new(data_len: usize) -> Option<Self> {
         let alloc_len = shadow_allocation_len(data_len);
+        if map_upload_enabled() {
+            // Write-watch is the cheap per-frame dirty test: the kernel marks
+            // each page the title writes and resets the mark when read.
+            // VirtualAlloc gives zeroed committed pages.
+            let ptr = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    alloc_len,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            };
+            if !ptr.is_null() {
+                return Some(Self {
+                    ptr: ptr.cast::<u8>(),
+                    alloc_len,
+                    data_len,
+                    virtual_alloc: true,
+                    write_watch: true,
+                });
+            }
+        }
         let layout = std::alloc::Layout::from_size_align(alloc_len, SHADOW_PAGE).ok()?;
         // SAFETY: a nonzero, page-aligned layout; alloc_zeroed returns a
         // zeroed block or null.
@@ -24200,7 +24298,37 @@ impl ShadowBuffer {
             ptr,
             alloc_len,
             data_len,
+            virtual_alloc: false,
+            write_watch: false,
         })
+    }
+
+    /// The pages written since the last call, or `None` when the shadow is not
+    /// write-watched (or the query failed) and the caller must hash instead.
+    fn take_written_pages(&self) -> Option<u64> {
+        if !self.write_watch {
+            return None;
+        }
+        let pages = self.alloc_len.div_ceil(SHADOW_PAGE);
+        let mut addresses = vec![std::ptr::null_mut::<c_void>(); pages];
+        let mut count = pages;
+        let mut granularity = 0u32;
+        // SAFETY: the allocation is `alloc_len` bytes with MEM_WRITE_WATCH; the
+        // address array has room for one entry per page.
+        let rc = unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                self.ptr.cast::<c_void>(),
+                self.alloc_len,
+                addresses.as_mut_ptr(),
+                &mut count,
+                &mut granularity,
+            )
+        };
+        if rc != 0 || granularity as usize != SHADOW_PAGE {
+            return None;
+        }
+        Some(count as u64)
     }
 
     fn as_mut_ptr(&mut self) -> *mut u8 {
@@ -24233,6 +24361,12 @@ impl ShadowBuffer {
 
 impl Drop for ShadowBuffer {
     fn drop(&mut self) {
+        if self.virtual_alloc {
+            // SAFETY: allocated by VirtualAlloc with this base; releasing the
+            // whole reservation ignores the size.
+            unsafe { VirtualFree(self.ptr.cast::<c_void>(), 0, MEM_RELEASE) };
+            return;
+        }
         if let Ok(layout) = std::alloc::Layout::from_size_align(self.alloc_len, SHADOW_PAGE) {
             // SAFETY: allocated with this exact layout in `new`.
             unsafe { std::alloc::dealloc(self.ptr, layout) };
@@ -24243,6 +24377,115 @@ impl Drop for ShadowBuffer {
 struct MappedShadow {
     title: u64,
     buffer: ShadowBuffer,
+    host: usize,
+    device: usize,
+    desc: ResourceDesc,
+    subresource: u32,
+    /// The hash of the last bytes sent to the host, when write-watch is not
+    /// available.
+    last_hash: Option<u64>,
+    /// A change was seen but not successfully uploaded; retry on the next
+    /// submit even when the write-watch has already been reset.
+    pending: bool,
+    /// The console format and layout have a host copy path; an unsupported
+    /// mapped texture is left alone instead of retrying every submit.
+    uploadable: bool,
+}
+
+static SHADOW_MAPS: OnceLock<Mutex<ShadowMapRegistry>> = OnceLock::new();
+
+fn shadow_maps() -> &'static Mutex<ShadowMapRegistry> {
+    SHADOW_MAPS.get_or_init(|| Mutex::new(ShadowMapRegistry::default()))
+}
+
+/// Which resources currently hold a CPU-writable shadow, with nested `Map`
+/// counts. The first map reads the console bytes; a nested map keeps the
+/// title's writes; only the last unmap removes the resource.
+#[derive(Debug, Default)]
+struct ShadowMapRegistry {
+    counts: HashMap<usize, u32>,
+}
+
+impl ShadowMapRegistry {
+    /// Returns true for the first map of `key`.
+    fn note_map(&mut self, key: usize) -> bool {
+        let count = self.counts.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count == 1
+    }
+
+    /// Returns true when the last map of `key` is gone.
+    fn note_unmap(&mut self, key: usize) -> bool {
+        match self.counts.get_mut(&key) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                self.counts.remove(&key);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn mapped(&self, key: usize) -> bool {
+        self.counts.contains_key(&key)
+    }
+
+    fn remove(&mut self, key: usize) {
+        self.counts.remove(&key);
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> Vec<usize> {
+        let mut keys: Vec<usize> = self.counts.keys().copied().collect();
+        keys.sort_unstable();
+        keys
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShadowDirty {
+    Clean,
+    Dirty,
+}
+
+/// The shadows a submit checks for CPU writes: every retained, uploadable
+/// shadow of this device, mapped or not. A console `Map` pointer stays valid
+/// after `Unmap` (CPU and GPU share memory), and Bink maps each movie plane
+/// once, unmaps it, and keeps writing frames through the saved pointer.
+/// The host device inside a console device wrapper (0 for none): the key the
+/// submit path compares, since a queue submits on `(*wrapper).host`.
+fn wrapper_host_device(device: *const DeviceObject) -> usize {
+    if device.is_null() {
+        return 0;
+    }
+    // SAFETY: a non-null console device wrapper, alive while its resources are.
+    unsafe { (*device).host as usize }
+}
+
+fn reupload_keys(entries: &[(usize, usize, bool)], device: usize) -> Vec<usize> {
+    let mut keys: Vec<usize> = entries
+        .iter()
+        .filter(|&&(_, owner, uploadable)| owner == device && uploadable)
+        .map(|&(key, _, _)| key)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// Decide whether a mapped shadow must be re-uploaded. A write-watch answer is
+/// authoritative (`Some(0)` means clean even if a hash differs); without it the
+/// hash against the last uploaded value decides, and an unknown hash is dirty.
+fn shadow_dirty(write_watch_pages: Option<u64>, hash: u64, last_hash: Option<u64>) -> ShadowDirty {
+    match write_watch_pages {
+        Some(0) => ShadowDirty::Clean,
+        Some(_) => ShadowDirty::Dirty,
+        None if last_hash == Some(hash) => ShadowDirty::Clean,
+        None => ShadowDirty::Dirty,
+    }
 }
 
 static MAPPED_SHADOWS: OnceLock<Mutex<HashMap<usize, MappedShadow>>> = OnceLock::new();
@@ -24696,6 +24939,79 @@ fn copy_map_upload(
 }
 
 /// Move a mapped console texture's bytes into the host texture after Unmap.
+/// Convert `shadow` and copy it into `host_resource` on `queue_host`, waiting
+/// for the copy. Returns the bytes copied. Shared by the Unmap upload and the
+/// per-submit re-upload.
+fn upload_texture_shadow(
+    device_host: *mut c_void,
+    queue_host: *mut c_void,
+    host_resource: *mut c_void,
+    desc: &ResourceDesc,
+    title: u64,
+    shadow: &[u8],
+    subresource: u32,
+) -> Option<u64> {
+    if device_host.is_null() || queue_host.is_null() || host_resource.is_null() {
+        return None;
+    }
+    let Some(texture) = resource_texture(desc) else {
+        eprintln!(
+            "MAP-UPLOAD unsupported layout={:#x} format={} dim={} title={title:#x}",
+            desc.layout, desc.format, desc.dimension
+        );
+        return None;
+    };
+    if texture.planes.len() != 1 {
+        return None;
+    }
+    let layout = &texture.planes[0].layout;
+    let (mip, slice) = subresource_mip_slice(desc, subresource)?;
+    let footprint = upload_footprint(desc, mip, layout)?;
+    let host_format = host_resource_desc(desc).format;
+    if riptide_texture::format(host_format)
+        .map(|element| element.bytes)
+        .ok()
+        != Some(layout.desc().element_bytes)
+    {
+        return None;
+    }
+    let Some(linear) = detile_shadow(layout, shadow, mip, slice, footprint) else {
+        eprintln!(
+            "MAP-UPLOAD detile failed title={title:#x} mip={mip} slice={slice} layout={:#x}",
+            desc.layout
+        );
+        return None;
+    };
+    let buffer_len = footprint.bytes.next_multiple_of(512).max(512);
+    let upload = create_map_upload_buffer(device_host, buffer_len)?;
+    if !fill_map_upload_buffer(upload, &linear) {
+        unsafe { host_release(upload) };
+        return None;
+    }
+    match copy_map_upload(
+        device_host,
+        queue_host,
+        host_resource,
+        upload,
+        host_format,
+        footprint,
+        subresource,
+    ) {
+        MapUploadOutcome::Done => {}
+        MapUploadOutcome::Safe => {
+            unsafe { host_release(upload) };
+            return None;
+        }
+        MapUploadOutcome::Leaked => return None,
+    }
+    // SAFETY: the fence completed, so the copy no longer reads the buffer.
+    unsafe { host_release(upload) };
+    crate::hle::resource_watch::note_upload(1, footprint.bytes);
+    Some(footprint.bytes)
+}
+
+/// The existing Unmap upload: resolve the title's direct queue and ship the
+/// final CPU bytes once.
 fn upload_shadow(this: *mut ResourceObject, subresource: u32, shadow: &[u8]) {
     // SAFETY: the caller holds a live resource.
     let (host_resource, desc, device, title) = unsafe {
@@ -24733,110 +25049,204 @@ fn upload_shadow(this: *mut ResourceObject, subresource: u32, shadow: &[u8]) {
         });
         return;
     }
-    let Some(texture) = resource_texture(&desc) else {
-        eprintln!(
-            "MAP-UPLOAD unsupported layout={:#x} format={} dim={} title={title:#x}",
-            desc.layout, desc.format, desc.dimension
-        );
-        return;
-    };
-    if texture.planes.len() != 1 {
-        return;
-    }
-    let layout = &texture.planes[0].layout;
-    let Some((mip, slice)) = subresource_mip_slice(&desc, subresource) else {
-        return;
-    };
-    let Some(footprint) = upload_footprint(&desc, mip, layout) else {
-        return;
-    };
-    let host_format = host_resource_desc(&desc).format;
-    if riptide_texture::format(host_format)
-        .map(|element| element.bytes)
-        .ok()
-        != Some(layout.desc().element_bytes)
-    {
-        return;
-    }
-    let Some(linear) = detile_shadow(layout, shadow, mip, slice, footprint) else {
-        eprintln!(
-            "MAP-UPLOAD detile failed title={title:#x} mip={mip} slice={slice} layout={:#x}",
-            desc.layout
-        );
-        return;
-    };
-    let buffer_len = footprint.bytes.next_multiple_of(512).max(512);
-    let Some(upload) = create_map_upload_buffer(device_host, buffer_len) else {
-        return;
-    };
-    if !fill_map_upload_buffer(upload, &linear) {
-        unsafe { host_release(upload) };
-        return;
-    }
-    match copy_map_upload(
+    let Some(bytes) = upload_texture_shadow(
         device_host,
         queue.queue as *mut c_void,
         host_resource,
-        upload,
-        host_format,
-        footprint,
+        &desc,
+        title,
+        shadow,
         subresource,
-    ) {
-        MapUploadOutcome::Done => {}
-        MapUploadOutcome::Safe => {
-            unsafe { host_release(upload) };
-            return;
-        }
-        MapUploadOutcome::Leaked => return,
-    }
-    // SAFETY: the fence completed, so the copy no longer reads the buffer.
-    unsafe { host_release(upload) };
-    crate::hle::resource_watch::note_upload(1, footprint.bytes);
+    ) else {
+        return;
+    };
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     let seen = LOGGED.fetch_add(1, Ordering::Relaxed);
     if seen < 8 {
         eprintln!(
-            "MAP-UPLOAD title={title:#x} width={} height={} format={} layout={:#x} bytes={} mip={mip} slice={slice} subresource={subresource}",
-            footprint.width, footprint.height, host_format, desc.layout, footprint.bytes
+            "MAP-UPLOAD title={title:#x} width={} height={} format={} layout={:#x} bytes={bytes} subresource={subresource}",
+            desc.width, desc.height, desc.format, desc.layout
         );
     }
 }
 
+/// Re-upload the shadows of textures that are still mapped and whose CPU bytes
+/// changed since the last submit. Called from `execute_lists` before the
+/// title's lists, on the same host direct queue, so queue order puts the copies
+/// first. Each dirty shadow is copied and waited for here; an unchanged shadow
+/// is skipped without a host object.
+fn reupload_dirty_shadows(device_host: *mut c_void, queue_host: *mut c_void) {
+    if !map_upload_enabled() || device_host.is_null() || queue_host.is_null() {
+        return;
+    }
+    let keys = {
+        let shadows = mapped_shadows()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let entries: Vec<(usize, usize, bool)> = shadows
+            .iter()
+            .map(|(&key, entry)| (key, entry.device, entry.uploadable))
+            .collect();
+        reupload_keys(&entries, device_host as usize)
+    };
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    let checks = CHECKS.fetch_add(1, Ordering::Relaxed) + 1;
+    if checks == 1 || checks.is_multiple_of(1024) {
+        eprintln!("MAP-REUPLOAD check n={checks} shadows={}", keys.len());
+    }
+    for key in keys {
+        let snapshot = {
+            let mut shadows = mapped_shadows()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(entry) = shadows.get_mut(&key) else {
+                continue;
+            };
+            if entry.device != device_host as usize || !entry.uploadable {
+                continue;
+            }
+            let pages = entry.buffer.take_written_pages();
+            let hash = if pages.is_none() {
+                Some(fnv1a(entry.buffer.data()))
+            } else {
+                None
+            };
+            let dirty = entry.pending
+                || shadow_dirty(pages, hash.unwrap_or(0), entry.last_hash) == ShadowDirty::Dirty;
+            if !dirty {
+                continue;
+            }
+            entry.pending = true;
+            (
+                entry.title,
+                entry.host,
+                entry.desc,
+                entry.subresource,
+                entry.buffer.data().to_vec(),
+                pages.unwrap_or(0),
+                hash,
+            )
+        };
+        let (title, host, desc, subresource, data, dirty_pages, hash) = snapshot;
+        let bytes = upload_texture_shadow(
+            device_host,
+            queue_host,
+            host as *mut c_void,
+            &desc,
+            title,
+            &data,
+            subresource,
+        );
+        if let Some(bytes) = bytes {
+            let mut shadows = mapped_shadows()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(entry) = shadows.get_mut(&key) {
+                entry.pending = false;
+                if let Some(hash) = hash {
+                    entry.last_hash = Some(hash);
+                }
+            }
+            static REUPLOADS: AtomicU64 = AtomicU64::new(0);
+            let n = REUPLOADS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_multiple_of(1024) {
+                eprintln!(
+                    "MAP-REUPLOAD n={n} title={title:#x} dirty_pages={dirty_pages} bytes={bytes}"
+                );
+            }
+        }
+    }
+}
+
 /// Provide a page-table-backed CPU shadow in place of the host's E_INVALIDARG
-/// for `Map` on a GPU-local (console UMA) resource.
-fn map_shadow(this: *mut ResourceObject) -> Option<(*mut c_void, usize, usize)> {
+/// for `Map` on a GPU-local (console UMA) resource. The first map of a resource
+/// reads the console bytes and registers it for re-upload; a nested map returns
+/// the same pointer without discarding the title's writes.
+fn map_shadow(this: *mut ResourceObject, subresource: u32) -> Option<(*mut c_void, usize, usize)> {
     if this.is_null() {
         return None;
     }
     // SAFETY: the caller holds a live resource wrapper.
-    let title = unsafe { (*this).title_address };
-    let desc = unsafe { (*this).desc };
+    let (title, desc, host, device) = unsafe {
+        (
+            (*this).title_address,
+            (*this).desc,
+            (*this).host,
+            (*this).device,
+        )
+    };
     let len = shadow_bytes(&desc)?;
     if len == 0 {
         return None;
     }
     let key = this as usize;
+    let enabled = map_upload_enabled();
+    let uploadable =
+        enabled && resource_texture(&desc).is_some_and(|texture| texture.planes.len() == 1);
+    let mut registry = shadow_maps()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let first = if enabled {
+        registry.note_map(key)
+    } else {
+        true
+    };
     let mut shadows = mapped_shadows()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if !shadows.contains_key(&key) && shadows.len() >= 512 {
         // Bound the retained shadow set; a title that maps hundreds of
         // distinct resources keeps the old host-E_INVALIDARG behaviour.
+        if enabled {
+            registry.note_unmap(key);
+        }
         return None;
     }
     let needs_new = shadows
         .get(&key)
         .is_none_or(|entry| entry.buffer.data_len() != len);
     if needs_new {
-        let buffer = ShadowBuffer::new(len)?;
-        shadows.insert(key, MappedShadow { title, buffer });
+        let buffer = match ShadowBuffer::new(len) {
+            Some(buffer) => buffer,
+            None => {
+                if enabled {
+                    registry.note_unmap(key);
+                }
+                return None;
+            }
+        };
+        shadows.insert(
+            key,
+            MappedShadow {
+                title,
+                buffer,
+                host: host as usize,
+                device: wrapper_host_device(device),
+                desc,
+                subresource,
+                last_hash: None,
+                pending: false,
+                uploadable,
+            },
+        );
     }
     let entry = shadows.get_mut(&key).expect("shadow inserted");
     entry.title = title;
-    if title != 0 {
-        // Best effort: an unbacked range keeps its previous bytes. Only the
-        // resource data length is copied, never the page padding.
-        crate::hle::xmem::read(title, entry.buffer.data_mut());
+    entry.host = host as usize;
+    entry.device = wrapper_host_device(device);
+    entry.desc = desc;
+    entry.subresource = subresource;
+    entry.uploadable = uploadable;
+    if first {
+        // A new mapping session: the console bytes may have changed while the
+        // resource was unmapped, so read them again and forget the last upload.
+        entry.last_hash = None;
+        entry.pending = false;
+        if title != 0 {
+            // Best effort: an unbacked range keeps its previous bytes. Only the
+            // resource data length is copied, never the page padding.
+            crate::hle::xmem::read(title, entry.buffer.data_mut());
+        }
     }
     let data_len = entry.buffer.data_len();
     let alloc_len = entry.buffer.alloc_len();
@@ -24899,7 +25309,7 @@ extern "system" fn resource_map(
         );
     }
     if hr < 0
-        && let Some((shadow, data_len, alloc_len)) = map_shadow(this)
+        && let Some((shadow, data_len, alloc_len)) = map_shadow(this, subresource)
     {
         // SAFETY: checked non-null.
         unsafe { out.write(shadow) };
@@ -24931,6 +25341,14 @@ extern "system" fn resource_unmap(
         note_missing("Resource.Unmap");
         return;
     }
+    let final_unmap = if map_upload_enabled() {
+        shadow_maps()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .note_unmap(this as usize)
+    } else {
+        true
+    };
     let mut shadowed = false;
     let mut upload = None;
     {
@@ -24957,7 +25375,7 @@ extern "system" fn resource_unmap(
                 "D3D12-RESOURCE unmap UMA shadow subresource={subresource} title={:#x} bytes={data_len} alloc={alloc_len} (retained)",
                 shadow.title,
             );
-            if map_upload_enabled() {
+            if map_upload_enabled() && final_unmap {
                 upload = Some(shadow.buffer.data().to_vec());
             }
         }
@@ -29100,6 +29518,29 @@ mod dump_window_tests {
         assert!(dump_readback_needed(Some(900), 901));
         assert!(!dump_readback_needed(Some(900), 902));
     }
+
+    #[test]
+    fn a_periodic_dump_is_due_only_on_multiples_of_its_period() {
+        assert!(!periodic_dump_due(None, 100));
+        assert!(!periodic_dump_due(Some(0), 100));
+        assert!(periodic_dump_due(Some(50), 100));
+        assert!(!periodic_dump_due(Some(50), 101));
+        assert!(!periodic_dump_due(Some(50), 0));
+    }
+
+    #[test]
+    fn a_quarter_dump_keeps_every_fourth_pixel_of_every_fourth_row() {
+        // 8x4 BGRA: pixel (x, y) carries [x, y, 0, 255].
+        let (w, h) = (8usize, 4usize);
+        let mut pixels = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                pixels.extend_from_slice(&[x as u8, y as u8, 0, 255]);
+            }
+        }
+        let quarter = quarter_pixels(&pixels, w, h);
+        assert_eq!(quarter, vec![0, 0, 0, 255, 4, 0, 0, 255]);
+    }
 }
 
 #[cfg(test)]
@@ -29252,6 +29693,74 @@ mod tests {
         assert_eq!(upload_path(0x101), UploadPath::Detile(1));
         assert_eq!(upload_path(0), UploadPath::Unsupported);
         assert_eq!(upload_path(0x1ff), UploadPath::Unsupported);
+    }
+
+    #[test]
+    fn a_shadow_is_keyed_by_the_host_device_the_queue_submits_on() {
+        let host = 0x1234_5000usize as *mut c_void;
+        let wrapper = DeviceObject {
+            vtable: std::ptr::null(),
+            _reserved: 0,
+            _null_constant_buffer: 0,
+            out_of_line: [0; 16],
+            host,
+            refs: AtomicUsize::new(1),
+        };
+        assert_eq!(wrapper_host_device(&wrapper), host as usize);
+        assert_eq!(wrapper_host_device(std::ptr::null()), 0);
+    }
+
+    #[test]
+    fn an_unmapped_retained_shadow_is_still_checked_for_writes() {
+        // (key, device, uploadable): 10 and 30 are this device's uploadable
+        // shadows; whether they are mapped right now does not matter.
+        let entries = [(30, 1, true), (10, 1, true), (20, 2, true), (40, 1, false)];
+        assert_eq!(reupload_keys(&entries, 1), vec![10, 30]);
+        assert!(reupload_keys(&entries, 3).is_empty());
+    }
+
+    #[test]
+    fn nested_maps_of_one_resource_are_removed_only_by_the_last_unmap() {
+        let mut registry = ShadowMapRegistry::default();
+        assert!(registry.note_map(0x0d61_5a00));
+        assert!(!registry.note_map(0x0d61_5a00));
+        assert!(registry.mapped(0x0d61_5a00));
+        assert_eq!(registry.active(), vec![0x0d61_5a00]);
+        assert!(!registry.note_unmap(0x0d61_5a00));
+        assert!(registry.mapped(0x0d61_5a00));
+        assert!(registry.note_unmap(0x0d61_5a00));
+        assert!(!registry.mapped(0x0d61_5a00));
+        assert!(registry.active().is_empty());
+        // An unmap without a map is not a removal.
+        assert!(!registry.note_unmap(0x0d61_5a00));
+    }
+
+    #[test]
+    fn two_resources_are_tracked_independently() {
+        let mut registry = ShadowMapRegistry::default();
+        assert!(registry.note_map(1));
+        assert!(registry.note_map(2));
+        assert!(registry.note_unmap(1));
+        assert!(registry.mapped(2));
+        assert!(!registry.mapped(1));
+    }
+
+    #[test]
+    fn a_write_watched_page_change_makes_a_shadow_dirty() {
+        // The watch is authoritative: no pages written means clean even when
+        // the caller has a different hash to offer.
+        assert_eq!(shadow_dirty(Some(0), 42, None), ShadowDirty::Clean);
+        assert_eq!(shadow_dirty(Some(0), 99, Some(42)), ShadowDirty::Clean);
+        // Any written page is dirty.
+        assert_eq!(shadow_dirty(Some(1), 42, Some(42)), ShadowDirty::Dirty);
+        assert_eq!(shadow_dirty(Some(2048), 0, None), ShadowDirty::Dirty);
+    }
+
+    #[test]
+    fn a_hash_decides_when_write_watch_is_unavailable() {
+        assert_eq!(shadow_dirty(None, 42, None), ShadowDirty::Dirty);
+        assert_eq!(shadow_dirty(None, 42, Some(42)), ShadowDirty::Clean);
+        assert_eq!(shadow_dirty(None, 42, Some(7)), ShadowDirty::Dirty);
     }
 
     #[test]

@@ -229,6 +229,12 @@ fn scripted_buttons(elapsed: u64) -> u32 {
     if std::env::var_os("RIPTIDE_VINPUT_SWEEP").is_some() {
         return sweep_buttons(elapsed);
     }
+    let walk_from = std::env::var("RIPTIDE_VINPUT_WALK_FROM")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok());
+    if walk_from.is_some_and(|from| crate::hle::d3d12_xs::frame_count() >= from) {
+        return menu_walk_buttons(elapsed);
+    }
     scripted_buttons_with(elapsed, std::env::var_os("RIPTIDE_VINPUT_MENU").is_some())
 }
 
@@ -255,6 +261,17 @@ fn sweep_buttons(elapsed: u64) -> u32 {
         SWEEP[(step / 4000) as usize]
     } else {
         0
+    }
+}
+
+/// `RIPTIDE_VINPUT_WALK_FROM=<frame>`: from that presented frame on, a 3 s
+/// cycle of D-pad down, down, then A (0.5 s each, released between), to walk
+/// list menus such as LEGAL NOTICES down to their last row ("Next").
+fn menu_walk_buttons(elapsed: u64) -> u32 {
+    match elapsed % 3000 {
+        0..500 | 1000..1500 => GAMEPAD_DPAD_DOWN,
+        2000..2500 => GAMEPAD_A,
+        _ => 0,
     }
 }
 
@@ -1504,6 +1521,21 @@ mod tests {
             "{} has no claim",
             module.exports[0].name
         );
+    }
+
+    #[test]
+    fn the_menu_walk_presses_down_twice_then_a_with_releases_between() {
+        assert_eq!(menu_walk_buttons(0), GAMEPAD_DPAD_DOWN);
+        assert_eq!(menu_walk_buttons(499), GAMEPAD_DPAD_DOWN);
+        assert_eq!(menu_walk_buttons(500), 0);
+        assert_eq!(menu_walk_buttons(1000), GAMEPAD_DPAD_DOWN);
+        assert_eq!(menu_walk_buttons(1500), 0);
+        assert_eq!(menu_walk_buttons(2000), GAMEPAD_A);
+        assert_eq!(menu_walk_buttons(2499), GAMEPAD_A);
+        assert_eq!(menu_walk_buttons(2500), 0);
+        // The cycle repeats every 3 s.
+        assert_eq!(menu_walk_buttons(3000), GAMEPAD_DPAD_DOWN);
+        assert_eq!(menu_walk_buttons(5000), GAMEPAD_A);
     }
 
     #[test]
