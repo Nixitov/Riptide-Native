@@ -22461,11 +22461,14 @@ enum OutsidePool {
     Pending,
 }
 
-fn outside_pool_placement(class: ResourceClass, page_mapped: bool) -> OutsidePool {
-    if class == ResourceClass::ReadOccasionally && !page_mapped {
-        OutsidePool::Pending
-    } else {
+fn outside_pool_placement(_class: ResourceClass, page_mapped: bool) -> OutsidePool {
+    // Read-only and write-heavy alike: the title does not check this create
+    // (story-8 dereferenced the null resource of a refused UAV buffer), and a
+    // GPU-local resource whose pages come later is what the console has.
+    if page_mapped {
         OutsidePool::Refuse
+    } else {
+        OutsidePool::Pending
     }
 }
 
@@ -36398,9 +36401,20 @@ mod unmapped_placement_tests {
     }
 
     #[test]
-    fn write_heavy_placements_keep_their_own_path() {
+    fn a_write_heavy_placement_before_its_pages_are_mapped_is_created_pending() {
+        // Run story-8: a 7856-byte UAV buffer at 0xb1051e000 (and 512x512
+        // render targets at 0xb73100000) refused with E_INVALIDARG; the title
+        // does not check and dereferenced the null resource (+0x6eb3f2).
         assert_eq!(
             outside_pool_placement(ResourceClass::WriteHeavy, false),
+            OutsidePool::Pending
+        );
+    }
+
+    #[test]
+    fn a_write_heavy_placement_on_a_mapped_page_outside_every_pool_is_refused() {
+        assert_eq!(
+            outside_pool_placement(ResourceClass::WriteHeavy, true),
             OutsidePool::Refuse
         );
     }
