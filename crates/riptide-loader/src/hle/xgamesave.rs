@@ -989,35 +989,32 @@ extern "system" fn save_read_blobs_async(
     finished_with(block, read_identity(), result)
 }
 
+/// `XGameSaveReadBlobDataResult(async, blobsSize, XGameSaveBlob* blobData,
+/// uint32_t* countOfBlobs)`: the caller's buffer is the blob array, followed
+/// by the names and payloads its entries point at.
 extern "system" fn save_read_blobs_result(
     _: *const Object,
     block: *mut AsyncBlock,
     size: usize,
-    buffer: *mut c_void,
-    blobs: *mut *mut Blob,
+    buffer: *mut Blob,
     count: *mut u32,
 ) -> HResult {
-    if blobs.is_null() || count.is_null() {
+    if count.is_null() {
         return E_POINTER;
     }
     // SAFETY: checked non-null.
-    unsafe {
-        *blobs = std::ptr::null_mut();
-        *count = 0;
-    }
+    unsafe { *count = 0 };
     let mut used = 0usize;
-    let hr = XAsyncGetResult(block, read_identity(), size, buffer, &mut used);
+    let hr = XAsyncGetResult(block, read_identity(), size, buffer.cast(), &mut used);
     if hr < 0 || used == 0 || buffer.is_null() {
         return hr;
     }
     // SAFETY: the result call wrote `used` bytes into the caller's buffer.
     let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), used) };
     let found = relocate_blobs(bytes, buffer as usize);
-    // SAFETY: checked non-null.
-    unsafe {
-        *blobs = buffer.cast::<Blob>();
-        *count = found;
-    }
+    eprintln!("XGAMESAVE read-result count={found} bytes={used} hr={hr:#x}");
+    // SAFETY: checked non-null; the caller's count is a u32.
+    unsafe { *count = found };
     hr
 }
 
@@ -1119,14 +1116,10 @@ mod tests {
         u32,
         *mut AsyncBlock,
     ) -> HResult;
-    type ReadResult = extern "system" fn(
-        *const Object,
-        *mut AsyncBlock,
-        usize,
-        *mut c_void,
-        *mut *mut Blob,
-        *mut u32,
-    ) -> HResult;
+    /// `XGameSaveReadBlobDataResult(async, blobsSize, XGameSaveBlob* blobData,
+    /// uint32_t* countOfBlobs)`: the caller's buffer is the blob array itself.
+    type ReadResult =
+        extern "system" fn(*const Object, *mut AsyncBlock, usize, *mut Blob, *mut u32) -> HResult;
     type EnumByName = extern "system" fn(
         *const Object,
         usize,
@@ -1179,24 +1172,22 @@ mod tests {
                 S_OK
             );
             assert_eq!(size, 2 * 24 + (17 + 3) + (15 + 10));
+            // Guard words around the count: the result must write exactly a u32.
             let mut buffer = vec![0u8; size];
-            let mut blobs: *mut Blob = std::ptr::null_mut();
-            let mut count = 0u32;
+            let mut count = [0xAAAA_AAAAu32, 0, 0xBBBB_BBBB];
             assert_eq!(
                 read_result(
                     &OBJECT,
                     &mut block,
                     size,
                     buffer.as_mut_ptr().cast(),
-                    &mut blobs,
-                    &mut count
+                    &mut count[1]
                 ),
                 S_OK
             );
-            assert_eq!(count, 2);
-            assert_eq!(blobs.cast::<u8>(), buffer.as_mut_ptr());
+            assert_eq!(count, [0xAAAA_AAAA, 2, 0xBBBB_BBBB]);
             assert_eq!(
-                packed_entries(buffer.as_ptr(), count),
+                packed_entries(buffer.as_ptr(), count[1]),
                 vec![
                     (b"Save Game Header".to_vec(), b"hdr".to_vec()),
                     (b"Save Game Data".to_vec(), b"data-bytes".to_vec()),
