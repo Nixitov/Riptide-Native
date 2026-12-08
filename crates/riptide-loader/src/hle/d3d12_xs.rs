@@ -5836,6 +5836,8 @@ fn committed_ia() -> &'static Mutex<Vec<CommittedIa>> {
 }
 
 fn root_range_count(this: *mut ListObject, slot: usize, label: &'static str) -> u64 {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let trace = bind_trace_enabled();
     // SAFETY: the caller checked the list is non-null and live.
     let root = unsafe {
         if label == "compute table" {
@@ -5851,16 +5853,20 @@ fn root_range_count(this: *mut ListObject, slot: usize, label: &'static str) -> 
         .cloned();
     match counts.and_then(|counts| counts.get(slot).copied()) {
         Some(0) | None => {
-            eprintln!("DESC-TABLE-RANGE {label} slot={slot} no root range -> 1");
+            if traced_line(trace, &LOGGED) {
+                eprintln!("DESC-TABLE-RANGE {label} slot={slot} no root range -> 1");
+            }
             1
         }
         Some(u32::MAX) => {
-            eprintln!("DESC-TABLE-RANGE {label} slot={slot} unbounded range -> 8");
+            if traced_line(trace, &LOGGED) {
+                eprintln!("DESC-TABLE-RANGE {label} slot={slot} unbounded range -> 8");
+            }
             8
         }
         Some(count) => {
             let capped = u64::from(count).min(32);
-            if capped != u64::from(count) {
+            if capped != u64::from(count) && traced_line(trace, &LOGGED) {
                 eprintln!("DESC-TABLE-RANGE {label} slot={slot} count={count} capped={capped}");
             }
             capped
@@ -6074,9 +6080,12 @@ fn mirror_bound_table(
     } else {
         mirror_table_range(record, offset, range)
     };
-    eprintln!(
-        "DESC-TABLE-RANGE {label} slot={slot} declared={declared} cells={range} mirrored={mirrored} cached={cached} skipped={skipped:?}"
-    );
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if traced_line(bind_trace_enabled(), &LOGGED) {
+        eprintln!(
+            "DESC-TABLE-RANGE {label} slot={slot} declared={declared} cells={range} mirrored={mirrored} cached={cached} skipped={skipped:?}"
+        );
+    }
     if watched_descriptor_offset() == Some(offset) {
         eprintln!(
             "DESC-TABLE-TARGET frame={} label={label} slot={slot} offset={offset:#x} cached={cached} mirrored={mirrored} skipped={skipped:?} shadow_at={:#x} host_at={:#x}",
@@ -10900,11 +10909,14 @@ fn execute_lists(
         apply_writes(list);
     }
     let submits = SUBMITS.fetch_add(1, Ordering::Relaxed) + 1;
-    // SAFETY: checked non-null.
-    eprintln!(
-        "D3D12-QUEUE submit {label} count={count} queue_kind={} submits={submits}",
-        unsafe { (*this).kind }
-    );
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if traced_line(bind_trace_enabled(), &LOGGED) {
+        // SAFETY: checked non-null.
+        eprintln!(
+            "D3D12-QUEUE submit {label} count={count} queue_kind={} submits={submits}",
+            unsafe { (*this).kind }
+        );
+    }
     log_stream_totals("after submit");
     S_OK
 }
@@ -14848,6 +14860,11 @@ type HostListReset = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_
 /// until `PresentX` is implemented, so `frames` stays 0 and `lists_per_frame` is
 /// reported as unavailable rather than divided by zero.
 fn log_stream_totals(context: &str) {
+    if !bind_trace_enabled() {
+        return;
+    }
+    static STREAM_LOGGED: AtomicU64 = AtomicU64::new(0);
+    static BIND_FAIL_LOGGED: AtomicU64 = AtomicU64::new(0);
     let lists = LIST_COUNT.load(Ordering::Relaxed);
     let calls = LIST_CALL_TOTAL.load(Ordering::Relaxed);
     let draws = DRAW_CALLS.load(Ordering::Relaxed);
@@ -14861,14 +14878,18 @@ fn log_stream_totals(context: &str) {
     } else {
         format!("{:.2}", lists as f64 / frames as f64)
     };
-    eprintln!(
-        "D3D12-STREAM {context}: lists={lists} lists_per_frame={per_frame} frames={frames} calls={calls} draws={draws} skipped_views={views_skipped} skipped_draws={draws_skipped} dispatches={dispatches} copies={copies}"
-    );
-    eprintln!(
-        "BIND-FAIL ia={} rtv={}",
-        IA_BIND_FAILS.load(Ordering::Relaxed),
-        RTV_BIND_FAILS.load(Ordering::Relaxed)
-    );
+    if traced_line(true, &STREAM_LOGGED) {
+        eprintln!(
+            "D3D12-STREAM {context}: lists={lists} lists_per_frame={per_frame} frames={frames} calls={calls} draws={draws} skipped_views={views_skipped} skipped_draws={draws_skipped} dispatches={dispatches} copies={copies}"
+        );
+    }
+    if traced_line(true, &BIND_FAIL_LOGGED) {
+        eprintln!(
+            "BIND-FAIL ia={} rtv={}",
+            IA_BIND_FAILS.load(Ordering::Relaxed),
+            RTV_BIND_FAILS.load(Ordering::Relaxed)
+        );
+    }
 }
 
 /// Decode the console list flags instead of forwarding them: the host
@@ -14906,6 +14927,66 @@ fn list_trace() -> &'static Mutex<HashMap<usize, Vec<&'static str>>> {
 
 fn list_trace_enabled() -> bool {
     std::env::var_os("RIPTIDE_LIST_TRACE").is_some()
+}
+
+/// `RIPTIDE_BIND_TRACE=1`: the informational per-bind and per-list lines that
+/// used to print on every bind. Read once; off is a cached bool.
+fn bind_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var_os("RIPTIDE_BIND_TRACE").is_some_and(|value| value == "1"))
+}
+
+/// Occurrences of one gated line that still print, so a boot log names each
+/// message before the switch is turned on.
+const TRACE_FIRST_N: u64 = 8;
+
+/// The pure gate: a line prints only while the switch is on and the site has
+/// printed fewer than `TRACE_FIRST_N` lines.
+fn trace_line_allowed(trace_on: bool, seen: u64) -> bool {
+    trace_on && seen < TRACE_FIRST_N
+}
+
+/// `trace_line_allowed` against a site's own counter; the counter is untouched
+/// when the switch is off.
+fn traced_line(trace_on: bool, counter: &AtomicU64) -> bool {
+    if !trace_on {
+        return false;
+    }
+    trace_line_allowed(trace_on, counter.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod trace_gate_tests {
+    use super::*;
+
+    #[test]
+    fn a_gated_line_prints_the_first_eight_then_stops() {
+        for seen in 0..TRACE_FIRST_N {
+            assert!(trace_line_allowed(true, seen), "seen={seen}");
+        }
+        assert!(!trace_line_allowed(true, TRACE_FIRST_N));
+        assert!(!trace_line_allowed(true, u64::MAX));
+    }
+
+    #[test]
+    fn a_gated_line_never_prints_when_the_switch_is_off() {
+        assert!(!trace_line_allowed(false, 0));
+        assert!(!trace_line_allowed(false, u64::MAX));
+    }
+
+    #[test]
+    fn a_site_counter_prints_eight_lines_and_is_not_touched_when_off() {
+        let counter = AtomicU64::new(0);
+        for _ in 0..TRACE_FIRST_N {
+            assert!(traced_line(true, &counter));
+        }
+        assert!(!traced_line(true, &counter));
+        assert_eq!(counter.load(Ordering::Relaxed), TRACE_FIRST_N + 1);
+        let off = AtomicU64::new(0);
+        assert!(!traced_line(false, &off));
+        assert_eq!(off.load(Ordering::Relaxed), 0);
+    }
 }
 
 fn list_call(this: *mut ListObject, name: &'static str) {
@@ -15148,13 +15229,16 @@ extern "system" fn list_reset(
     // D3D12 resets the allocator first, then the list; the reference does the
     // same (`host.rs:7933-7937`). The title closes the list before this call;
     // closing it again here returns E_FAIL.
-    eprintln!(
-        "D3D12-LIST reset state tid={} ptr={:#x} calls={calls} reset_calls={} closed={} kind={list_kind} allocator={reset_host:p}",
-        unsafe { GetCurrentThreadId() },
-        this as usize,
-        unsafe { (*this).reset_calls },
-        unsafe { (*this).closed }
-    );
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if traced_line(bind_trace_enabled(), &LOGGED) {
+        eprintln!(
+            "D3D12-LIST reset state tid={} ptr={:#x} calls={calls} reset_calls={} closed={} kind={list_kind} allocator={reset_host:p}",
+            unsafe { GetCurrentThreadId() },
+            this as usize,
+            unsafe { (*this).reset_calls },
+            unsafe { (*this).closed }
+        );
+    }
     let reset_allocator =
         unsafe { host_method::<HostAllocatorReset>(reset_host, pc::allocator::RESET) };
     // SAFETY: checked non-null. The device wrapper lives with the list.
@@ -19082,7 +19166,10 @@ fn set_translated_b0(
     };
     // SAFETY: the host list is live and dwords is alive through the call.
     unsafe { set(host, 0, dwords.len() as u32, dwords.as_ptr().cast(), 0) };
-    eprintln!("NATIVE-BIND {label} b0={dwords:08x?}");
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if traced_line(bind_trace_enabled(), &LOGGED) {
+        eprintln!("NATIVE-BIND {label} b0={dwords:08x?}");
+    }
     S_OK as u32 as u64
 }
 
@@ -19260,9 +19347,12 @@ extern "system" fn list_pipeline(
     };
     // SAFETY: a live host list and the translated root signature.
     unsafe { set_root(host, translated_root) };
-    eprintln!(
-        "NATIVE-BIND pipeline pso={pso:#x} host={host_pso:#x} translated graphics={graphics} root={translated_root:p} stage={pipeline_stage} vs={vs_len} ps={ps_len}"
-    );
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if traced_line(bind_trace_enabled(), &LOGGED) {
+        eprintln!(
+            "NATIVE-BIND pipeline pso={pso:#x} host={host_pso:#x} translated graphics={graphics} root={translated_root:p} stage={pipeline_stage} vs={vs_len} ps={ps_len}"
+        );
+    }
     note_bound_pso(pso, pipeline_stage, vs_len, ps_len);
     order_note_bind(pso, host_pso, pipeline_stage, vs_len, ps_len);
     crate::hle::census::note(match pipeline_stage {
@@ -19393,7 +19483,10 @@ extern "system" fn list_heaps(
             if let Some(native) = list_native(this) {
                 native.binding.set_heap_start(start);
             }
-            eprintln!("NATIVE-BIND heap host_gpu_start={start:#x} host_heaps={count}");
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if traced_line(bind_trace_enabled(), &LOGGED) {
+                eprintln!("NATIVE-BIND heap host_gpu_start={start:#x} host_heaps={count}");
+            }
         }
         return S_OK as u32 as u64;
     }
@@ -19723,7 +19816,8 @@ extern "system" fn list_graphics_root(
     };
     // SAFETY: a live host list and one of the two root signatures.
     unsafe { call(host, target) };
-    if !std::ptr::eq(target, title_root) {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if !std::ptr::eq(target, title_root) && traced_line(bind_trace_enabled(), &LOGGED) {
         eprintln!("NATIVE-BIND graphics root title={title_root:p} translated={target:p}");
     }
     S_OK as u32 as u64
@@ -20175,7 +20269,10 @@ extern "system" fn list_barrier_group(
     }
     match emit_uav_barrier(this) {
         Ok(()) => {
-            eprintln!("D3D12-LIST barrier group count={count} -> UAV barrier");
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if traced_line(bind_trace_enabled(), &LOGGED) {
+                eprintln!("D3D12-LIST barrier group count={count} -> UAV barrier");
+            }
             S_OK as u32 as u64
         }
         Err(hr) => hr as u32 as u64,
@@ -20674,10 +20771,13 @@ fn apply_writes(this: *mut ListObject) {
                 std::ptr::write_unaligned(write.address as *mut u32, write.value as u32);
             }
         }
-        eprintln!(
-            "D3D12-LIST write applied address={:#x} value={:#x}",
-            write.address, write.value
-        );
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if traced_line(bind_trace_enabled(), &LOGGED) {
+            eprintln!(
+                "D3D12-LIST write applied address={:#x} value={:#x}",
+                write.address, write.value
+            );
+        }
     }
 }
 
@@ -20834,10 +20934,13 @@ fn list_probe_slot(
     list_call(this, "ProbeSlot");
     let a_is_pso = crate::hle::native_bind::pipeline(a as *mut c_void).is_some();
     let b_is_pso = crate::hle::native_bind::pipeline(b as *mut c_void).is_some();
-    eprintln!(
-        "D3D12-LIST probe slot={slot} this={this:p} a={a:#x} b={b:#x} c={c:#x} d={d:#x} e={e:#x} f={f:#x} a_pso={a_is_pso} b_pso={b_is_pso} from={}",
-        describe_caller()
-    );
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if traced_line(bind_trace_enabled(), &LOGGED) {
+        eprintln!(
+            "D3D12-LIST probe slot={slot} this={this:p} a={a:#x} b={b:#x} c={c:#x} d={d:#x} e={e:#x} f={f:#x} a_pso={a_is_pso} b_pso={b_is_pso} from={}",
+            describe_caller()
+        );
+    }
     // The argument may be the title's own pipeline wrapper, not the host PSO
     // the loader returned. Only a commit-checked, readable pointer is read; the
     // first eight words are matched against the loader's live PSO table (the
@@ -20901,11 +21004,14 @@ extern "system" fn list_probe_70(
     // present plane); it is the per-resource context pointer, not a field of
     // `b`. Name it without reading anything else.
     if c >= 0x200 {
-        eprintln!(
-            "D3D12-LIST probe slot=70 resource+0x200={c:#x} resource={:#x} from={}",
-            c - 0x200,
-            describe_caller()
-        );
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if traced_line(bind_trace_enabled(), &LOGGED) {
+            eprintln!(
+                "D3D12-LIST probe slot=70 resource+0x200={c:#x} resource={:#x} from={}",
+                c - 0x200,
+                describe_caller()
+            );
+        }
     }
     list_probe_slot(this, 70, a, b, c, d, e, f)
 }
