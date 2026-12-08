@@ -315,6 +315,8 @@ fn watch_descriptor_write(
 }
 
 fn note_view(label: &'static str, handle: u64, host_handle: u64, record: HeapRecord) {
+    // The cell no longer names a placed-view record.
+    record_cell_write(host_handle, 0);
     frame_graph_note_cell_writer(handle, host_handle, label, 0);
     watch_descriptor_write(label, handle, 1, host_handle, record);
     *LAST_VIEW.lock().unwrap_or_else(|error| error.into_inner()) = Some(LastView {
@@ -8681,6 +8683,8 @@ fn log_cbv_probe(desc: *const c_void, record: HeapRecord, handle: u64, host_hand
 fn write_null_view(label: &'static str, record: HeapRecord, host_handle: u64, handle: u64) {
     // The cell no longer names a constant upload.
     forget_upload_cell(host_handle);
+    // The cell no longer names a placed-view record.
+    record_cell_write(host_handle, 0);
     let count = NULL_DESCRIPTORS.fetch_add(1, Ordering::Relaxed) + 1;
     if count <= 4 || count.is_multiple_of(4096) {
         eprintln!("DESC-NULL-WRITTEN count={count} label={label} handle={handle:#x}");
@@ -9734,6 +9738,10 @@ extern "system" fn copy_descriptors(
                 src_base.saturating_add(cell.saturating_mul(src_stride)),
                 dst_host[range].saturating_add(cell.saturating_mul(dst_stride)),
             );
+            record_cell_copy(
+                src_base.saturating_add(cell.saturating_mul(src_stride)),
+                dst_host[range].saturating_add(cell.saturating_mul(dst_stride)),
+            );
         }
     }
     for ((&dst, &host), (record, &size)) in dst_starts
@@ -9812,6 +9820,10 @@ extern "system" fn copy_descriptors_simple(
     let src_stride = u64::from(src_record.stride.max(1));
     for index in 0..u64::from(count) {
         carry_upload_cell(
+            src_host.saturating_add(index.saturating_mul(src_stride)),
+            dst_host.saturating_add(index.saturating_mul(copy_stride)),
+        );
+        record_cell_copy(
             src_host.saturating_add(index.saturating_mul(src_stride)),
             dst_host.saturating_add(index.saturating_mul(copy_stride)),
         );
@@ -10358,6 +10370,16 @@ fn create_placed_view_impl(
     let detail = format!("address={address:#x} handle={handle:#x} host={host_handle:#x}");
     record_call(label, 0, detail);
     note_view(label, handle, host_handle, record);
+    // A record with no placement address exists only to serve this cell: the
+    // title never received its wrapper, so when another view replaces the cell
+    // its host resource can be released. A placed resource (address != 0) can
+    // be named by other views, so it is left alone.
+    let record_resource = if address == 0 && object.loader_owned {
+        resource as usize
+    } else {
+        0
+    };
+    record_cell_write(host_handle, record_resource);
     let total = PLACED_VIEWS.fetch_add(1, Ordering::Relaxed) + 1;
     if total <= 4 || total.is_multiple_of(1024) {
         eprintln!(
@@ -24996,9 +25018,8 @@ struct SupersededResource {
     host: usize,
     bytes: u64,
     address: u64,
-    /// The release came from its title pages being freed, not from a newer
-    /// resource at the same address.
-    freed: bool,
+    /// The release reason: "superseded", "freed" or "record".
+    kind: &'static str,
 }
 
 #[derive(Default)]
@@ -25085,7 +25106,7 @@ fn supersede_loader_resources(address: u64, keep: *mut ResourceObject) {
             host: host as usize,
             bytes,
             address,
-            freed: false,
+            kind: "superseded",
         });
     }
 }
@@ -25105,7 +25126,7 @@ fn release_superseded_resources() {
         crate::hle::cpu_profile::note_host_resource_released(item.bytes);
         let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 16 || n.is_multiple_of(1024) {
-            let kind = if item.freed { "freed" } else { "superseded" };
+            let kind = item.kind;
             eprintln!(
                 "D3D12-RESOURCE {kind}-release n={n} va={:#x} bytes={}",
                 item.address, item.bytes
@@ -25455,9 +25476,229 @@ pub(crate) fn title_pages_replaced(start: u64, end: u64) {
             host: host as usize,
             bytes,
             address: unsafe { (*pointer).title_address },
-            freed: true,
+            kind: "freed",
         });
     }
+}
+
+/// `RIPTIDE_RELEASE_RECORDS=1`: release a loader-owned placed-view record when
+/// the descriptor cell that named it is overwritten by another view, a null
+/// write or a descriptor copy. Off by default.
+fn release_records_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("RIPTIDE_RELEASE_RECORDS").is_some_and(|value| value == "1")
+    })
+}
+
+/// Descriptor cell -> host pointer of the loader-owned record resource it
+/// names, with one count per naming cell (absent = the cell names no record).
+#[derive(Default)]
+struct RecordCells {
+    cells: std::collections::HashMap<u64, usize>,
+    names: std::collections::HashMap<usize, usize>,
+}
+
+impl RecordCells {
+    /// One cell stops naming `pointer`; a record is released when its last
+    /// naming cell forgets it.
+    fn forget(&mut self, pointer: usize) -> Option<usize> {
+        if pointer == 0 {
+            return None;
+        }
+        let remaining = self.names.get(&pointer).copied().unwrap_or(0);
+        if remaining <= 1 {
+            self.names.remove(&pointer);
+            Some(pointer)
+        } else {
+            self.names.insert(pointer, remaining - 1);
+            None
+        }
+    }
+
+    /// Store `pointer` at `cell` (0 clears); returns the record this released,
+    /// which is only the displaced one when no other cell still names it.
+    fn set(&mut self, cell: u64, pointer: usize) -> Option<usize> {
+        let previous = self.cells.get(&cell).copied().unwrap_or(0);
+        if previous == pointer {
+            return None;
+        }
+        let released = self.forget(previous);
+        if pointer == 0 {
+            self.cells.remove(&cell);
+        } else {
+            self.cells.insert(cell, pointer);
+            *self.names.entry(pointer).or_insert(0) += 1;
+        }
+        released
+    }
+
+    /// The destination adopts the source's pointer; returns the record this
+    /// released.
+    fn copy(&mut self, source: u64, destination: u64) -> Option<usize> {
+        let pointer = self.cells.get(&source).copied().unwrap_or(0);
+        self.set(destination, pointer)
+    }
+
+    /// `pointer` is gone (its Box was released elsewhere): no cell may name it.
+    fn forget_all(&mut self, pointer: usize) {
+        if pointer == 0 {
+            return;
+        }
+        self.cells.retain(|_, named| *named != pointer);
+        self.names.remove(&pointer);
+    }
+}
+
+#[cfg(test)]
+mod record_cells_tests {
+    use super::*;
+
+    const CELL_A: u64 = 0x1000;
+    const CELL_B: u64 = 0x1020;
+
+    #[test]
+    fn a_cell_rewritten_to_another_record_releases_the_first() {
+        let mut cells = RecordCells::default();
+        assert_eq!(cells.set(CELL_A, 10), None);
+        assert_eq!(cells.set(CELL_A, 11), Some(10));
+    }
+
+    #[test]
+    fn a_cell_rewritten_to_the_same_record_releases_nothing() {
+        let mut cells = RecordCells::default();
+        cells.set(CELL_A, 10);
+        assert_eq!(cells.set(CELL_A, 10), None);
+    }
+
+    #[test]
+    fn a_cell_cleared_by_another_view_releases_its_record() {
+        let mut cells = RecordCells::default();
+        cells.set(CELL_A, 10);
+        assert_eq!(cells.set(CELL_A, 0), Some(10));
+        assert_eq!(cells.set(CELL_A, 0), None);
+    }
+
+    #[test]
+    fn a_copy_carries_the_record_and_a_copy_from_empty_clears_the_destination() {
+        let mut cells = RecordCells::default();
+        cells.set(CELL_A, 10);
+        assert_eq!(cells.copy(CELL_A, CELL_B), None);
+        // Both cells still name 10; only the last one overwritten releases it.
+        assert_eq!(cells.set(CELL_A, 0), None);
+        assert_eq!(cells.set(CELL_B, 0), Some(10));
+        cells.set(CELL_B, 20);
+        assert_eq!(cells.copy(CELL_A, CELL_B), Some(20));
+    }
+
+    #[test]
+    fn a_record_named_by_two_cells_is_released_only_after_the_last_is_overwritten() {
+        let mut cells = RecordCells::default();
+        cells.set(CELL_A, 10);
+        cells.copy(CELL_A, CELL_B);
+        assert_eq!(cells.set(CELL_A, 11), None);
+        assert_eq!(cells.set(CELL_B, 0), Some(10));
+    }
+
+    #[test]
+    fn a_copy_onto_a_cell_that_already_names_the_same_record_releases_nothing() {
+        let mut cells = RecordCells::default();
+        cells.set(CELL_A, 10);
+        cells.set(CELL_B, 10);
+        assert_eq!(cells.copy(CELL_A, CELL_B), None);
+        assert_eq!(cells.copy(CELL_B, CELL_A), None);
+        assert_eq!(cells.set(CELL_A, 0), None);
+        assert_eq!(cells.set(CELL_B, 0), Some(10));
+    }
+
+    #[test]
+    fn a_record_released_elsewhere_is_forgotten_by_every_cell() {
+        let mut cells = RecordCells::default();
+        cells.set(CELL_A, 10);
+        cells.copy(CELL_A, CELL_B);
+        cells.forget_all(10);
+        // Its Box is gone; overwriting the cells must not name it again.
+        assert_eq!(cells.set(CELL_A, 0), None);
+        assert_eq!(cells.set(CELL_B, 0), None);
+    }
+}
+
+static RECORD_CELLS: OnceLock<Mutex<RecordCells>> = OnceLock::new();
+
+fn record_cells() -> &'static Mutex<RecordCells> {
+    RECORD_CELLS.get_or_init(|| Mutex::new(RecordCells::default()))
+}
+
+/// Queue an unregistered record's host resource for release two boundaries on.
+fn release_record_resource(pointer: usize) {
+    let resource = pointer as *mut ResourceObject;
+    if resource.is_null() {
+        return;
+    }
+    unregister_resource(resource);
+    // SAFETY: the wrapper is live and now unregistered. Clearing its host makes
+    // a later Release (it never had one) only drop the Box.
+    let (host, bytes, address) = unsafe {
+        (
+            (*resource).host,
+            (*resource).host_bytes,
+            (*resource).title_address,
+        )
+    };
+    if host.is_null() {
+        return;
+    }
+    unsafe { (*resource).host = std::ptr::null_mut() };
+    superseded_resources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retired
+        .push(SupersededResource {
+            host: host as usize,
+            bytes,
+            address,
+            kind: "record",
+        });
+}
+
+/// A view/null write to `cell`: the cell names `pointer` (0 = none).
+fn record_cell_write(cell: u64, pointer: usize) {
+    if cell == 0 || !release_records_enabled() {
+        return;
+    }
+    let displaced = record_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .set(cell, pointer);
+    if let Some(displaced) = displaced {
+        release_record_resource(displaced);
+    }
+}
+
+/// The destination cell names what the source cell names.
+fn record_cell_copy(source: u64, destination: u64) {
+    if destination == 0 || !release_records_enabled() {
+        return;
+    }
+    let displaced = record_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .copy(source, destination);
+    if let Some(displaced) = displaced {
+        release_record_resource(displaced);
+    }
+}
+
+/// A record resource's wrapper is gone (the title released it): no cell may
+/// still name it, or a later overwrite would touch a freed Box.
+fn forget_record_cells(pointer: usize) {
+    if pointer == 0 || !release_records_enabled() {
+        return;
+    }
+    record_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .forget_all(pointer);
 }
 
 /// The resource a placed view names: the newest registration at `address`
@@ -25652,6 +25893,9 @@ extern "system" fn resource_release(this: *mut ResourceObject) -> u32 {
     let left = previous - 1;
     if left == 0 {
         unregister_resource(this);
+        // No descriptor cell may still name this wrapper: its Box is freed
+        // below, so a later cell overwrite must not resolve to it.
+        forget_record_cells(this as usize);
         // SAFETY: the last reference releases the host resource and the wrapper.
         let (host, title_address, host_bytes) =
             unsafe { ((*this).host, (*this).title_address, (*this).host_bytes) };
