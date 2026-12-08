@@ -175,8 +175,28 @@ pub fn set_view_heap_limit(null_slot: u32) {
 }
 
 /// See `VIEW_LIMIT`: the null slot shaders translated now clamp view indices to (0: none).
+/// `VICTORY_VIEW_HEAP_LIMIT` (decimal or `0x` hex) sets it for a whole process, so the pack
+/// builder and the loader translate (and fingerprint) alike; `set_view_heap_limit` overrides.
 pub fn view_heap_limit() -> u32 {
-    VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+    let set = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    if set != 0 {
+        return set;
+    }
+    static FROM_ENV: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FROM_ENV.get_or_init(|| {
+        parse_view_heap_limit(std::env::var("VICTORY_VIEW_HEAP_LIMIT").ok().as_deref())
+    })
+}
+
+/// `VICTORY_VIEW_HEAP_LIMIT`'s value: the null slot, or 0 (no clamp) when unset or unparsable.
+fn parse_view_heap_limit(text: Option<&str>) -> u32 {
+    let Some(text) = text.map(str::trim) else {
+        return 0;
+    };
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).unwrap_or(0),
+        None => text.parse().unwrap_or(0),
+    }
 }
 
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
@@ -1082,6 +1102,15 @@ mod tests {
     use super::super::workaround::HopError;
     use super::*;
     use crate::emit::bitcode::{Bin, Cast, Rmw, Term};
+
+    #[test]
+    fn the_view_heap_limit_switch_parses_a_slot_or_stays_off() {
+        assert_eq!(parse_view_heap_limit(None), 0);
+        assert_eq!(parse_view_heap_limit(Some("999999")), 999_999);
+        assert_eq!(parse_view_heap_limit(Some("0xF423F")), 999_999);
+        assert_eq!(parse_view_heap_limit(Some(" 999999 ")), 999_999);
+        assert_eq!(parse_view_heap_limit(Some("nonsense")), 0);
+    }
 
     #[test]
     fn a_failed_hop_is_a_named_error_not_the_unhopped_module() {
