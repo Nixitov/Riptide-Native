@@ -1032,6 +1032,13 @@ impl Read {
 
     fn write(&self, contents: &[u8]) {
         debug_assert!(contents.len() <= self.destination_size);
+        // The destination is title memory; a lazily backed page must be
+        // committed before the worker's store, since it has no CPU touch.
+        super::xmem::host_write_buffer(
+            "DStorage.Read",
+            self.destination.as_ptr() as u64,
+            contents.len() as u64,
+        );
         // SAFETY: per the enqueue ABI, this borrowed destination is writable
         // for destination_size bytes, and it cannot alias the worker's buffer.
         unsafe {

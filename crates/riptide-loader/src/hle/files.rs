@@ -16,7 +16,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW as HostCreateDirectoryW, CreateFileW as HostCreateFileW,
     DeleteFileW as HostDeleteFileW, FindFirstFileW as HostFindFirstFileW,
     GetFileAttributesExW as HostGetFileAttributesExW, GetFileAttributesW as HostGetFileAttributesW,
-    MoveFileExW as HostMoveFileExW, ReadFile as HostReadFile,
+    GetFileExInfoStandard, MoveFileExW as HostMoveFileExW, ReadFile as HostReadFile,
+    WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 
@@ -129,6 +130,16 @@ extern "system" fn read_file(
     read_out: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    // The kernel writes the data, the byte count and the OVERLAPPED fields
+    // without a user-mode fault, so a lazily reserved page would fail inside
+    // the call. Commit each title buffer before forwarding.
+    super::xmem::host_write_buffer("ReadFile.buffer", buffer as u64, u64::from(count));
+    super::xmem::host_write_buffer("ReadFile.bytes", read_out as u64, 4);
+    super::xmem::host_write_buffer(
+        "ReadFile.overlapped",
+        overlapped as u64,
+        std::mem::size_of::<windows_sys::Win32::System::IO::OVERLAPPED>() as u64,
+    );
     // SAFETY: the title's own arguments, forwarded unchanged.
     let result = unsafe { HostReadFile(handle, buffer.cast(), count, read_out, overlapped.cast()) };
     if result != 0 && plain_trace() && !read_out.is_null() {
@@ -172,6 +183,13 @@ extern "system" fn get_file_attributes_ex_w(
         };
         note("GetFileAttributesExW", &path);
     }
+    if level == GetFileExInfoStandard {
+        super::xmem::host_write_buffer(
+            "GetFileAttributesExW",
+            information as u64,
+            std::mem::size_of::<WIN32_FILE_ATTRIBUTE_DATA>() as u64,
+        );
+    }
     // SAFETY: the title's own arguments, forwarded unchanged.
     unsafe { HostGetFileAttributesExW(name, level, information) }
 }
@@ -184,6 +202,11 @@ extern "system" fn find_first_file_w(name: *const u16, data: *mut c_void) -> *mu
         };
         note("FindFirstFileW", &path);
     }
+    super::xmem::host_write_buffer(
+        "FindFirstFileW",
+        data as u64,
+        std::mem::size_of::<WIN32_FIND_DATAW>() as u64,
+    );
     // SAFETY: the title's own arguments, forwarded unchanged.
     unsafe { HostFindFirstFileW(name, data.cast()) }
 }
