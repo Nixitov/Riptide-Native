@@ -1,0 +1,101 @@
+# Saves load, input is live, and lazy backing removes 7 GB
+
+Date: 2026-12-09 (work started the evening of 2026-12-08)
+
+Status: **confirmed in game** for every item below except where marked.
+
+## Why the setup screens kept coming back
+
+The title opens an existing save with `XGameSaveEnumerateBlobInfoByName`
+(slot 19) and `XGameSaveReadBlobDataAsync`/`Result` (slots 21/22). All three
+answered `E_NOTIMPL`, so no save could be read and the title reported that
+settings were not saved. They are implemented in `crates/riptide-loader/src/
+hle/xgamesave.rs`; the result call also had the wrong signature (an extra
+out-parameter before the blob count, so the title's `uint32_t` count received a
+pointer). After the fix the title reads `SettingsProfileSettings` (2 blobs,
+7,720 bytes) and `SARC0015` (2 blobs, 244 KB) and skips the first-boot setup
+and Legal Terms screens (runs `save-2`, `crash-2`).
+
+Persistent local storage answered `T:`, the runner's per-run temp drive, which
+is cleared at every start, so `settings.xml` never survived a boot. It now
+answers `S:` mounted at `RIPTIDE_STORAGE_DIR` or `%LOCALAPPDATA%\riptide\storage`
+(`RIPTIDE_STORAGE=1`).
+
+An imported save must keep its file times: the title compares the header's save
+time with the container's last-modified time and raises Load Error when they
+differ (run `save-4`).
+
+## Live input
+
+`RIPTIDE_VINPUT_LIVE=1` merges XInput pads, a DualShock 4 read over raw HID
+(USB and Bluetooth) and the keyboard (only while this process owns the
+foreground window) into the gamepad reading. The user ticked both Terms boxes
+and pressed Confirm with a PS4 controller. The D-pad bits were wrong (Down was
+sent as Right); they now follow GameInput.h: Up 0x40, Down 0x80, Left 0x100,
+Right 0x200.
+
+## Crashes found by loading the story save
+
+| Run | Removal reason / fault | Cause | Fix |
+|---|---|---|---|
+| crash-3 | `DXGI_ERROR_INVALID_CALL` at a placed SRV | a placed view resolved the oldest resource at an address; the title reuses placed memory with a different texture (`0xb43800000`: 2560x1440 BC6H then a 2048-wide BC7) | a placed view takes the newest resource whose shape matches the record (`120a4f63`, `f595f93f`) |
+| story-2 | same, a 104-byte buffer view | view reached past the buffer | buffer views are clamped to the buffer (`f4641d9d`) |
+| story-6 | AV write to the GPU-VA alias of a 174 MiB vertex buffer | the per-resource CPU-touch watch left guard/read-only protections; its handler declined the fault | the watch is opt-in (`RIPTIDE_RESOURCE_WATCH=1`) (`f9155262`) |
+| story-8 | AV read at 0x30 after a failed create | a write-heavy placement outside every pool was refused; the title does not check the create | write-heavy placements are created with pages pending (`50d61088`) |
+
+Two safety nets were added after a GPU hang froze the machine (the NVIDIA
+driver logged four `UCodeReset TDR` events in eight seconds and the 4-minute log
+was lost): `HANG-KILL` ends the process at the first removed device or a
+timed-out submit (`e095eadd`), and `MEMORY-GUARD` ends it below
+`RIPTIDE_MEMORY_FLOOR_MB` free physical memory (default 2048) (`8fb7fe79`).
+The stderr pump now syncs the log to disk when it drains and at least every
+250 ms.
+
+## Frame time
+
+The post-save-load menus took ~72 ms per frame with ~33,000 `VirtualQuery`
+calls. `region_cache` caches committed-range answers for regions we allocated
+(bumped on every xmem map/free/unmap, watch protect change and shadow
+alloc/free), and one answer per title region serves a whole constant-refresh
+pass. Frame time fell to ~39 ms; median over the whole run is 33.3 ms.
+
+Constant uploads used to accumulate (114,088 created, ~9,000 VirtualQuery per
+frame, ~317 ms refresh and ~292 ms per new CBV). They now follow live
+descriptor cells and are released after two submit boundaries; live uploads
+hold at ~13,600. `2918b60a` regressed boot (the GPU spun on submit 6 because
+mirrored descriptor cells could still name a freed upload); mirrored cells now
+adopt their upload and nothing is freed (`50a85344`), lookup is indexed
+(`75a19d53`), and frees and copies are serialized by a title-map RwLock
+(`f8948d34`).
+
+## Memory
+
+Host GPU resources reached 19.7 GB cumulative while loading, and the machine hit
+99 % memory load. Measured with `CPU-PROFILE`:
+
+- The title aliases one 64 KiB page at up to 312 nearby addresses (298 distinct
+  VAs on `0xb2ef50000` at a 64-byte stride; 1,880 pages with overlapping
+  intervals). `RIPTIDE_PAGE_POOL=1` gives each console page one host resource
+  and carries the offset in the GPU address: live resources at frame 1200 fall
+  from 26,121 to 19,716.
+- `xmem_committed` was a fixed 4.84 GB and `xmem_mapped` grew to 11.8 GB.
+  `RIPTIDE_LAZY_XMEM=1` lazy-commits plain allocations only; mapped pool pages
+  stay eager. Run `lazy-e`: private memory at frame 1200 is 23.1 GB against
+  30.4 GB, working set 14.2 against 17.9, and the memory guard moves from
+  frame ~1450 to 1571. No AV, hang or unhandled lazy fault.
+- Lazy backing of mapped pool pages (`=all`) is not ready: it halves memory but
+  still crashes after ~1300 frames at a different site each run, on pages that
+  are committed, mapped and writable.
+
+## How to run
+
+`Riptide native.cmd` on the Desktop runs `play-native.ps1` with live input,
+`S:` storage, `RIPTIDE_PAGE_POOL=1` and `RIPTIDE_LAZY_XMEM=1`.
+
+## Open
+
+- Loading screens render black artwork (the dark letterbox shape is right; the
+  character images are missing).
+- Game play is not reached yet: loading ends at the memory guard (frame ~1571)
+  or a later crash.
+- 4K, ray tracing and max quality are still to do.
