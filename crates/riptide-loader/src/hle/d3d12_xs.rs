@@ -5834,7 +5834,12 @@ static DESC_TABLE_CELLS_LOGGED: AtomicU64 = AtomicU64::new(0);
 /// holds host-form words (run 75/76: its first qword is the host resource's
 /// GPU VA), so the cell is copied verbatim; the title cell is kept. This is
 /// not a per-draw copy and does not back the logical shadow.
-fn mirror_table_range(record: HeapRecord, offset: u64, count: u64) -> (u64, Vec<u64>) {
+fn mirror_table_range(
+    record: HeapRecord,
+    offset: u64,
+    count: u64,
+    declared: u64,
+) -> (u64, Vec<u64>) {
     // The check (desc_readable) and the copies below must see the same page
     // state; a title free on another thread waits for this guard.
     let _title_map = crate::hle::title_map::title_map().read();
@@ -5903,10 +5908,11 @@ fn mirror_table_range(record: HeapRecord, offset: u64, count: u64) -> (u64, Vec<
         if desc_readable(to as usize, 32) {
             // SAFETY: the destination cell was checked readable.
             let host_words = unsafe { std::ptr::read_unaligned(to as *const [u32; 8]) };
-            let known_host = srv_descriptors()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .contains_key(&host_words);
+            let known_host = host_cell_known(host_words)
+                || srv_descriptors()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .contains_key(&host_words);
             if !known_host {
                 let mut console = [0u32; DESC_KEY_BYTES / 4];
                 // SAFETY: the title cell was checked readable for console_len.
@@ -5918,8 +5924,44 @@ fn mirror_table_range(record: HeapRecord, offset: u64, count: u64) -> (u64, Vec<
                     )
                 };
                 let words = console_len.div_ceil(4);
-                if console[..words].iter().any(|&word| word != 0) {
-                    translate_mirrored_cell(&console[..words], to, record.kind, cell_offset);
+                if console[..words].iter().any(|&word| word != 0)
+                    && !translate_mirrored_cell(&console[..words], to, record.kind, cell_offset)
+                {
+                    // The title wrote a raw RDNA2 descriptor: decode it and
+                    // build the host view. A cell that is neither kind is a
+                    // null descriptor, never console bytes the GPU misreads.
+                    // Only the CBV/SRV/UAV heap carries these descriptors.
+                    let mut handled = true;
+                    if record.kind == 0 {
+                        handled = false;
+                        let mut cell = [0u32; 8];
+                        for (slot, word) in cell.iter_mut().zip(console.iter().take(8)) {
+                            *slot = *word;
+                        }
+                        if let Some(image) = crate::hle::rdna_desc::decode_image(cell) {
+                            crate::hle::cpu_profile::note_desc_decode_image();
+                            handled = create_decoded_image_view(to, &image);
+                            if !handled {
+                                crate::hle::cpu_profile::note_desc_decode_no_resource();
+                            }
+                        } else if let Some(buffer) = crate::hle::rdna_desc::decode_buffer([
+                            cell[0], cell[1], cell[2], cell[3],
+                        ]) {
+                            crate::hle::cpu_profile::note_desc_decode_buffer();
+                            handled = create_decoded_buffer_view(to, &buffer);
+                            if !handled {
+                                crate::hle::cpu_profile::note_desc_decode_no_resource();
+                            }
+                        } else {
+                            crate::hle::cpu_profile::note_desc_decode_reject();
+                        }
+                    }
+                    if !handled && cell >= declared {
+                        // SAFETY: the host cell was checked readable for 32
+                        // bytes; a widened cell that is not a descriptor must
+                        // not keep console bytes the GPU would misread.
+                        unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
+                    }
                 }
             }
         }
@@ -5955,7 +5997,7 @@ fn mirror_table_range(record: HeapRecord, offset: u64, count: u64) -> (u64, Vec<
 
 #[cfg(test)]
 fn mirror_table_cells(record: HeapRecord, offset: u64, count: u64) -> u64 {
-    mirror_table_range(record, offset, count).0
+    mirror_table_range(record, offset, count, count).0
 }
 
 /// A sampled/constant buffer small enough to copy at its first bind. Larger
@@ -6096,6 +6138,12 @@ fn mirror_bound_table(
     let offset = *offset;
     // SAFETY: the caller checked the list is non-null and live.
     let record = unsafe { (*this).heap_record };
+    // SAFETY: the list's device outlives it.
+    let device = unsafe { (*this).device };
+    if !device.is_null() {
+        // SAFETY: the device is live for the list.
+        note_desc_device(unsafe { (*device).host } as usize);
+    }
     // The title's root signature declares one descriptor at this slot, but the
     // bound shaders read adjacent heap cells (+32 the PS texture, +64 the VS
     // CBV); mirror the shader window and name the declared count.
@@ -6283,7 +6331,7 @@ fn mirror_bound_table(
     let (mirrored, skipped) = if cached {
         (0, Vec::new())
     } else {
-        mirror_table_range(record, offset, range)
+        mirror_table_range(record, offset, range, declared)
     };
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if traced_line(bind_trace_enabled(), &LOGGED) {
@@ -6591,6 +6639,45 @@ fn descriptor_key(words: &[u32]) -> DescKey {
     DescKey(bytes)
 }
 
+/// Host descriptor cells we created (any kind), keyed by their 32 bytes: a
+/// table cell whose bytes are here is already a host descriptor and must not
+/// be decoded as a console one.
+static HOST_DESCRIPTOR_CELLS: OnceLock<Mutex<HashSet<[u32; 8]>>> = OnceLock::new();
+
+fn host_descriptor_cells() -> &'static Mutex<HashSet<[u32; 8]>> {
+    HOST_DESCRIPTOR_CELLS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn host_cell_known(words: [u32; 8]) -> bool {
+    host_descriptor_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(&words)
+}
+
+fn note_host_cell(words: [u32; 8]) {
+    let mut cells = host_descriptor_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cells.len() >= DESC_TRANSLATION_CAP {
+        cells.clear();
+    }
+    cells.insert(words);
+}
+
+/// The host device used to create a translated view from a decoded descriptor.
+static DESC_HOST_DEVICE: AtomicUsize = AtomicUsize::new(0);
+
+fn note_desc_device(device: usize) {
+    if device != 0 {
+        DESC_HOST_DEVICE.store(device, Ordering::Relaxed);
+    }
+}
+
+fn desc_host_device() -> usize {
+    DESC_HOST_DEVICE.load(Ordering::Relaxed)
+}
+
 /// Remember the host descriptor this loader built for a console description.
 /// `host_handle` must hold the finished host descriptor.
 fn note_console_descriptor(key: DescKey, host_handle: u64, kind: u32, device: usize) {
@@ -6599,6 +6686,8 @@ fn note_console_descriptor(key: DescKey, host_handle: u64, kind: u32, device: us
     }
     // SAFETY: the host heap slot is committed and 32 bytes long.
     let words = unsafe { std::ptr::read_unaligned(host_handle as *const [u32; 8]) };
+    note_desc_device(device);
+    note_host_cell(words);
     let mut map = desc_translations()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -6614,6 +6703,144 @@ fn note_console_descriptor(key: DescKey, host_handle: u64, kind: u32, device: us
             words,
         },
     );
+}
+
+/// Create the host SRV for a decoded title image descriptor at `dst`. The
+/// resource is found by its base address; the host view uses the resource's
+/// own host format (the console format may have a stand-in).
+fn create_decoded_image_view(dst: u64, image: &crate::hle::rdna_desc::ImageDesc) -> bool {
+    let device = desc_host_device();
+    if device == 0 || !desc_readable(dst as usize, 32) {
+        return false;
+    }
+    let Some(_dxgi) = crate::hle::rdna_desc::gfx10_format_to_dxgi(image.format) else {
+        return false;
+    };
+    let Some((resource, offset, _gpu, _size)) = resource_containing(image.base) else {
+        return false;
+    };
+    if offset != 0 {
+        return false;
+    }
+    // SAFETY: the registry holds live resource wrappers.
+    let (host_resource, host_desc) =
+        unsafe { ((*resource).host, host_resource_desc(&(*resource).desc)) };
+    if host_resource.is_null() || host_desc.format == 0 {
+        return false;
+    }
+    // A depth target has no sampled SRV in the stand-in format; leave it null.
+    if host_desc.flags & 0x2 != 0 {
+        return false;
+    }
+    let host_mips = u32::from(host_desc.mip_levels).max(1);
+    if image.base_level >= host_mips {
+        return false;
+    }
+    let (dimension, array) = match image.image_type {
+        8 => (2u32, false), // TEXTURE1D
+        9 => (4, false),    // TEXTURE2D
+        10 => (8, false),   // TEXTURE3D
+        11 => (9, false),   // TEXTURECUBE
+        12 => (3, true),    // TEXTURE1DARRAY
+        13 => (5, true),    // TEXTURE2DARRAY
+        _ => return false,  // MSAA and the remaining types are not handled
+    };
+    let mut desc = [0u32; 10];
+    desc[0] = host_desc.format;
+    desc[1] = dimension;
+    desc[2] = 0x1688; // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    desc[3] = image.base_level;
+    desc[4] = (image.last_level + 1)
+        .saturating_sub(image.base_level)
+        .max(1)
+        .min(host_mips - image.base_level);
+    if array {
+        desc[5] = image.base_array;
+        desc[6] = image
+            .depth
+            .min(u32::from(host_desc.depth_or_array_size).max(1));
+    }
+    let create = unsafe {
+        host_method::<HostCreateView>(
+            device as *mut c_void,
+            pc::device::CREATE_SHADER_RESOURCE_VIEW,
+        )
+    };
+    // SAFETY: a live host device, one of our resources, a view description and
+    // a CPU-visible host descriptor cell.
+    unsafe {
+        create(
+            device as *mut c_void,
+            host_resource,
+            desc.as_ptr().cast(),
+            dst,
+        )
+    };
+    register_decoded_cell(dst, resource);
+    true
+}
+
+/// Create the host SRV for a decoded title buffer descriptor at `dst`.
+fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc) -> bool {
+    let device = desc_host_device();
+    if device == 0 || !desc_readable(dst as usize, 32) {
+        return false;
+    }
+    let Some(_dxgi) = crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format) else {
+        return false;
+    };
+    let Some((resource, offset, _gpu, _size)) = resource_containing(buffer.base) else {
+        return false;
+    };
+    // SAFETY: the registry holds live resource wrappers.
+    let host_resource = unsafe { (*resource).host };
+    if host_resource.is_null() {
+        return false;
+    }
+    let stride = buffer.stride;
+    let first = if stride == 0 {
+        offset
+    } else {
+        offset / u64::from(stride)
+    };
+    let mut desc = [0u32; 8];
+    desc[0] = 0; // raw buffer: DXGI_FORMAT_UNKNOWN
+    desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+    desc[2] = 0x1688;
+    desc[3] = u32::try_from(first).unwrap_or(u32::MAX);
+    desc[4] = buffer.num_records;
+    desc[5] = stride;
+    let create = unsafe {
+        host_method::<HostCreateView>(
+            device as *mut c_void,
+            pc::device::CREATE_SHADER_RESOURCE_VIEW,
+        )
+    };
+    // SAFETY: as above.
+    unsafe {
+        create(
+            device as *mut c_void,
+            host_resource,
+            desc.as_ptr().cast(),
+            dst,
+        )
+    };
+    register_decoded_cell(dst, resource);
+    true
+}
+
+/// Register a host cell we just built: its bytes are now a host descriptor and
+/// the DRAW-DIAG SRV map can name its resource.
+fn register_decoded_cell(dst: u64, resource: *mut ResourceObject) {
+    if !desc_readable(dst as usize, 32) {
+        return;
+    }
+    // SAFETY: the cell was checked readable for 32 bytes.
+    let words = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
+    note_host_cell(words);
+    // SAFETY: the registry holds live resource wrappers.
+    let host = unsafe { (*resource).host };
+    register_srv_descriptor(resource, host, dst);
 }
 
 /// The canonical host descriptor for console bytes seen at creation.
@@ -35108,7 +35335,7 @@ mod tests {
         };
         // Cells 2 and 3 are past the 2-cell backed shadow but inside the 4-cell
         // logical heap; the page is committed and readable.
-        let (mirrored, skipped) = mirror_table_range(record, 2 * 32, 2);
+        let (mirrored, skipped) = mirror_table_range(record, 2 * 32, 2, 2);
         assert_eq!(mirrored, 2, "an in-logical table cell was not mirrored");
         assert!(
             skipped.is_empty(),
@@ -35164,7 +35391,7 @@ mod tests {
         };
         // The cell is inside the logical range but on the reserved page; it must
         // be refused, not dereferenced.
-        let (mirrored, skipped) = mirror_table_range(record, page as u64, 1);
+        let (mirrored, skipped) = mirror_table_range(record, page as u64, 1, 1);
         assert_eq!(mirrored, 0, "an unreadable page was mirrored");
         assert_eq!(skipped, vec![0]);
         // SAFETY: the reservations above, released once each.
@@ -35209,13 +35436,13 @@ mod tests {
             stride: 32,
             ..HeapRecord::default()
         };
-        let (mirrored, skipped) = mirror_table_range(record, 0, 2);
+        let (mirrored, skipped) = mirror_table_range(record, 0, 2, 2);
         assert_eq!(mirrored, 2);
         assert!(skipped.is_empty());
         // The table mirror is bounded by the logical heap now, not by the
         // backed shadow. A cell at/past logical_count (4) is still refused,
         // before any read: the source allocation ends at this offset.
-        let (mirrored, skipped) = mirror_table_range(record, 4 * 32, 2);
+        let (mirrored, skipped) = mirror_table_range(record, 4 * 32, 2, 2);
         assert_eq!(mirrored, 0, "a cell past the logical range was mirrored");
         assert_eq!(skipped, vec![0, 1]);
         // SAFETY: the allocations above, released once each.
@@ -35504,7 +35731,7 @@ mod tests {
             ..HeapRecord::default()
         };
         let reserved = table_window_reserved_start(record).expect("reserved");
-        let (mirrored, skipped) = mirror_table_range(record, reserved * 32, 2);
+        let (mirrored, skipped) = mirror_table_range(record, reserved * 32, 2, 2);
         assert_eq!(
             mirrored, 0,
             "the reserved window is not a title mirror target"
@@ -35547,7 +35774,7 @@ mod tests {
             ..HeapRecord::default()
         };
         assert_eq!(mirror_table_cells(record, 8 * 32, 1), 0);
-        let (mirrored, skipped) = mirror_table_range(record, 7 * 32, 2);
+        let (mirrored, skipped) = mirror_table_range(record, 7 * 32, 2, 2);
         assert_eq!(mirrored, 1, "the in-range cell is mirrored");
         assert_eq!(skipped, vec![1], "the cell past the logical heap is named");
         assert!(host[7 * 32..8 * 32].iter().all(|&byte| byte == 0x11));

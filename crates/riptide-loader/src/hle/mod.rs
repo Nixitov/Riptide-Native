@@ -24,6 +24,7 @@ pub mod memory;
 pub(crate) mod native_bind;
 pub(crate) mod native_pack;
 pub mod page_pool;
+pub(crate) mod rdna_desc;
 pub(crate) mod region_cache;
 pub mod registry;
 pub mod resource_container;
