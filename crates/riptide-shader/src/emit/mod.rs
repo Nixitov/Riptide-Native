@@ -455,6 +455,29 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     }
 }
 
+/// How a shader declares a buffer table range, from the instruction that
+/// reads it. The V# format does not decide this: the console reads a typed
+/// V# with `buffer_load_dword` (raw) as often as with a format conversion,
+/// and D3D12 requires the view to match the shader's declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferKind {
+    /// `buffer_load_dword`/`store_dword`: a ByteAddressBuffer, RAW view.
+    Raw,
+    /// An indexed access with a stride: a StructuredBuffer.
+    Structured(u32),
+    /// `buffer_load_format_*`: a typed buffer with the V#'s format.
+    Typed,
+}
+
+/// One buffer table range's declared kind: the root slot and the byte offset
+/// within the table, as the shader reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferKindEntry {
+    pub slot: u8,
+    pub byte_offset: u32,
+    pub kind: BufferKind,
+}
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
@@ -479,6 +502,9 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// How each buffer table range is declared (raw/structured/typed), keyed
+    /// by root slot and byte offset within the table.
+    pub buffer_kinds: Vec<BufferKindEntry>,
 }
 
 /// D3D12 root constants are limited to 64 dwords.
@@ -1765,6 +1791,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        buffer_kinds: l.buffer_kinds,
     };
     Ok((shader, wave_size))
 }

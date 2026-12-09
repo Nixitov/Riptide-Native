@@ -412,6 +412,21 @@ impl TranslatedPipeline {
     pub fn has_user_data(&self) -> bool {
         self.stages().any(|stage| stage.user_data_dwords() > 0)
     }
+
+    /// Every buffer kind the bound stages declare for one root slot, by byte
+    /// offset within the table.
+    pub fn buffer_kinds_for_slot(&self, slot: u8) -> Vec<(u32, riptide_shader::emit::BufferKind)> {
+        let mut out = Vec::new();
+        for stage in self.stages() {
+            for entry in &stage.buffer_kinds {
+                if entry.slot == slot && !out.iter().any(|(offset, _)| *offset == entry.byte_offset)
+                {
+                    out.push((entry.byte_offset, entry.kind));
+                }
+            }
+        }
+        out
+    }
 }
 
 static PIPELINES: OnceLock<Mutex<HashMap<usize, Arc<TranslatedPipeline>>>> = OnceLock::new();
@@ -696,6 +711,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            buffer_kinds: Vec::new(),
         }
     }
 

@@ -7,7 +7,7 @@
 //! is refused, never partially decoded.
 
 use crate::RootType;
-use crate::emit::{HostShader, StaticSampler, UserData};
+use crate::emit::{BufferKind, BufferKindEntry, HostShader, StaticSampler, UserData};
 use crate::native::HwStage;
 use crate::resource::RootIndexedView;
 
@@ -17,6 +17,7 @@ const USER_RECORD_BYTES: usize = 3 * 4 + 1;
 const SAMPLER_RECORD_BYTES: usize = 4 * 4;
 const STATIC_SAMPLER_RECORD_BYTES: usize = 10 * 4;
 const INDEXED_VIEW_RECORD_BYTES: usize = 2 * 8 + 3 + 2 * 4;
+const BUFFER_KIND_RECORD_BYTES: usize = 1 + 4 + 1 + 4;
 
 /// Why a pack entry cannot be decoded.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -33,6 +34,8 @@ pub enum PackError {
     BadRoot(u32),
     #[error("user-data index {index} exceeds the {max}-dword limit")]
     UserDataIndexTooLarge { index: u32, max: u32 },
+    #[error("unknown buffer kind {0}")]
+    BadBufferKind(u8),
 }
 
 fn stage_code(stage: HwStage) -> u8 {
@@ -136,6 +139,20 @@ pub fn encode_host_shader(host: &HostShader) -> Vec<u8> {
         out.extend_from_slice(&view.constant_dword.to_le_bytes());
         out.extend_from_slice(&view.byte_offset.to_le_bytes());
         out.push(view.shift);
+    }
+    // Appended after the versioned fields so an older entry (no buffer kinds)
+    // still decodes: the decoder treats a missing array as empty.
+    out.extend_from_slice(&(host.buffer_kinds.len() as u32).to_le_bytes());
+    for entry in &host.buffer_kinds {
+        out.push(entry.slot);
+        out.extend_from_slice(&entry.byte_offset.to_le_bytes());
+        let (tag, stride) = match entry.kind {
+            BufferKind::Raw => (0u8, 0u32),
+            BufferKind::Typed => (1, 0),
+            BufferKind::Structured(stride) => (2, stride),
+        };
+        out.push(tag);
+        out.extend_from_slice(&stride.to_le_bytes());
     }
     out
 }
@@ -261,6 +278,30 @@ pub fn decode_host_shader(bytes: &[u8]) -> Result<HostShader, PackError> {
             shift: reader.u8()?,
         });
     }
+    // An older entry ends here: no buffer kinds, and the loader falls back to
+    // the V# format. A newer entry carries the shader's declared kinds.
+    let mut buffer_kinds = Vec::new();
+    if reader.at < bytes.len() {
+        let kind_count = reader.array_count(BUFFER_KIND_RECORD_BYTES)?;
+        buffer_kinds.reserve(kind_count);
+        for _ in 0..kind_count {
+            let slot = reader.u8()?;
+            let byte_offset = reader.u32()?;
+            let tag = reader.u8()?;
+            let stride = reader.u32()?;
+            let kind = match tag {
+                0 => BufferKind::Raw,
+                1 => BufferKind::Typed,
+                2 => BufferKind::Structured(stride),
+                other => return Err(PackError::BadBufferKind(other)),
+            };
+            buffer_kinds.push(BufferKindEntry {
+                slot,
+                byte_offset,
+                kind,
+            });
+        }
+    }
     if reader.at != bytes.len() {
         return Err(PackError::Truncated);
     }
@@ -274,6 +315,7 @@ pub fn decode_host_shader(bytes: &[u8]) -> Result<HostShader, PackError> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        buffer_kinds,
     })
 }
 
@@ -314,6 +356,11 @@ mod tests {
                 byte_offset: 5,
                 shift: 6,
             }],
+            buffer_kinds: vec![BufferKindEntry {
+                slot: 1,
+                byte_offset: 8,
+                kind: BufferKind::Structured(16),
+            }],
         }
     }
 
@@ -324,6 +371,20 @@ mod tests {
         let decoded = decode_host_shader(&bytes).expect("decode");
         assert_eq!(decoded, host);
         assert_eq!(encode_host_shader(&decoded), bytes);
+    }
+
+    #[test]
+    fn an_entry_without_buffer_kinds_still_decodes() {
+        // An older pack entry ends after root_indexed_views. Dropping the
+        // appended (empty) buffer-kind array must decode as no kinds, so the
+        // existing pack keeps loading and the loader falls back to the V#
+        // format.
+        let mut host = host();
+        host.buffer_kinds.clear();
+        let mut bytes = encode_host_shader(&host);
+        bytes.truncate(bytes.len() - 4);
+        let decoded = decode_host_shader(&bytes).expect("old entry decodes");
+        assert!(decoded.buffer_kinds.is_empty());
     }
 
     #[test]

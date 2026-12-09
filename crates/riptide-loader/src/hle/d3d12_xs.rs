@@ -6413,7 +6413,7 @@ fn mirror_table_range(
     count: u64,
     declared: u64,
 ) -> (u64, Vec<u64>) {
-    mirror_table_range_typed(record, offset, count, declared, None)
+    mirror_table_range_typed(record, offset, count, declared, None, &[])
 }
 
 /// The readable sub-runs of `[address, address+len)`: one probe per region (a
@@ -6569,6 +6569,7 @@ fn mirror_table_range_typed(
     count: u64,
     declared: u64,
     srv_cells: Option<&[u16]>,
+    buffer_kinds: &[(u32, riptide_shader::emit::BufferKind)],
 ) -> (u64, Vec<u64>) {
     // The check (desc_readable) and the copies below must see the same page
     // state; a title free on another thread waits for this guard.
@@ -6711,8 +6712,22 @@ fn mirror_table_range_typed(
                         0 => CellKind::Srv,
                         _ => CellKind::Other,
                     };
-                    if !translate_mirrored_cell(&console[..words], to, cell_kind, cell_offset)
-                        && record.kind == 0
+                    // The bound pipeline's shaders say how they read this
+                    // cell: a V# read with a raw dword load is a RAW view even
+                    // when its format is typed.
+                    let buffer_kind = buffer_kinds
+                        .iter()
+                        .find(|(at, _)| {
+                            *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX)
+                        })
+                        .map(|(_, kind)| *kind);
+                    if !translate_mirrored_cell(
+                        &console[..words],
+                        to,
+                        cell_kind,
+                        cell_offset,
+                        buffer_kind,
+                    ) && record.kind == 0
                         && cell >= declared
                     {
                         // SAFETY: the host cell was checked readable for 32
@@ -7059,6 +7074,7 @@ fn sync_tail_binds() {
             bind.count,
             bind.declared,
             bind.srv_cells.as_deref(),
+            &[],
         );
         crate::hle::cpu_profile::note_tail_mirror(micros(mirror_start.elapsed()));
         cells += mirrored;
@@ -7254,7 +7270,7 @@ fn write_tail_cell(
     // The plan takes the content-map and SRV-record locks (rank 50), above
     // DESC_WRITE_LOCK's rank, so it runs before the lock.
     let decode_start = Instant::now();
-    let plan = translate_console_cell(&words, kind);
+    let plan = translate_console_cell(&words, kind, None);
     note_tail_plan(plan);
     crate::hle::cpu_profile::note_tail_decode(micros(decode_start.elapsed()));
     // Commit and check the cell before taking DESC_WRITE_LOCK: the commit may
@@ -7282,7 +7298,7 @@ fn note_tail_plan(plan: HostCellPlan) {
         HostCellPlan::HostBytes(_) => crate::hle::cpu_profile::note_tail_plan_host(),
         HostCellPlan::SrvRecord(_) => crate::hle::cpu_profile::note_tail_plan_srv_record(),
         HostCellPlan::Image(..) => crate::hle::cpu_profile::note_tail_plan_image(),
-        HostCellPlan::Buffer(_) => crate::hle::cpu_profile::note_tail_plan_buffer(),
+        HostCellPlan::Buffer(..) => crate::hle::cpu_profile::note_tail_plan_buffer(),
         HostCellPlan::Null => crate::hle::cpu_profile::note_tail_plan_null(),
     }
 }
@@ -7705,10 +7721,21 @@ fn mirror_bound_table(
         TWIN_VIEW_ZERO_LIST.fetch_add(1, Ordering::Relaxed);
     }
     let cached = mirrored_this_frame(record, offset, range);
+    let buffer_kinds = native
+        .binding
+        .pipeline
+        .buffer_kinds_for_slot(u8::try_from(slot).unwrap_or(u8::MAX));
     let (mirrored, skipped) = if cached {
         (0, Vec::new())
     } else {
-        mirror_table_range_typed(record, offset, range, declared, srv_cells.as_deref())
+        mirror_table_range_typed(
+            record,
+            offset,
+            range,
+            declared,
+            srv_cells.as_deref(),
+            &buffer_kinds,
+        )
     };
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if traced_line(bind_trace_enabled(), &LOGGED) {
@@ -8870,42 +8897,68 @@ fn create_host_view_checked(
 }
 
 /// The SRV fields for a decoded V#: `(Format, Flags, FirstElement,
-/// NumElements)`, or `None` when neither a typed nor a raw view can express
-/// it. A typed view uses the V# format and element index; an unformatted or
-/// misaligned one uses a 16-byte-aligned raw view (R32_TYPELESS + RAW).
+/// NumElements, StructureByteStride)`, or `None` when no view can express it.
+/// `kind` is how the bound shader declares the access: a raw dword load needs
+/// a RAW view whatever the V# format says; a structured access keeps the V#
+/// stride; a typed access (or no metadata) uses the V# format, with the
+/// existing raw fallback for unformatted or misaligned views.
 fn buffer_srv_plan(
     buffer: &crate::hle::rdna_desc::BufferDesc,
     offset: u64,
     resource_size: u64,
-) -> Option<(u32, u32, u64, u64)> {
+    kind: Option<riptide_shader::emit::BufferKind>,
+) -> Option<(u32, u32, u64, u64, u32)> {
     let want = u64::from(buffer_bytes(buffer).max(1));
     let bytes = want.min(resource_size.saturating_sub(offset)).max(1);
-    let typed = crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format)
-        .and_then(|dxgi| buffer_element_bytes(dxgi).map(|element| (dxgi, element)));
-    let (format, flags, first, count) = if let Some((dxgi, element)) = typed
-        && offset.is_multiple_of(u64::from(element))
-    {
-        let first = offset / u64::from(element);
-        let count = if buffer.stride == 0 {
-            bytes / u64::from(element)
-        } else {
-            u64::from(buffer.num_records)
-        };
-        (dxgi, 0u32, first, count)
-    } else if offset.is_multiple_of(16) {
-        (39u32, 1u32, offset / 4, bytes / 4)
-    } else {
-        return None;
-    };
-    validate_decoded_view(
-        DecodedView::BufferSrv,
-        format,
-        flags,
-        offset,
-        bytes,
-        resource_size,
-    )
-    .then_some((format, flags, first, count))
+    match kind {
+        Some(riptide_shader::emit::BufferKind::Raw) => {
+            // A ByteAddressBuffer: R32_TYPELESS + RAW, first element is the
+            // 16-byte-aligned dword offset.
+            if !offset.is_multiple_of(16) || !bytes.is_multiple_of(4) {
+                return None;
+            }
+            Some((39u32, 1u32, offset / 4, bytes / 4, 0u32))
+        }
+        Some(riptide_shader::emit::BufferKind::Structured(stride)) => {
+            let stride = u64::from(stride.max(1));
+            if !offset.is_multiple_of(stride) {
+                return None;
+            }
+            let count = bytes / stride;
+            if count == 0 || offset.checked_add(bytes)? > resource_size {
+                return None;
+            }
+            Some((0u32, 0u32, offset / stride, count, stride as u32))
+        }
+        _ => {
+            let typed = crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format)
+                .and_then(|dxgi| buffer_element_bytes(dxgi).map(|element| (dxgi, element)));
+            let (format, flags, first, count) = if let Some((dxgi, element)) = typed
+                && offset.is_multiple_of(u64::from(element))
+            {
+                let first = offset / u64::from(element);
+                let count = if buffer.stride == 0 {
+                    bytes / u64::from(element)
+                } else {
+                    u64::from(buffer.num_records)
+                };
+                (dxgi, 0u32, first, count)
+            } else if offset.is_multiple_of(16) {
+                (39u32, 1u32, offset / 4, bytes / 4)
+            } else {
+                return None;
+            };
+            validate_decoded_view(
+                DecodedView::BufferSrv,
+                format,
+                flags,
+                offset,
+                bytes,
+                resource_size,
+            )
+            .then_some((format, flags, first, count, 0u32))
+        }
+    }
 }
 
 /// A host allocation the loader owns but the resource registry does not hold:
@@ -8947,7 +9000,11 @@ fn loader_owned_gpu(address: u64) -> Option<(*mut c_void, u64, u64, u64)> {
     None
 }
 
-fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc) -> bool {
+fn create_decoded_buffer_view(
+    dst: u64,
+    buffer: &crate::hle::rdna_desc::BufferDesc,
+    kind: Option<riptide_shader::emit::BufferKind>,
+) -> bool {
     let device = desc_host_device();
     if device == 0 || !desc_readable(dst as usize, 32) {
         return false;
@@ -8972,7 +9029,9 @@ fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDe
         crate::hle::cpu_profile::note_tail_fail_no_resource();
         return false;
     }
-    let Some((format, flags, first, count)) = buffer_srv_plan(buffer, offset, resource_size) else {
+    let Some((format, flags, first, count, structure_stride)) =
+        buffer_srv_plan(buffer, offset, resource_size, kind)
+    else {
         // Neither typed nor raw can express this V#; a null is safer than an
         // illegal call (id 28 removed the device).
         crate::hle::cpu_profile::note_tail_fail_validator();
@@ -8987,7 +9046,7 @@ fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDe
             buffer: BufferSrvDesc {
                 first_element: first,
                 num_elements: u32::try_from(count).unwrap_or(u32::MAX),
-                structure_byte_stride: 0,
+                structure_byte_stride: structure_stride,
                 flags,
             },
         },
@@ -9346,8 +9405,13 @@ enum HostCellPlan {
     SrvRecord(SrvRecord),
     /// A GFX10 image descriptor (T#) and the resource its base resolved to.
     Image(crate::hle::rdna_desc::ImageDesc, ResolvedResource),
-    /// A buffer descriptor (V#).
-    Buffer(crate::hle::rdna_desc::BufferDesc),
+    /// A buffer descriptor (V#), and how the bound shader declares it (the
+    /// V# format alone does not say: a typed V# read with a raw dword load is
+    /// a RAW view).
+    Buffer(
+        crate::hle::rdna_desc::BufferDesc,
+        Option<riptide_shader::emit::BufferKind>,
+    ),
     /// Nothing matched.
     Null,
 }
@@ -9359,7 +9423,7 @@ impl HostCellPlan {
             Self::HostBytes(_) => "host-bytes",
             Self::SrvRecord(_) => "srv-record",
             Self::Image(..) => "image",
-            Self::Buffer(_) => "buffer",
+            Self::Buffer(..) => "buffer",
             Self::Null => "null",
         }
     }
@@ -9387,7 +9451,13 @@ impl CellKind {
 /// title's own SRV record, the GFX10 image, the Xbox image, the buffer, then
 /// null. `kind_hint` only decides how a V# is used and which null is written;
 /// a creation-time SRV record or an image descriptor wins over it.
-fn translate_console_cell(console: &[u32], kind_hint: CellKind) -> HostCellPlan {
+/// `buffer_kind` is how the bound shader declares the V# (raw/structured/
+/// typed), when the pipeline metadata names it.
+fn translate_console_cell(
+    console: &[u32],
+    kind_hint: CellKind,
+    buffer_kind: Option<riptide_shader::emit::BufferKind>,
+) -> HostCellPlan {
     let mut words = [0u32; 8];
     for (slot, word) in words.iter_mut().zip(console.iter().take(8)) {
         *slot = *word;
@@ -9477,13 +9547,13 @@ fn translate_console_cell(console: &[u32], kind_hint: CellKind) -> HostCellPlan 
         let want = u64::from(buffer_bytes(&buffer).max(1));
         if resource_covering_gpu(buffer.base, want).is_some() {
             crate::hle::cpu_profile::note_desc_gpu_resolved();
-            return HostCellPlan::Buffer(buffer);
+            return HostCellPlan::Buffer(buffer, buffer_kind);
         }
         crate::hle::cpu_profile::note_desc_gpu_unresolved();
         if let Some(record) = record() {
             return HostCellPlan::SrvRecord(record);
         }
-        return HostCellPlan::Buffer(buffer);
+        return HostCellPlan::Buffer(buffer, buffer_kind);
     }
     if let Some(record) = record() {
         return HostCellPlan::SrvRecord(record);
@@ -9580,9 +9650,9 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
         HostCellPlan::HostBytes(words) => copy_host_bytes(dst, words),
         HostCellPlan::SrvRecord(record) => create_srv_record_view(dst, &record),
         HostCellPlan::Image(image, resolved) => create_decoded_image_view(dst, &image, resolved),
-        HostCellPlan::Buffer(buffer) => match kind {
+        HostCellPlan::Buffer(buffer, buffer_kind) => match kind {
             CellKind::Cbv => create_decoded_cbv_view(dst, &buffer),
-            CellKind::Srv => create_decoded_buffer_view(dst, &buffer),
+            CellKind::Srv => create_decoded_buffer_view(dst, &buffer, buffer_kind),
             CellKind::Other => false,
         },
         HostCellPlan::Null => false,
@@ -9593,7 +9663,7 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
             HostCellPlan::HostBytes(_) => crate::hle::cpu_profile::note_tail_fail_host(),
             HostCellPlan::SrvRecord(_) => crate::hle::cpu_profile::note_tail_fail_srv_record(),
             HostCellPlan::Image(..) => crate::hle::cpu_profile::note_tail_fail_image(),
-            HostCellPlan::Buffer(_) => crate::hle::cpu_profile::note_tail_fail_buffer(),
+            HostCellPlan::Buffer(..) => crate::hle::cpu_profile::note_tail_fail_buffer(),
             HostCellPlan::Null => crate::hle::cpu_profile::note_tail_fail_null(),
         }
     }
@@ -9613,8 +9683,14 @@ fn log_translate_miss(console: &[u32], offset: u64) {
 
 /// Translate one mirrored table cell through the shared plan. True when a
 /// non-null host view replaced the verbatim console bytes.
-fn translate_mirrored_cell(console: &[u32], dst: u64, kind: CellKind, offset: u64) -> bool {
-    let plan = translate_console_cell(console, kind);
+fn translate_mirrored_cell(
+    console: &[u32],
+    dst: u64,
+    kind: CellKind,
+    offset: u64,
+    buffer_kind: Option<riptide_shader::emit::BufferKind>,
+) -> bool {
+    let plan = translate_console_cell(console, kind, buffer_kind);
     match plan {
         HostCellPlan::Copy(_) => {
             let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
@@ -9656,7 +9732,7 @@ fn translate_mirrored_cell(console: &[u32], dst: u64, kind: CellKind, offset: u6
             }
             wrote
         }
-        HostCellPlan::Buffer(buffer) => {
+        HostCellPlan::Buffer(buffer, _) => {
             crate::hle::cpu_profile::note_desc_decode_buffer();
             let located = resource_containing_gpu(buffer.base)
                 .map(|(_, offset, gpu, size)| (gpu, offset, size));
@@ -9771,7 +9847,8 @@ mod desc_translate_tests {
             &console,
             dst.as_mut_ptr() as u64,
             CellKind::Srv,
-            0
+            0,
+            None,
         ));
         write_host_cell(dst.as_mut_ptr() as u64, entry);
         assert_eq!(dst, canonical);
@@ -9933,7 +10010,7 @@ mod desc_translate_tests {
                 },
             );
         // Nothing covers the descriptor base: the record is the fallback.
-        match super::translate_console_cell(&words, CellKind::Srv) {
+        match super::translate_console_cell(&words, CellKind::Srv, None) {
             super::HostCellPlan::SrvRecord(record) => assert_eq!(record.host, 0x1000),
             other => panic!("expected the SRV-record fallback, got {other:?}"),
         }
@@ -9941,7 +10018,7 @@ mod desc_translate_tests {
         // are copied verbatim (they are already a host descriptor).
         let pointer = fake_texture(0x2_f6a0_0000, 0x10_6212_0000);
         assert!(super::resource_for_console_gpu(0x2_f6a0_0000).is_some());
-        match super::translate_console_cell(&words, CellKind::Srv) {
+        match super::translate_console_cell(&words, CellKind::Srv, None) {
             super::HostCellPlan::HostBytes(copied) => assert_eq!(copied, words),
             other => panic!("expected the host descriptor copy, got {other:?}"),
         }
@@ -10020,7 +10097,8 @@ mod desc_translate_tests {
             &console,
             dst.as_mut_ptr() as u64,
             CellKind::Srv,
-            0x100
+            0x100,
+            None,
         ));
         let after =
             crate::hle::cpu_profile::DESC_TRANSLATE_MISS.load(std::sync::atomic::Ordering::Relaxed);
@@ -10326,22 +10404,66 @@ mod buffer_srv_tests {
     fn a_typed_v_hash_uses_its_format_and_element_index() {
         // 22 is 32_FLOAT, DXGI 41; the offset 0x400 is element 256.
         assert_eq!(
-            buffer_srv_plan(&buffer(22), 0x400, 0x1_0000),
-            Some((41, 0, 256, 256))
+            buffer_srv_plan(&buffer(22), 0x400, 0x1_0000, None),
+            Some((41, 0, 256, 256, 0))
         );
     }
 
     #[test]
     fn an_unformatted_v_hash_becomes_a_raw_view_when_16_aligned() {
         assert_eq!(
-            buffer_srv_plan(&buffer(0), 0x400, 0x1_0000),
-            Some((39, 1, 256, 256))
+            buffer_srv_plan(&buffer(0), 0x400, 0x1_0000, None),
+            Some((39, 1, 256, 256, 0))
         );
     }
 
     #[test]
     fn a_misaligned_unformatted_v_hash_has_no_view() {
-        assert_eq!(buffer_srv_plan(&buffer(0), 0x408, 0x1_0000), None);
+        assert_eq!(buffer_srv_plan(&buffer(0), 0x408, 0x1_0000, None), None);
+    }
+
+    #[test]
+    fn a_stride_zero_v_hash_read_raw_is_a_raw_view_not_its_typed_format() {
+        // The composite's V#: stride 0, format 54 (R10G10B10A2_UINT), but the
+        // 4577 VS reads it with buffer_load_dword. The shader metadata says
+        // Raw, so the view is R32_TYPELESS + RAW, not format 25.
+        assert_eq!(
+            buffer_srv_plan(
+                &buffer(54),
+                0x400,
+                0x1_0000,
+                Some(riptide_shader::emit::BufferKind::Raw)
+            ),
+            Some((39, 1, 256, 256, 0))
+        );
+    }
+
+    #[test]
+    fn a_typed_read_keeps_the_typed_view() {
+        assert_eq!(
+            buffer_srv_plan(
+                &buffer(54),
+                0x400,
+                0x1_0000,
+                Some(riptide_shader::emit::BufferKind::Typed)
+            ),
+            Some((25, 0, 256, 256, 0))
+        );
+    }
+
+    #[test]
+    fn a_structured_read_keeps_the_v_hash_stride() {
+        let mut v = buffer(0);
+        v.stride = 16;
+        assert_eq!(
+            buffer_srv_plan(
+                &v,
+                0,
+                0x1_0000,
+                Some(riptide_shader::emit::BufferKind::Structured(16))
+            ),
+            Some((0, 0, 0, 256, 16))
+        );
     }
 
     #[test]
@@ -23734,7 +23856,7 @@ fn maybe_composite_probe(
             };
         }
         // Report exactly what the real paths would do, not a separate decode.
-        let plan = translate_console_cell(&words, CellKind::Srv);
+        let plan = translate_console_cell(&words, CellKind::Srv, None);
         let recorded = match plan {
             HostCellPlan::Copy(entry) => Some(entry.words),
             _ => None,
@@ -23781,7 +23903,7 @@ fn maybe_composite_probe(
                 resolved.offset,
                 resolved.size
             ),
-            HostCellPlan::Buffer(buffer) => format!(
+            HostCellPlan::Buffer(buffer, _) => format!(
                 "V# base={:#x} stride={} records={} fmt={} {}",
                 buffer.base,
                 buffer.stride,
@@ -24626,7 +24748,7 @@ fn maybe_draw_check(
                         host_words =
                             unsafe { std::ptr::read_unaligned(host_at as *const [u32; 8]) };
                     }
-                    let plan = translate_console_cell(&title_words, CellKind::Srv);
+                    let plan = translate_console_cell(&title_words, CellKind::Srv, None);
                     let image = crate::hle::rdna_desc::decode_image(title_words)
                         .map(|image| (image.base, image.width, image.height, image.format));
                     let buffer = crate::hle::rdna_desc::decode_buffer([

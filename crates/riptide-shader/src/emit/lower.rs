@@ -57,6 +57,8 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
+    /// How each buffer table range is declared (raw/structured/typed).
+    pub buffer_kinds: Vec<super::BufferKindEntry>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
     /// The exact pair-mode choice (#854: host group 32, each thread runs console
@@ -313,6 +315,8 @@ struct Lower<'a> {
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     samplers: Vec<[u32; 4]>,
+    /// How each buffer table range is declared (raw/structured/typed).
+    buffer_kinds: Vec<super::BufferKindEntry>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
@@ -2217,6 +2221,7 @@ impl<'a> Lower<'a> {
             user_data: None,
             user_reads: BTreeMap::new(),
             samplers: Vec::new(),
+            buffer_kinds: Vec::new(),
             descriptors: x
                 .res
                 .descriptors
@@ -3110,6 +3115,7 @@ impl<'a> Lower<'a> {
             dxil: self.s.finish().map_err(Stop::Fail)?,
             user_data,
             samplers: self.samplers,
+            buffer_kinds: std::mem::take(&mut self.buffer_kinds),
         })
     }
 
@@ -8872,6 +8878,27 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        // Record how the shader declares this buffer range. The V# format
+        // does not decide it: a typed V# read with a raw dword load is a RAW
+        // view, and D3D12 requires the view to match the declaration.
+        if !sampler
+            && let Some(used) = self.used_kind(src)
+            && let Some(kind) = match props.0 & 0xF {
+                10 => Some(super::BufferKind::Typed),
+                11 => Some(super::BufferKind::Raw),
+                12 => Some(super::BufferKind::Structured(props.1)),
+                _ => None,
+            }
+        {
+            let entry = super::BufferKindEntry {
+                slot: used.slot,
+                byte_offset: used.table_offset_dwords.saturating_mul(4),
+                kind,
+            };
+            if !self.buffer_kinds.contains(&entry) {
+                self.buffer_kinds.push(entry);
+            }
+        }
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
