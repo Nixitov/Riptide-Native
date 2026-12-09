@@ -9818,6 +9818,22 @@ mod desc_translate_tests {
     }
 
     #[test]
+    fn the_composite_cell_is_the_3840x2160_rgba8_host_srv() {
+        let words = [
+            0xf6a0_0000u32,
+            0x0000_0002,
+            0x0007_0020,
+            0x3008_0b1a,
+            0x1542_0eff,
+            0x0000_086f,
+            0x0300_0000,
+            0,
+        ];
+        assert!(super::is_composite_cell(words));
+        assert!(!super::is_composite_cell([0u32; 8]));
+    }
+
+    #[test]
     fn a_current_gpu_va_wins_over_a_stale_srv_record() {
         let _guard = setup();
         let words = [
@@ -15375,6 +15391,12 @@ type HostExecuteCommandLists = unsafe extern "system" fn(*mut c_void, u32, *cons
 
 static SUBMITS: AtomicU64 = AtomicU64::new(0);
 
+/// The composite draw's list, its submit sequence and the queue it ran on,
+/// so the present copy can say whether that work preceded it.
+static COMPOSITE_LIST: AtomicUsize = AtomicUsize::new(0);
+static COMPOSITE_SUBMIT: AtomicU64 = AtomicU64::new(0);
+static COMPOSITE_QUEUE: AtomicUsize = AtomicUsize::new(0);
+
 /// Host submits so far (the CPU-PROFILE window reports submits per frame).
 pub(crate) fn submits() -> u64 {
     SUBMITS.load(Ordering::Relaxed)
@@ -16955,6 +16977,15 @@ fn execute_lists(
         apply_writes(list);
     }
     let submits = SUBMITS.fetch_add(1, Ordering::Relaxed) + 1;
+    let composite_list = COMPOSITE_LIST.load(Ordering::Relaxed);
+    if composite_list != 0
+        && submitted
+            .iter()
+            .any(|&list| list as usize == composite_list)
+    {
+        COMPOSITE_SUBMIT.store(submits, Ordering::Relaxed);
+        COMPOSITE_QUEUE.store(this as usize, Ordering::Relaxed);
+    }
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if traced_line(bind_trace_enabled(), &LOGGED) {
         // SAFETY: checked non-null.
@@ -17768,6 +17799,24 @@ fn present_copy_and_readback(
             plane,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        let plane_state = *rtv_states()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(plane as usize))
+            .unwrap_or(&D3D12_RESOURCE_STATE_COMMON);
+        let composite_submit = COMPOSITE_SUBMIT.load(Ordering::Relaxed);
+        let composite_queue = COMPOSITE_QUEUE.load(Ordering::Relaxed);
+        let present_submit = SUBMITS.load(Ordering::Relaxed);
+        eprintln!(
+            "D3D12-PRESENT-ORDER frame={} plane={plane:p} format={} state={plane_state:#x} copy_state={:#x} composite_submit={composite_submit} composite_queue={composite_queue:#x} present_submit={present_submit} present_queue={queue:p} same_queue={} before={}",
+            frame_count(),
+            plane_desc.format,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            composite_queue == queue as usize,
+            composite_submit != 0
+                && composite_queue == queue as usize
+                && composite_submit <= present_submit,
         );
         let copy = host_method::<HostCopyResource>(pipeline.list, pc::list::COPY_RESOURCE);
         // SAFETY: both textures have the swapchain's size and format, and the
@@ -23164,6 +23213,244 @@ fn maybe_composite_probe(
     }
 }
 
+/// The composite's red override: a tiny PS that returns opaque red, compiled
+/// offline with dxc (our asset, not game data). It is bound only for the
+/// composite draw so a red plane proves the draw reaches the plane.
+const COMPOSITE_RED_PS: &[u8] = include_bytes!("../../assets/plane-pass/solid_red.dxil");
+
+static COMPOSITE_RED_PSOS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+
+fn composite_red_psos() -> &'static Mutex<HashMap<usize, usize>> {
+    COMPOSITE_RED_PSOS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether `words` are the composite's sampled texture: the same cell 1 the
+/// COMPOSITE-PROBE reports (a 3840x2160 R8G8B8A8 host SRV).
+fn is_composite_cell(words: [u32; 8]) -> bool {
+    crate::hle::rdna_desc::decode_xbox_image(words)
+        .is_some_and(|image| image.width == 3840 && image.height == 2160 && image.dxgi == Some(28))
+}
+
+/// The composite's cell 1 from the bound table, or `None` when the table is
+/// not bound yet.
+fn composite_cell1(
+    this: *mut ListObject,
+    native: &crate::hle::native_bind::ListNative,
+) -> Option<[u32; 8]> {
+    let dwords = match native.binding.dwords_for_bind() {
+        Ok(crate::hle::native_bind::BindDwords::Ready(dwords)) => dwords,
+        _ => return None,
+    };
+    let offset = u64::from(dwords.get(8).copied().unwrap_or(0));
+    // SAFETY: the list is live for the draw.
+    let record = unsafe { (*this).heap_record };
+    let stride = u64::from(record.stride.max(1));
+    let at = record.start.saturating_add(offset).saturating_add(stride);
+    if !desc_readable(at as usize, 32) {
+        return None;
+    }
+    // SAFETY: the 32 bytes were checked readable.
+    Some(unsafe { std::ptr::read_unaligned(at as *const [u32; 8]) })
+}
+
+/// The red PSO for the current composite pipeline, created once per original
+/// host PSO. Same root signature, VS, input layout, blend, depth and formats;
+/// only the pixel shader differs.
+fn composite_red_pso(this: *mut ListObject, native: &crate::hle::native_bind::ListNative) -> usize {
+    if std::env::var_os("RIPTIDE_COMPOSITE_RED").is_none() {
+        return 0;
+    }
+    let Some(words) = composite_cell1(this, native) else {
+        return 0;
+    };
+    if !is_composite_cell(words) {
+        return 0;
+    }
+    let original = native.host_pso;
+    if original == 0 {
+        return 0;
+    }
+    if let Some(&cached) = composite_red_psos()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&original)
+    {
+        return cached;
+    }
+    let pipeline = &native.binding.pipeline;
+    let Some(vs) = pipeline.vs.as_ref() else {
+        return 0;
+    };
+    // SAFETY: the list's device outlives it.
+    let device = unsafe { (*this).device };
+    if device.is_null() {
+        return 0;
+    }
+    // SAFETY: the device is live.
+    let host = unsafe { (*device).host };
+    if host.is_null() {
+        return 0;
+    }
+    let formats = pso_input_formats()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&original)
+        .cloned()
+        .unwrap_or_default();
+    let names: Vec<std::ffi::CString> = pipeline
+        .input_layout
+        .iter()
+        .map(|(name, _, _, _)| std::ffi::CString::new(name.as_bytes()).unwrap_or_default())
+        .collect();
+    let layout: Vec<riptide_render::pso::InputElementDesc<'_>> = pipeline
+        .input_layout
+        .iter()
+        .zip(names.iter())
+        .map(
+            |((_, index, slot, offset), name)| riptide_render::pso::InputElementDesc {
+                semantic_name: name.as_c_str(),
+                semantic_index: *index,
+                format: riptide_render::pso::Format(
+                    formats
+                        .iter()
+                        .find(|(at, _)| at == offset)
+                        .map(|(_, format)| *format)
+                        .unwrap_or(0),
+                ),
+                input_slot: *slot,
+                aligned_byte_offset: *offset,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+        )
+        .collect();
+    let mut render_target = [riptide_render::pso::RenderTargetBlendDesc {
+        blend_enable: false,
+        logic_op_enable: false,
+        src_blend: 0,
+        dest_blend: 0,
+        blend_op: 0,
+        src_blend_alpha: 0,
+        dest_blend_alpha: 0,
+        blend_op_alpha: 0,
+        logic_op: 0,
+        render_target_write_mask: 0,
+    }; riptide_render::pso::MAX_RENDER_TARGETS];
+    render_target[0] = riptide_render::pso::RenderTargetBlendDesc {
+        blend_enable: pipeline.blend_enable,
+        logic_op_enable: false,
+        src_blend: pipeline.src_blend,
+        dest_blend: pipeline.dest_blend,
+        blend_op: pipeline.blend_op,
+        src_blend_alpha: pipeline.src_blend_alpha,
+        dest_blend_alpha: pipeline.dest_blend_alpha,
+        blend_op_alpha: pipeline.blend_op_alpha,
+        logic_op: 0,
+        render_target_write_mask: pipeline.write_mask,
+    };
+    let topology = match pipeline.primitive {
+        1 => riptide_render::pso::PrimitiveTopologyType::Point,
+        2 => riptide_render::pso::PrimitiveTopologyType::Line,
+        3 => riptide_render::pso::PrimitiveTopologyType::Triangle,
+        4 => riptide_render::pso::PrimitiveTopologyType::Patch,
+        _ => riptide_render::pso::PrimitiveTopologyType::Undefined,
+    };
+    let root = pipeline.root as *mut c_void;
+    let desc = riptide_render::pso::GraphicsPipelineDesc {
+        root_signature: &root,
+        vs: Some(vs.dxil.as_slice()),
+        ps: Some(COMPOSITE_RED_PS),
+        ds: None,
+        hs: None,
+        gs: None,
+        ms: None,
+        as_: None,
+        input_layout: &layout,
+        blend_state: riptide_render::pso::BlendDesc {
+            alpha_to_coverage_enable: pipeline.alpha_to_coverage,
+            independent_blend_enable: false,
+            render_target,
+        },
+        sample_mask: u32::MAX,
+        rasterizer_state: riptide_render::pso::RasterizerDesc {
+            fill_mode: pipeline.fill_mode,
+            cull_mode: pipeline.cull_mode,
+            front_counter_clockwise: pipeline.front_ccw,
+            depth_bias: 0,
+            depth_bias_clamp: 0.0,
+            slope_scaled_depth_bias: 0.0,
+            depth_clip_enable: pipeline.depth_clip,
+            multisample_enable: false,
+            antialiased_line_enable: false,
+            forced_sample_count: 0,
+            conservative_raster: 0,
+        },
+        depth_stencil_state: riptide_render::pso::DepthStencilDesc {
+            depth_enable: pipeline.depth_enable,
+            depth_write_mask: pipeline.depth_write_mask,
+            depth_func: pipeline.depth_func,
+            stencil_enable: false,
+            stencil_read_mask: 0,
+            stencil_write_mask: 0,
+            front_face: riptide_render::pso::StencilOpDesc {
+                stencil_fail_op: 0,
+                stencil_depth_fail_op: 0,
+                stencil_pass_op: 0,
+                stencil_func: 0,
+            },
+            back_face: riptide_render::pso::StencilOpDesc {
+                stencil_fail_op: 0,
+                stencil_depth_fail_op: 0,
+                stencil_pass_op: 0,
+                stencil_func: 0,
+            },
+        },
+        depth_bounds_test_enable: false,
+        primitive_topology_type: topology,
+        num_render_targets: 1,
+        rtv_formats: [
+            riptide_render::pso::Format(pipeline.rtv_format),
+            riptide_render::pso::Format(0),
+            riptide_render::pso::Format(0),
+            riptide_render::pso::Format(0),
+            riptide_render::pso::Format(0),
+            riptide_render::pso::Format(0),
+            riptide_render::pso::Format(0),
+            riptide_render::pso::Format(0),
+        ],
+        dsv_format: riptide_render::pso::Format(pipeline.dsv_format),
+        sample_desc: riptide_render::pso::SampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        node_mask: 0,
+        flags: 0,
+    };
+    let mut device = HostPipelineDevice {
+        host,
+        iid: &IID_ID3D12_PIPELINE_STATE,
+    };
+    let object = match device.create_graphics_pipeline(&desc) {
+        Ok(object) => object as usize,
+        Err(error) => {
+            eprintln!(
+                "COMPOSITE-RED create failed hr={:#x} original={original:#x}",
+                error.0 as u32
+            );
+            return 0;
+        }
+    };
+    composite_red_psos()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(original, object);
+    eprintln!(
+        "COMPOSITE-RED pso={object:#x} original={original:#x} first_frame={}",
+        frame_count()
+    );
+    object
+}
+
 fn resolve_scene(
     this: *mut ListObject,
     native: &crate::hle::native_bind::ListNative,
@@ -24505,8 +24792,25 @@ fn draw_rectangles(
     // SAFETY: a live host list and a live upload buffer.
     unsafe { set(host, 0, 1, &expanded_view) };
     let draw = unsafe { host_method::<HostDrawInstanced>(host, pc::list::DRAW_INSTANCED) };
+    if composite_cell1(this, native).is_some_and(is_composite_cell) {
+        COMPOSITE_LIST.store(this as usize, Ordering::Relaxed);
+    }
+    // `RIPTIDE_COMPOSITE_RED=1`: the composite draw's PS is replaced by a
+    // solid-red PS for this draw only, then the original PSO is restored.
+    let red = composite_red_pso(this, native);
+    let original_pso = native.host_pso;
+    let set_pso =
+        unsafe { host_method::<HostSetPipelineState>(host, pc::list::SET_PIPELINE_STATE) };
+    if red != 0 && original_pso != 0 {
+        // SAFETY: a live host list and the red PSO created for this device.
+        unsafe { set_pso(host, red as *mut c_void) };
+    }
     // SAFETY: a live host list with the bound graphics PSO.
     unsafe { draw(host, expanded.len() as u32 / stride, instances as u32, 0, 0) };
+    if red != 0 && original_pso != 0 {
+        // SAFETY: a live host list and the original host PSO.
+        unsafe { set_pso(host, original_pso as *mut c_void) };
+    }
     let original = HostVertexBufferView {
         buffer_location: location,
         size_in_bytes: size,
@@ -26286,6 +26590,7 @@ extern "system" fn list_pipeline(
     let graphics = pipeline.host.stage != riptide_shader::HwStage::Cs;
     let translated_root = pipeline.root as *mut c_void;
     let mut native = crate::hle::native_bind::ListNative::new(pipeline);
+    native.host_pso = host_pso;
     // The title may have set the shader-visible heap before this pipeline.
     // SAFETY: checked non-null; the list lives for the call.
     let heap_start = unsafe { (*this).heap_start };

@@ -524,12 +524,16 @@ impl OnceHostPso {
 #[derive(Debug)]
 pub struct ListNative {
     pub binding: BindingState,
+    /// The host PSO the current pipeline was bound as, for the diagnostic
+    /// override that restores it after a single draw.
+    pub host_pso: usize,
 }
 
 impl ListNative {
     pub fn new(pipeline: Arc<TranslatedPipeline>) -> Self {
         Self {
             binding: BindingState::new(pipeline),
+            host_pso: 0,
         }
     }
 }
