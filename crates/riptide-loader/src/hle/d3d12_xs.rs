@@ -1859,21 +1859,31 @@ struct HostRootParameter {
     _pad2: u32,
 }
 
-static ROOT_TABLE_RANGES: OnceLock<Mutex<HashMap<usize, Vec<u32>>>> = OnceLock::new();
+static ROOT_TABLE_RANGES: OnceLock<Mutex<HashMap<usize, TableRangeInfo>>> = OnceLock::new();
 
-fn root_table_ranges() -> &'static Mutex<HashMap<usize, Vec<u32>>> {
+/// One title root signature's table parameters: the descriptor count the
+/// bind-time mirror uses, and which table cells are SRVs.
+#[derive(Clone, Default)]
+struct TableRangeInfo {
+    counts: Vec<u32>,
+    /// Per root parameter, the descriptor offsets whose range type is SRV (0).
+    srv_cells: Vec<Vec<u16>>,
+}
+
+fn root_table_ranges() -> &'static Mutex<HashMap<usize, TableRangeInfo>> {
     ROOT_TABLE_RANGES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Sum the descriptor counts of each table parameter in a root signature, so
-/// the bind-time mirror knows the bound range. Indexed by root parameter.
-fn table_range_counts(desc: &HostRootSignatureDesc, object: usize) -> Vec<u32> {
+/// the bind-time mirror knows the bound range, and keep the cells whose range
+/// type is SRV for the draw diagnostic. Indexed by root parameter.
+fn table_range_counts(desc: &HostRootSignatureDesc, object: usize) -> TableRangeInfo {
     let dump = std::env::var_os("RIPTIDE_DUMP_ROOT_RANGES").is_some();
-    let mut counts = Vec::with_capacity(desc.num_parameters as usize);
+    let mut info = TableRangeInfo::default();
     for index in 0..desc.num_parameters as usize {
         // SAFETY: the deserializer's parameter array has num_parameters entries.
         let parameter = unsafe { &*desc.parameters.add(index) };
-        let mut total = 0u32;
+        let mut entries: Vec<[u32; 5]> = Vec::new();
         if parameter.kind == 0 {
             // SAFETY: DescriptorTable is { NumDescriptorRanges, pRanges }.
             let ranges = unsafe { *(parameter.union.as_ptr() as *const u32) };
@@ -1882,18 +1892,13 @@ fn table_range_counts(desc: &HostRootSignatureDesc, object: usize) -> Vec<u32> {
             for range in 0..ranges as usize {
                 // SAFETY: the table points at `ranges` 20-byte ranges.
                 let entry = unsafe { std::slice::from_raw_parts(pointer.add(range * 5), 5) };
-                let count = entry[1];
                 if dump {
                     eprintln!(
                         "ROOT-RANGE param={index} kind={} ranges={ranges} range={range} type={} count={} base_register={} space={} table_offset={}",
                         parameter.kind, entry[0], entry[1], entry[2], entry[3], entry[4]
                     );
                 }
-                total = if count == u32::MAX {
-                    u32::MAX
-                } else {
-                    total.saturating_add(count)
-                };
+                entries.push([entry[0], entry[1], entry[2], entry[3], entry[4]]);
             }
             if dump && ranges == 0 {
                 eprintln!(
@@ -1906,9 +1911,68 @@ fn table_range_counts(desc: &HostRootSignatureDesc, object: usize) -> Vec<u32> {
                 parameter.kind, parameter.visibility
             );
         }
-        counts.push(total);
+        let (total, cells) = srv_range_cells(&entries);
+        info.counts.push(total);
+        info.srv_cells.push(cells);
     }
-    counts
+    info
+}
+
+/// One table parameter's `D3D12_DESCRIPTOR_RANGE` entries, each five dwords
+/// `[range_type, count, base_register, register_space, offset]`. Returns the
+/// parameter's total descriptor count and the table cells whose range type is
+/// SRV (0). CBV, UAV and sampler cells are not sampled textures, so the draw
+/// diagnostic must not count them as SRVs.
+fn srv_range_cells(ranges: &[[u32; 5]]) -> (u32, Vec<u16>) {
+    let mut total = 0u32;
+    let mut cells = Vec::new();
+    for &[range_type, count, _base, _space, offset] in ranges {
+        total = if count == u32::MAX {
+            u32::MAX
+        } else {
+            total.saturating_add(count)
+        };
+        if range_type != 0 {
+            continue;
+        }
+        let length = if count == u32::MAX { 32 } else { count.min(32) };
+        for index in 0..length {
+            if let Ok(cell) = u16::try_from(offset.saturating_add(index)) {
+                cells.push(cell);
+            }
+        }
+    }
+    (total, cells)
+}
+
+#[cfg(test)]
+mod srv_range_tests {
+    use super::srv_range_cells;
+
+    #[test]
+    fn only_srv_ranges_become_texture_cells() {
+        let ranges = [
+            [0, 2, 0, 0, 0],
+            [2, 4, 0, 0, 2],
+            [3, 1, 0, 0, 6],
+            [0, 1, 0, 0, 7],
+        ];
+        assert_eq!(srv_range_cells(&ranges), (8, vec![0, 1, 7]));
+    }
+
+    #[test]
+    fn a_cbv_uav_or_sampler_table_has_no_srv_cells() {
+        let ranges = [[2, 4, 0, 0, 0], [1, 2, 0, 0, 4], [3, 8, 0, 0, 6]];
+        assert_eq!(srv_range_cells(&ranges), (14, Vec::new()));
+    }
+
+    #[test]
+    fn an_unbounded_srv_range_caps_the_diagnostic_cells() {
+        assert_eq!(
+            srv_range_cells(&[[0, u32::MAX, 0, 0, 0]]),
+            (u32::MAX, (0..32).collect())
+        );
+    }
 }
 
 /// Deserialize the title's root signature blob and record each table
@@ -5878,7 +5942,7 @@ fn root_range_count(this: *mut ListObject, slot: usize, label: &'static str) -> 
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&(root as usize))
-        .cloned();
+        .map(|info| info.counts.clone());
     match counts.and_then(|counts| counts.get(slot).copied()) {
         Some(0) | None => {
             if traced_line(trace, &LOGGED) {
@@ -9289,6 +9353,7 @@ extern "system" fn create_unordered_access_view(
     else {
         return E_INVALIDARG as u32 as u64;
     };
+    draw_diag_note_uav(host_depth_resource as usize);
     let Some(host_counter) = host_view_resource("Device.CreateUnorderedAccessView", counter) else {
         return E_INVALIDARG as u32 as u64;
     };
@@ -10413,6 +10478,7 @@ fn create_placed_view_impl(
     }
     let host_desc = host_view_words.as_ptr() as *const c_void;
     if unordered {
+        draw_diag_note_uav(object.host as usize);
         let create = unsafe {
             host_method::<HostCreateUav>(device.host, pc::device::CREATE_UNORDERED_ACCESS_VIEW)
         };
@@ -19626,7 +19692,16 @@ fn log_draw_id(native: &crate::hle::native_bind::ListNative, kind: &str, count: 
 /// DIAGNOSTIC: `RIPTIDE_DRAW_DIAG=<from_frame>` names the first 64 draws of
 /// frames `from..from+40`, with the root-table SRV textures and their content
 /// state. Off by default; one line per draw, no host calls of its own.
-struct DrawDiagView<'a> {
+struct DrawDiagTex {
+    /// The console VA the resolved texture was created at.
+    title: u64,
+    format: u32,
+    dimension: u32,
+    /// `uploaded`, `gpu-written` or `never-written`.
+    state: &'static str,
+}
+
+struct DrawDiagView {
     frame: u64,
     seq: u64,
     kind: &'static str,
@@ -19639,7 +19714,9 @@ struct DrawDiagView<'a> {
     rtv_fmt: u32,
     dsv: u32,
     srv: usize,
-    tex: Vec<(u64, &'a str)>,
+    /// `(root slot, table byte offset, stride)` for every bound table root.
+    tables: Vec<(usize, u64, u64)>,
+    tex: Vec<DrawDiagTex>,
 }
 
 struct DrawDiagHeader {
@@ -19661,17 +19738,31 @@ fn draw_diag_seq_selected(seq: u64) -> bool {
 }
 
 fn draw_diag_line(view: &DrawDiagView) -> String {
+    let tables = if view.tables.is_empty() {
+        "none".to_owned()
+    } else {
+        view.tables
+            .iter()
+            .map(|(slot, offset, stride)| format!("{slot}:{offset:#x}:{stride}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let tex = if view.tex.is_empty() {
         "none".to_owned()
     } else {
         view.tex
             .iter()
-            .map(|(gpu, flag)| format!("{gpu:#x}:{flag}"))
+            .map(|texture| {
+                format!(
+                    "va={:#x},fmt={},dim={},{}",
+                    texture.title, texture.format, texture.dimension, texture.state
+                )
+            })
             .collect::<Vec<_>>()
-            .join(",")
+            .join(";")
     };
     format!(
-        "DRAW-DIAG frame={} seq={} kind={} idx_count={} pso={:#x} ps_len={} vs_len={} viewport={:.1},{:.1},{:.1},{:.1} scissor={},{},{},{} rtv_fmt={} dsv={} srv={} tex={}",
+        "DRAW-DIAG frame={} seq={} kind={} idx_count={} pso={:#x} ps_len={} vs_len={} viewport={:.1},{:.1},{:.1},{:.1} scissor={},{},{},{} rtv_fmt={} dsv={} srv={} tables=[{tables}] tex=[{tex}]",
         view.frame,
         view.seq,
         view.kind,
@@ -19689,8 +19780,7 @@ fn draw_diag_line(view: &DrawDiagView) -> String {
         view.scissor[3],
         view.rtv_fmt,
         view.dsv,
-        view.srv,
-        tex
+        view.srv
     )
 }
 
@@ -19733,6 +19823,32 @@ type DrawDiagClears = Mutex<HashMap<usize, (u64, [f32; 4])>>;
 type DrawDiagTextures = Mutex<HashSet<(usize, u64)>>;
 static DRAW_DIAG_CLEARS: OnceLock<DrawDiagClears> = OnceLock::new();
 static DRAW_DIAG_TEXTURE_UPLOADS: OnceLock<DrawDiagTextures> = OnceLock::new();
+type DrawDiagTargets = Mutex<HashSet<usize>>;
+static DRAW_DIAG_RTV_TARGETS: OnceLock<DrawDiagTargets> = OnceLock::new();
+static DRAW_DIAG_UAV_TARGETS: OnceLock<DrawDiagTargets> = OnceLock::new();
+static DRAW_DIAG_COPY_DESTS: OnceLock<DrawDiagTargets> = OnceLock::new();
+
+fn draw_diag_note_target(book: &'static OnceLock<DrawDiagTargets>, resource: usize) {
+    if resource == 0 || draw_diag_from().is_none() {
+        return;
+    }
+    book.get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(resource);
+}
+
+fn draw_diag_note_rtv(resource: usize) {
+    draw_diag_note_target(&DRAW_DIAG_RTV_TARGETS, resource);
+}
+
+fn draw_diag_note_uav(resource: usize) {
+    draw_diag_note_target(&DRAW_DIAG_UAV_TARGETS, resource);
+}
+
+fn draw_diag_note_copy(resource: usize) {
+    draw_diag_note_target(&DRAW_DIAG_COPY_DESTS, resource);
+}
 
 fn draw_diag_note_pso(pipeline: usize, host_pso: usize) {
     if draw_diag_from().is_some() {
@@ -19764,15 +19880,12 @@ fn draw_diag_note_texture_upload(host: usize, title: u64) {
     }
 }
 
-/// Content state for one bound SRV resource. `uploaded` uses the small-SRV
-/// upload book (`srv_upload_states`), the root-SRV book and the MAP-UPLOAD
-/// texture marker; `empty` is a host resource with no upload marker.
-fn draw_diag_content(host: usize, title: u64, windowed: bool) -> &'static str {
-    if windowed {
-        return "console";
-    }
+/// Content state for one bound SRV resource, from the write books: a MAP-UPLOAD
+/// (or small-SRV/root upload) marker is `uploaded`; an RTV draw, UAV view or
+/// copy destination is `gpu-written`; neither is `never-written`.
+fn draw_diag_write_state(host: usize, title: u64) -> &'static str {
     if host == 0 {
-        return "missing";
+        return "never-written";
     }
     let small = srv_upload_states()
         .lock()
@@ -19790,90 +19903,91 @@ fn draw_diag_content(host: usize, title: u64, windowed: bool) -> &'static str {
         .as_ref()
         .is_some_and(|seen| seen.contains(&(host, title)));
     if small || texture || root {
-        "uploaded"
+        return "uploaded";
+    }
+    let written = |book: &'static OnceLock<DrawDiagTargets>| {
+        book.get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&host)
+    };
+    if written(&DRAW_DIAG_RTV_TARGETS)
+        || written(&DRAW_DIAG_UAV_TARGETS)
+        || written(&DRAW_DIAG_COPY_DESTS)
+    {
+        "gpu-written"
     } else {
-        "empty"
+        "never-written"
     }
 }
 
-/// Walk the bound root tables exactly as `DESC-TABLE-RANGE` does: the table
-/// ranges come from `root_table_ranges`, the cells from `heap_record`. A cell's
-/// host descriptor dwords name its `SrvRecord` (host resource and description);
-/// an unresolved nonzero descriptor is a console/window cell.
+/// Walk the bound root tables. The cells come from the root signature's SRV
+/// ranges only (`TableRangeInfo::srv_cells`): CBV, UAV and sampler cells are
+/// not sampled textures. The host cell is authoritative (the bind-time mirror
+/// may have rebased a window past the title heap), and its dwords resolve
+/// through `srv_descriptors`.
 fn draw_diag_srvs(
     this: *mut ListObject,
     native: &crate::hle::native_bind::ListNative,
-) -> (usize, Vec<(u64, &'static str)>) {
+) -> (usize, Vec<DrawDiagTex>, Vec<(usize, u64, u64)>) {
     // SAFETY: the caller checked the list is non-null and live.
     let record = unsafe { (*this).heap_record };
     let stride = u64::from(record.stride.max(32));
+    // SAFETY: the caller checked the list is non-null and live.
+    let title_root = unsafe { (*this).title_graphics_root as usize };
+    let ranges = root_table_ranges()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&title_root)
+        .cloned();
     let mut seen = HashSet::new();
     let mut textures = Vec::new();
+    let mut tables = Vec::new();
     let mut count = 0usize;
     for (slot, root) in native.binding.roots().iter().enumerate() {
         let Some(riptide_render::roots::TitleRoot::Table { offset }) = root.as_ref() else {
             continue;
         };
         let offset = *offset;
-        let range = root_range_count(this, slot, "graphics table").clamp(4, 32);
-        let windowed = stride != 0 && offset / stride >= u64::from(record.host_count);
-        for cell in 0..range {
-            let off = offset.saturating_add(cell.saturating_mul(stride));
-            let title_at = record.start.saturating_add(off);
+        tables.push((slot, offset, stride));
+        let Some(cells) = ranges.as_ref().and_then(|info| info.srv_cells.get(slot)) else {
+            continue;
+        };
+        for &cell in cells {
+            let off = offset.saturating_add(u64::from(cell).saturating_mul(stride));
             let host_at = record.host_start.saturating_add(off);
-            let title_words = if !windowed && title_at != 0 && desc_readable(title_at as usize, 32)
-            {
-                // SAFETY: desc_readable checked the 32-byte title cell.
-                Some(unsafe { std::ptr::read_unaligned(title_at as *const [u32; 8]) })
-            } else {
-                None
-            };
-            let host_words = if host_at != 0 && desc_readable(host_at as usize, 32) {
-                // SAFETY: desc_readable checked the 32-byte host cell.
-                Some(unsafe { std::ptr::read_unaligned(host_at as *const [u32; 8]) })
-            } else {
-                None
-            };
-            let Some(words) = title_words.or(host_words) else {
+            if host_at == 0 || !desc_readable(host_at as usize, 32) {
                 continue;
-            };
+            }
+            // SAFETY: desc_readable checked the 32-byte host cell.
+            let words = unsafe { std::ptr::read_unaligned(host_at as *const [u32; 8]) };
             let gpu = u64::from(words[0]) | (u64::from(words[1]) << 32);
             if gpu == 0 || !seen.insert(gpu) {
                 continue;
             }
-            let record = host_words.and_then(|words| {
-                srv_descriptors()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .get(&words)
-                    .map(|record| (record.host, record.title, record.desc))
-            });
-            let (is_texture, state) = if let Some((host, title, desc)) = record {
-                if desc.dimension == 1 {
-                    (false, "empty")
-                } else {
-                    (true, draw_diag_content(host, title, windowed))
-                }
-            } else if let Some((host, title, _, desc)) = resource_by_gpu(gpu) {
-                if desc.dimension == 1 {
-                    (false, "empty")
-                } else {
-                    (true, draw_diag_content(host, title, windowed))
-                }
-            } else if windowed || host_words.is_some() {
-                (true, "console")
-            } else {
-                (true, "unknown")
+            let resolved = srv_descriptors()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&words)
+                .map(|record| (record.host, record.title, record.desc));
+            let Some((host, title, desc)) = resolved else {
+                continue;
             };
-            if is_texture {
-                count += 1;
-                if textures.len() < 4 {
-                    textures.push((gpu, state));
-                }
+            if desc.dimension == 1 {
+                continue;
+            }
+            count += 1;
+            if textures.len() < 4 {
+                textures.push(DrawDiagTex {
+                    title,
+                    format: desc.format,
+                    dimension: desc.dimension,
+                    state: draw_diag_write_state(host, title),
+                });
             }
         }
     }
-    (count, textures)
+    (count, textures, tables)
 }
 
 fn draw_diag_emit(
@@ -19932,7 +20046,15 @@ fn draw_diag_emit(
         .get(&(std::sync::Arc::as_ptr(pipeline) as usize))
         .copied()
         .unwrap_or(0);
-    let (srv, tex) = draw_diag_srvs(this, native);
+    if draw_diag_from().is_some() {
+        // SAFETY: the caller checked the list is non-null and live.
+        let targets = unsafe { ((*this).target_count as usize).min(8) };
+        for index in 0..targets {
+            // SAFETY: target_resources holds target_count entries.
+            draw_diag_note_rtv(unsafe { (*this).target_resources[index] });
+        }
+    }
+    let (srv, tex, tables) = draw_diag_srvs(this, native);
     let viewport = *LAST_VIEWPORT
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -19952,6 +20074,7 @@ fn draw_diag_emit(
         rtv_fmt: pipeline.rtv_format,
         dsv: pipeline.dsv_format,
         srv,
+        tables,
         tex,
     };
     eprintln!("{}", draw_diag_line(&view));
@@ -27508,6 +27631,7 @@ fn copy_map_upload(
     footprint: UploadFootprint,
     subresource: u32,
 ) -> MapUploadOutcome {
+    draw_diag_note_copy(texture as usize);
     let create_allocator = unsafe {
         host_method::<HostCreateCommandAllocator>(device, pc::device::CREATE_COMMAND_ALLOCATOR)
     };
@@ -38716,11 +38840,25 @@ mod draw_diag_tests {
             rtv_fmt: 28,
             dsv: 45,
             srv: 2,
-            tex: vec![(0x571b80000, "uploaded"), (0x571b90000, "console")],
+            tables: vec![(0, 0xb5dea0, 32)],
+            tex: vec![
+                DrawDiagTex {
+                    title: 0x571b80000,
+                    format: 71,
+                    dimension: 3,
+                    state: "uploaded",
+                },
+                DrawDiagTex {
+                    title: 0x571b90000,
+                    format: 98,
+                    dimension: 3,
+                    state: "never-written",
+                },
+            ],
         };
         assert_eq!(
             draw_diag_line(&view),
-            "DRAW-DIAG frame=1380 seq=3 kind=draw_indexed idx_count=60 pso=0x128b93a5990 ps_len=4724 vs_len=2736 viewport=0.0,0.0,3840.0,2160.0 scissor=10,20,30,40 rtv_fmt=28 dsv=45 srv=2 tex=0x571b80000:uploaded,0x571b90000:console"
+            "DRAW-DIAG frame=1380 seq=3 kind=draw_indexed idx_count=60 pso=0x128b93a5990 ps_len=4724 vs_len=2736 viewport=0.0,0.0,3840.0,2160.0 scissor=10,20,30,40 rtv_fmt=28 dsv=45 srv=2 tables=[0:0xb5dea0:32] tex=[va=0x571b80000,fmt=71,dim=3,uploaded;va=0x571b90000,fmt=98,dim=3,never-written]"
         );
     }
 
