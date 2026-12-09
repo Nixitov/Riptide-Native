@@ -527,6 +527,8 @@ pub struct ListNative {
     /// The host PSO the current pipeline was bound as, for the diagnostic
     /// override that restores it after a single draw.
     pub host_pso: usize,
+    /// The title PSO handle; deferred PSO input formats are keyed by it.
+    pub title_pso: usize,
 }
 
 impl ListNative {
@@ -534,6 +536,7 @@ impl ListNative {
         Self {
             binding: BindingState::new(pipeline),
             host_pso: 0,
+            title_pso: 0,
         }
     }
 }

@@ -657,6 +657,47 @@ fn gpu_graphics_pso_from_pack() {
     println!("CreateGraphicsPipelineState rejected the corrupt VS: {error}");
 }
 
+/// The composite red PS (our offline dxc asset) is accepted by the device with
+/// the repo VS and an empty input layout: the no-title reproduction of the
+/// COMPOSITE-RED PSO. The loader's failure was the input-layout format lookup
+/// (deferred PSOs key formats by the title handle), not this blob.
+#[test]
+#[ignore = "requires a real D3D12 GPU"]
+fn gpu_solid_red_ps_is_accepted() {
+    let Some(mut device) = real_device("gpu_solid_red_ps_is_accepted") else {
+        return;
+    };
+    let vs_source = include_bytes!("fixtures/gpu_pso_vs.hlsl");
+    let vs_dxil = include_bytes!("fixtures/gpu_pso_vs.dxil");
+    let red = include_bytes!("../../riptide-loader/assets/plane-pass/solid_red.dxil");
+    let mut builder = PackBuilder::default();
+    let vs = builder
+        .add(Stage::Vs, vs_source, b"vs_6_0 main", vs_dxil.to_vec())
+        .unwrap();
+    let ps = builder
+        .add(
+            Stage::Ps,
+            b"float4 main() : SV_Target",
+            b"ps_6_0 main",
+            red.to_vec(),
+        )
+        .unwrap();
+    let (bytes, _) = builder.build().unwrap();
+    let mut pack = Pack::parse(&bytes).unwrap();
+    let root = RootSignatureDesc::default();
+    let state = GraphicsState {
+        rtv_formats: &[DXGI_FORMAT_R8G8B8A8_UNORM],
+        ..GraphicsState::default()
+    };
+    let kind = PipelineKind::Graphics(&state);
+    build_and_create(&mut device, &mut pack, &[vs, ps], &root, kind)
+        .expect("the device accepts the solid-red PS");
+    println!(
+        "created a graphics PSO with the solid-red PS ({} bytes)",
+        red.len()
+    );
+}
+
 /// #526: create the failing Game Init compute PSO on a fresh device, with a
 /// root signature matching the translated DXIL (one root CBV b0 + heap-direct
 /// indexing). Reads `RIPTIDE_PSO526_DXIL`; prints the HRESULT and the process

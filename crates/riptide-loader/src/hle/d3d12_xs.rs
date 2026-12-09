@@ -18097,6 +18097,7 @@ fn present_copy_and_readback(
             completed = get(pipeline.fence);
         }
         log_plane_probe();
+        read_plane_after(present_submit);
         if cpu_readback {
             let read = |resource: *mut c_void| -> Result<Vec<u8>, String> {
                 let map = host_method::<HostResourceMap>(resource, pc::resource::MAP);
@@ -18519,6 +18520,239 @@ mod present_order_tests {
         assert_eq!(submit_waits(0x3000, 0x4000, 9, 0x3000, 0), None);
         assert_eq!(submit_waits(0x3000, 0x4000, 9, 0x1000, 9), None);
     }
+}
+
+/// `RIPTIDE_PLANE_AFTER_COMPOSITE=1`: a readback buffer the composite's own
+/// command list copies the plane into right after the draw. The next present
+/// maps it, so "did the composite write the plane?" needs no queue reasoning.
+struct PlaneAfter {
+    resource: usize,
+    bytes: u64,
+    width: u32,
+    height: u32,
+    row_pitch: u32,
+}
+
+static PLANE_AFTER: Mutex<Option<PlaneAfter>> = Mutex::new(None);
+static PLANE_AFTER_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn plane_after_ensure(device: *mut c_void, desc: &ResourceDesc) -> Option<PlaneAfter> {
+    let width = u32::try_from(desc.width).ok()?;
+    let height = desc.height;
+    let row_pitch = width.checked_mul(4)?;
+    let bytes = u64::from(row_pitch).checked_mul(u64::from(height))?;
+    let mut slot = PLANE_AFTER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(existing) = slot.as_ref()
+        && existing.width == width
+        && existing.height == height
+    {
+        return Some(PlaneAfter {
+            resource: existing.resource,
+            bytes: existing.bytes,
+            width: existing.width,
+            height: existing.height,
+            row_pitch: existing.row_pitch,
+        });
+    }
+    let heap = HeapProperties {
+        heap_type: D3D12_HEAP_TYPE_READBACK,
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 0,
+        visible_node_mask: 0,
+    };
+    let readback_desc = ResourceDesc {
+        dimension: 1,
+        _pad0: 0,
+        alignment: 0,
+        width: bytes,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 1,
+        flags: 0,
+        _pad1: 0,
+    };
+    let create = unsafe {
+        host_method::<HostCreateCommittedResource>(device, pc::device::CREATE_COMMITTED_RESOURCE)
+    };
+    let mut resource: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a live device and a READBACK buffer description.
+    let hr = unsafe {
+        create(
+            device,
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &readback_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            std::ptr::null(),
+            &IID_ID3D12_RESOURCE,
+            &mut resource,
+        )
+    };
+    if hr < 0 || resource.is_null() {
+        eprintln!("D3D12-PLANE-AFTER create failed hr={hr:#x}");
+        return None;
+    }
+    let buffer = PlaneAfter {
+        resource: resource as usize,
+        bytes,
+        width,
+        height,
+        row_pitch,
+    };
+    *slot = Some(PlaneAfter {
+        resource: buffer.resource,
+        bytes: buffer.bytes,
+        width: buffer.width,
+        height: buffer.height,
+        row_pitch: buffer.row_pitch,
+    });
+    Some(buffer)
+}
+
+/// Record the plane copy in the composite's own list, immediately after the
+/// draw. The next present reads it.
+fn record_plane_after_composite(this: *mut ListObject, host: *mut c_void, plane: usize) {
+    let Some((_, _, desc)) = resource_by_host(plane) else {
+        return;
+    };
+    // SAFETY: the list's device outlives it.
+    let device = unsafe { (*this).device };
+    if device.is_null() {
+        return;
+    }
+    // SAFETY: the device is live.
+    let host_device = unsafe { (*device).host };
+    if host_device.is_null() {
+        return;
+    }
+    let Some(buffer) = plane_after_ensure(host_device, &desc) else {
+        return;
+    };
+    let barrier = unsafe { host_method::<HostResourceBarrier>(host, pc::list::RESOURCE_BARRIER) };
+    let transition = |before: u32, after: u32| {
+        let transition = Barrier {
+            kind: 0,
+            flags: 0,
+            first: plane as *mut c_void,
+            second: 0xffff_ffff | (u64::from(before) << 32),
+            last: u64::from(after),
+        };
+        // SAFETY: a live list and one transition.
+        unsafe { barrier(host, 1, &transition) };
+    };
+    transition(
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    );
+    let destination = TextureCopyLocation {
+        resource: buffer.resource as *mut c_void,
+        kind: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        _pad: 0,
+        placed: PlacedFootprint {
+            offset: 0,
+            footprint: SubresourceFootprint {
+                format: desc.format,
+                width: buffer.width,
+                height: buffer.height,
+                depth: 1,
+                row_pitch: buffer.row_pitch,
+            },
+        },
+    };
+    let source = TextureCopyLocation {
+        resource: plane as *mut c_void,
+        kind: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        _pad: 0,
+        placed: PlacedFootprint::default(),
+    };
+    let region = Box3 {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: buffer.width,
+        bottom: buffer.height,
+        back: 1,
+    };
+    let copy = unsafe { host_method::<HostCopyTextureRegion>(host, pc::list::COPY_TEXTURE_REGION) };
+    // SAFETY: a live list, a READBACK buffer and a COPY_SOURCE texture.
+    unsafe { copy(host, &destination, 0, 0, 0, &source, &region) };
+    transition(
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+    );
+    PLANE_AFTER_PENDING.store(true, Ordering::Relaxed);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+        eprintln!(
+            "D3D12-PLANE-AFTER record frame={} plane={plane:#x} bytes={} width={} height={}",
+            frame_count(),
+            buffer.bytes,
+            buffer.width,
+            buffer.height
+        );
+    }
+}
+
+/// Map and count the composite-list copy at the next present. The present's
+/// cross-queue wait already ordered this after the composite list.
+fn read_plane_after(present_submit: u64) {
+    if !PLANE_AFTER_PENDING.load(Ordering::Relaxed) {
+        return;
+    }
+    // The composite list may be submitted after this present copy. Keep the
+    // copy pending until a present whose submit count includes it.
+    let composite_submit = COMPOSITE_SUBMIT.load(Ordering::Relaxed);
+    if composite_submit == 0 || composite_submit > present_submit {
+        return;
+    }
+    PLANE_AFTER_PENDING.store(false, Ordering::Relaxed);
+    let buffer = {
+        let slot = PLANE_AFTER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match slot.as_ref() {
+            Some(buffer) => (buffer.resource, buffer.bytes),
+            None => return,
+        }
+    };
+    let (resource, bytes) = buffer;
+    let map = unsafe { host_method::<HostResourceMap>(resource as *mut c_void, pc::resource::MAP) };
+    let range = ReadRange {
+        begin: 0,
+        end: bytes as usize,
+    };
+    let mut pointer: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a READBACK resource and a range in bounds.
+    let hr = unsafe {
+        map(
+            resource as *mut c_void,
+            0,
+            &range as *const _ as *const c_void,
+            &mut pointer,
+        )
+    };
+    if hr < 0 || pointer.is_null() {
+        eprintln!("D3D12-PLANE-AFTER map failed hr={hr:#x}");
+        return;
+    }
+    // SAFETY: the map returned `bytes` readable bytes.
+    let pixels = unsafe { std::slice::from_raw_parts(pointer as *const u8, bytes as usize) };
+    let nonzero = pixels.iter().filter(|&&byte| byte != 0).count();
+    let unmap =
+        unsafe { host_method::<HostResourceUnmap>(resource as *mut c_void, pc::resource::UNMAP) };
+    // SAFETY: the same mapping.
+    unsafe { unmap(resource as *mut c_void, 0, std::ptr::null()) };
+    eprintln!(
+        "D3D12-PLANE-AFTER frame={} nonzero={nonzero} bytes={bytes}",
+        frame_count()
+    );
 }
 
 fn frame_counters() -> FrameCounters {
@@ -23438,10 +23672,14 @@ fn composite_red_pso(this: *mut ListObject, native: &crate::hle::native_bind::Li
     if host.is_null() {
         return 0;
     }
+    // Deferred PSOs key their input formats by the title handle, not the host
+    // object; an eager PSO's title handle is the host object. Using the host
+    // object here found nothing on a deferred PSO, so every element's format
+    // was UNKNOWN and the host refused the red PSO with E_INVALIDARG.
     let formats = pso_input_formats()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .get(&original)
+        .get(&native.title_pso)
         .cloned()
         .unwrap_or_default();
     let names: Vec<std::ffi::CString> = pipeline
@@ -24939,10 +25177,15 @@ fn draw_rectangles(
     // SAFETY: a live host list and a live upload buffer.
     unsafe { set(host, 0, 1, &expanded_view) };
     let draw = unsafe { host_method::<HostDrawInstanced>(host, pc::list::DRAW_INSTANCED) };
-    if composite_cell1(this, native).is_some_and(is_composite_cell) {
+    let composite = composite_cell1(this, native).is_some_and(is_composite_cell);
+    // SAFETY: the list is live for the draw; the composite has an RTV.
+    let target = if composite {
+        unsafe { (*this).target_resources[0] }
+    } else {
+        0
+    };
+    if composite {
         COMPOSITE_LIST.store(this as usize, Ordering::Relaxed);
-        // SAFETY: the list is live for the draw; the composite has an RTV.
-        let target = unsafe { (*this).target_resources[0] };
         PLANE_HOST.store(target, Ordering::Relaxed);
     }
     // `RIPTIDE_COMPOSITE_RED=1`: the composite draw's PS is replaced by a
@@ -24960,6 +25203,9 @@ fn draw_rectangles(
     if red != 0 && original_pso != 0 {
         // SAFETY: a live host list and the original host PSO.
         unsafe { set_pso(host, original_pso as *mut c_void) };
+    }
+    if composite && std::env::var_os("RIPTIDE_PLANE_AFTER_COMPOSITE").is_some() {
+        record_plane_after_composite(this, host, target);
     }
     let original = HostVertexBufferView {
         buffer_location: location,
@@ -26741,6 +26987,7 @@ extern "system" fn list_pipeline(
     let translated_root = pipeline.root as *mut c_void;
     let mut native = crate::hle::native_bind::ListNative::new(pipeline);
     native.host_pso = host_pso;
+    native.title_pso = title_pso;
     // The title may have set the shader-visible heap before this pipeline.
     // SAFETY: checked non-null; the list lives for the call.
     let heap_start = unsafe { (*this).heap_start };
