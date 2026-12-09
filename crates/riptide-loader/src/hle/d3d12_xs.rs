@@ -891,6 +891,23 @@ fn drain_info_queue(device: *mut c_void, label: &'static str) {
 }
 
 #[cfg(test)]
+mod heap_index_tests {
+    use super::*;
+
+    #[test]
+    fn the_last_bound_table_cell_is_the_base_cell_plus_the_range() {
+        assert_eq!(bound_table_last_index(0xb3ef00, 4, 32), 368_507);
+        assert_eq!(bound_table_last_index(0x1e5f400, 4, 32), 995_235);
+        assert_eq!(bound_table_last_index(0, 1, 32), 0);
+    }
+
+    #[test]
+    fn a_zero_range_names_the_base_cell() {
+        assert_eq!(bound_table_last_index(0x2000, 0, 32), 256);
+    }
+}
+
+#[cfg(test)]
 mod info_message_tests {
     use super::*;
 
@@ -6333,6 +6350,13 @@ fn root_range_count(this: *mut ListObject, slot: usize, label: &'static str) -> 
     }
 }
 
+/// The last heap cell a bound table names: its base cell plus the mirrored
+/// range. The title's logical heap is larger than the host cap, so this is the
+/// highest index a translated shader can be asked to read through a root table.
+fn bound_table_last_index(offset: u64, range: u64, stride: u64) -> u64 {
+    offset / stride.max(1) + range.saturating_sub(1)
+}
+
 fn mirror_bound_table(
     this: *mut ListObject,
     native: &mut crate::hle::native_bind::ListNative,
@@ -6391,6 +6415,7 @@ fn mirror_bound_table(
     let range = declared.clamp(4, 32);
     {
         let stride = u64::from(record.stride.max(1));
+        crate::hle::cpu_profile::note_heap_index_max(bound_table_last_index(offset, range, stride));
         let bucket = ((offset / stride) >> 16).min(DESC_BIND_BUCKETS as u64 - 1) as usize;
         DESC_BIND_BUCKET[bucket].fetch_add(1, Ordering::Relaxed);
     }

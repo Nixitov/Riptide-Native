@@ -63,6 +63,8 @@ pub(crate) struct Counts {
     pub(crate) desc_decode_reject: u64,
     pub(crate) desc_cell_refresh: u64,
     pub(crate) retire_cells_nulled: u64,
+    /// The highest descriptor-heap cell a bound root table named (a gauge).
+    pub(crate) heap_index_max: u64,
     pub(crate) shadow_bytes: u64,
     pub(crate) shadow_count: u64,
     pub(crate) parked_uploads: u64,
@@ -107,6 +109,7 @@ impl Counts {
         desc_decode_reject: 0,
         desc_cell_refresh: 0,
         retire_cells_nulled: 0,
+        heap_index_max: 0,
         shadow_bytes: 0,
         shadow_count: 0,
         parked_uploads: 0,
@@ -168,6 +171,8 @@ impl Counts {
             retire_cells_nulled: self
                 .retire_cells_nulled
                 .saturating_sub(earlier.retire_cells_nulled),
+            // A gauge, not a total.
+            heap_index_max: self.heap_index_max,
             shadow_bytes: self.shadow_bytes,
             shadow_count: self.shadow_count,
             parked_uploads: self.parked_uploads,
@@ -262,6 +267,10 @@ counter!(
 counter!(
     RETIRE_CELLS_NULLED,
     "Host descriptor cells nulled before their resource was released."
+);
+counter!(
+    HEAP_INDEX_MAX,
+    "Highest descriptor-heap cell a bound root table named."
 );
 counter!(SHADOW_BYTES, "Bytes of mapped-shadow host buffers alive.");
 counter!(SHADOW_COUNT, "Mapped-shadow host buffers alive.");
@@ -483,6 +492,11 @@ pub(crate) fn note_retire_cells_nulled(cells: u64) {
     RETIRE_CELLS_NULLED.fetch_add(cells, Ordering::Relaxed);
 }
 
+/// The highest descriptor-heap cell a bound root table named (a gauge).
+pub(crate) fn note_heap_index_max(index: u64) {
+    HEAP_INDEX_MAX.fetch_max(index, Ordering::Relaxed);
+}
+
 /// A mapped-shadow host buffer was allocated / dropped.
 pub(crate) fn note_shadow_alloc(bytes: u64) {
     SHADOW_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -561,6 +575,7 @@ pub(crate) fn snapshot() -> Counts {
         desc_decode_reject: DESC_DECODE_REJECT.load(Ordering::Relaxed),
         desc_cell_refresh: DESC_CELL_REFRESH.load(Ordering::Relaxed),
         retire_cells_nulled: RETIRE_CELLS_NULLED.load(Ordering::Relaxed),
+        heap_index_max: HEAP_INDEX_MAX.load(Ordering::Relaxed),
         shadow_bytes: SHADOW_BYTES.load(Ordering::Relaxed),
         shadow_count: SHADOW_COUNT.load(Ordering::Relaxed),
         parked_uploads: PARKED_UPLOADS.load(Ordering::Relaxed),
@@ -576,7 +591,7 @@ pub(crate) fn snapshot() -> Counts {
 /// The one `CPU-PROFILE` line, integers only, microseconds from nanoseconds.
 pub(crate) fn render(frame: u64, window: Counts) -> String {
     format!(
-        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} vram_usage={} vram_budget={} desc_translate_hit={} desc_translate_miss={} desc_decode_image={} desc_decode_buffer={} desc_decode_no_resource={} desc_decode_reject={} desc_cell_refresh={} retire_cells_nulled={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
+        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} vram_usage={} vram_budget={} desc_translate_hit={} desc_translate_miss={} desc_decode_image={} desc_decode_buffer={} desc_decode_no_resource={} desc_decode_reject={} desc_cell_refresh={} retire_cells_nulled={} heap_index_max={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
         window.vq_calls,
         window.vq_ns / 1_000,
         window.refresh_ns / 1_000,
@@ -607,6 +622,7 @@ pub(crate) fn render(frame: u64, window: Counts) -> String {
         window.desc_decode_reject,
         window.desc_cell_refresh,
         window.retire_cells_nulled,
+        window.heap_index_max,
         window.shadow_bytes,
         window.shadow_count,
         window.parked_uploads,
@@ -672,6 +688,7 @@ mod tests {
             desc_decode_reject: 0,
             desc_cell_refresh: 0,
             retire_cells_nulled: 0,
+            heap_index_max: 0,
             shadow_bytes: 0,
             shadow_count: 0,
             parked_uploads: 0,
@@ -737,6 +754,7 @@ mod tests {
             desc_decode_reject: 6,
             desc_cell_refresh: 9,
             retire_cells_nulled: 1,
+            heap_index_max: 995_235,
             shadow_bytes: 8192,
             shadow_count: 3,
             parked_uploads: 4,
@@ -749,7 +767,7 @@ mod tests {
         };
         assert_eq!(
             render(120, window),
-            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 vram_usage=7000000000 vram_budget=12000000000 desc_translate_hit=5 desc_translate_miss=7 desc_decode_image=2 desc_decode_buffer=3 desc_decode_no_resource=4 desc_decode_reject=6 desc_cell_refresh=9 retire_cells_nulled=1 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
+            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 vram_usage=7000000000 vram_budget=12000000000 desc_translate_hit=5 desc_translate_miss=7 desc_decode_image=2 desc_decode_buffer=3 desc_decode_no_resource=4 desc_decode_reject=6 desc_cell_refresh=9 retire_cells_nulled=1 heap_index_max=995235 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
         );
     }
 
@@ -757,7 +775,7 @@ mod tests {
     fn a_render_of_zero_counters_still_names_the_frame() {
         assert_eq!(
             render(60, Counts::ZERO),
-            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 vram_usage=0 vram_budget=0 desc_translate_hit=0 desc_translate_miss=0 desc_decode_image=0 desc_decode_buffer=0 desc_decode_no_resource=0 desc_decode_reject=0 desc_cell_refresh=0 retire_cells_nulled=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
+            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 vram_usage=0 vram_budget=0 desc_translate_hit=0 desc_translate_miss=0 desc_decode_image=0 desc_decode_buffer=0 desc_decode_no_resource=0 desc_decode_reject=0 desc_cell_refresh=0 retire_cells_nulled=0 heap_index_max=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
         );
     }
 }
