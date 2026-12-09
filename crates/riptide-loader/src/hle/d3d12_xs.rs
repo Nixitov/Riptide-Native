@@ -6724,7 +6724,8 @@ fn sync_tail_binds() {
     }
     let started = Instant::now();
     let mut cells = 0u64;
-    for bind in binds {
+    for index in 0..binds.len() {
+        let bind = &binds[index];
         let record = bind.record;
         if !tail_bind_in_place(record, bind.offset, bind.count) {
             continue;
@@ -6739,8 +6740,10 @@ fn sync_tail_binds() {
         );
         cells += mirrored;
         // The ring writes a whole page at a time; cells past the bound range
-        // (the shader's direct index) are translated from the same page.
-        sync_tail_page(record, bind.offset, bind.srv_cells.as_deref());
+        // (the shader's direct index) are translated from the same page. A page
+        // can hold several tables of different range types, so each cell uses
+        // the table that contains it.
+        sync_tail_page(record, bind.offset, &binds, bind.srv_cells.as_deref());
         let span_cells = u64::from(record.logical_count);
         let reserved = table_window_reserved_start(record);
         for cell in skipped {
@@ -6782,7 +6785,7 @@ fn tail_page_shadow() -> &'static Mutex<HashMap<u64, Vec<u8>>> {
 /// a host CBV (or SRV when the root range says SRV), a T# an SRV, and a cell
 /// that decodes as neither a null of the same kind. Only cells that changed
 /// since the previous submit are written.
-fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
+fn sync_tail_page(record: HeapRecord, offset: u64, binds: &[TailBind], srv_cells: Option<&[u16]>) {
     let stride = u64::from(record.stride.max(1));
     if stride != 32 {
         return;
@@ -6836,8 +6839,27 @@ fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
         {
             continue;
         }
-        let prefer_cbv = srv_cells
-            .is_some_and(|cells| !cells.contains(&u16::try_from(cell).unwrap_or(u16::MAX)));
+        let cell_byte = page.saturating_sub(record.start) + cell * stride;
+        // The table that contains this cell names its register type; a page
+        // can hold an SRV table and a CBV table at once.
+        let table = binds.iter().find(|bind| {
+            bind.record.start == record.start
+                && cell_byte >= bind.offset
+                && cell_byte
+                    < bind
+                        .offset
+                        .saturating_add(bind.count.saturating_mul(stride))
+        });
+        let prefer_cbv = match table {
+            Some(bind) => bind.srv_cells.as_ref().is_some_and(|cells| {
+                let index = (cell_byte - bind.offset) / stride;
+                !cells.contains(&u16::try_from(index).unwrap_or(u16::MAX))
+            }),
+            None => srv_cells.is_some_and(|cells| {
+                let index = cell_byte.saturating_sub(offset) / stride;
+                !cells.contains(&u16::try_from(index).unwrap_or(u16::MAX))
+            }),
+        };
         write_tail_cell(host_page.saturating_add(cell * stride), words, prefer_cbv);
         translated += 1;
     }
@@ -7962,7 +7984,12 @@ fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc)
     if device == 0 || !desc_readable(dst as usize, 32) {
         return false;
     }
-    let Some((resource, offset, _gpu, resource_size)) = resource_containing_gpu(buffer.base) else {
+    let want = u64::from(buffer_bytes(buffer).max(1));
+    // Prefer a resource that covers the whole buffer; a shorter view at the
+    // same base would make the CBV's range exceed its resource (id 649).
+    let Some((resource, offset, _gpu, resource_size)) =
+        resource_covering_gpu(buffer.base, want).or_else(|| resource_containing_gpu(buffer.base))
+    else {
         return false;
     };
     let available = resource_size
@@ -8206,6 +8233,47 @@ fn gpu_containing(entries: &[(u64, u64)], address: u64) -> Option<(usize, u64)> 
         })
         .max_by_key(|(_, entry)| entry.0)
         .map(|(index, entry)| (index, address - entry.0))
+}
+
+/// The entry whose GPU range covers all of `[address, address + size)`, the
+/// highest base first. A 512-byte view of a page must not hide the 64 KiB page
+/// that backs the whole constant buffer.
+fn gpu_covering(entries: &[(u64, u64)], address: u64, size: u64) -> Option<(usize, u64)> {
+    let end = address.checked_add(size)?;
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            let (base, len) = **entry;
+            base != 0 && len != 0 && address >= base && end <= base.saturating_add(len)
+        })
+        .max_by_key(|(_, entry)| entry.0)
+        .map(|(index, entry)| (index, address - entry.0))
+}
+
+#[cfg(test)]
+mod gpu_covering_tests {
+    use super::gpu_covering;
+
+    #[test]
+    fn a_short_view_does_not_hide_the_page_that_covers_the_range() {
+        let entries = [(0x3033_c9000u64, 0x200u64), (0x3033_c6000, 0x1_0000)];
+        assert_eq!(
+            gpu_covering(&entries, 0x3033_c9400, 0x400),
+            Some((1, 0x3400))
+        );
+        assert_eq!(gpu_covering(&entries, 0x3033_c9000, 0x200), Some((0, 0)));
+        assert_eq!(
+            gpu_covering(&entries, 0x3033_c9000, 0x300),
+            Some((1, 0x3000))
+        );
+    }
+
+    #[test]
+    fn a_range_no_resource_covers_is_not_covered() {
+        let entries = [(0x1000u64, 0x200u64)];
+        assert_eq!(gpu_covering(&entries, 0x1000, 0x300), None);
+    }
 }
 
 #[cfg(test)]
@@ -29428,6 +29496,48 @@ fn resource_containing_gpu(address: u64) -> Option<(*mut ResourceObject, u64, u6
         entries.push((object.gpu_address, size));
     }
     let (index, offset) = gpu_containing(&entries, address)?;
+    // SAFETY: the registry holds live wrappers; the index is from that list.
+    let object = unsafe { &*pointers[index] };
+    Some((
+        pointers[index],
+        offset,
+        object.gpu_address,
+        entries[index].1,
+    ))
+}
+
+/// The registered resource whose **GPU** range covers all of
+/// `[address, address + size)`. A V# that names a 1 KiB constant buffer inside
+/// a 64 KiB page must resolve the page, not a 512-byte view placed at the same
+/// address: a shorter resource cannot express the CBV.
+fn resource_covering_gpu(address: u64, size: u64) -> Option<(*mut ResourceObject, u64, u64, u64)> {
+    let registry = resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut pointers = Vec::new();
+    let mut entries = Vec::new();
+    for &entry in registry.iter() {
+        let pointer = entry as *mut ResourceObject;
+        if pointer.is_null() {
+            continue;
+        }
+        // SAFETY: the registry only holds live resource objects.
+        let object = unsafe { &*pointer };
+        if object.gpu_address == 0 {
+            continue;
+        }
+        let size = if object.desc.dimension == 1 {
+            object.host_bytes.max(object.desc.width)
+        } else {
+            object.host_bytes
+        };
+        if size == 0 {
+            continue;
+        }
+        pointers.push(pointer);
+        entries.push((object.gpu_address, size));
+    }
+    let (index, offset) = gpu_covering(&entries, address, size)?;
     // SAFETY: the registry holds live wrappers; the index is from that list.
     let object = unsafe { &*pointers[index] };
     Some((
