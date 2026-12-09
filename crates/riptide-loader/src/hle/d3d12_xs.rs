@@ -908,6 +908,26 @@ mod heap_index_tests {
 }
 
 #[cfg(test)]
+mod view_limit_tests {
+    use super::*;
+
+    #[test]
+    fn the_null_slot_is_the_last_cell_of_a_nonempty_heap() {
+        assert_eq!(host_view_null_slot(1_000_000), 999_999);
+        assert_eq!(host_view_null_slot(1), 0);
+        assert_eq!(host_view_null_slot(0), 0);
+    }
+
+    #[test]
+    fn the_null_slot_and_everything_past_it_is_reserved() {
+        assert!(!is_reserved_view_slot(999_998, 1_000_000));
+        assert!(is_reserved_view_slot(999_999, 1_000_000));
+        assert!(is_reserved_view_slot(1_000_000, 1_000_000));
+        assert!(!is_reserved_view_slot(0, 0));
+    }
+}
+
+#[cfg(test)]
 mod null_fill_tests {
     use super::*;
 
@@ -5860,6 +5880,12 @@ fn view_handle(label: &'static str, handle: u64) -> Option<(u64, HeapRecord)> {
         );
         return None;
     }
+    if reserves_view_null_slot(record) && is_reserved_view_slot(index, record.host_count) {
+        eprintln!(
+            "D3D12-VIEW {label} reject handle={handle:#x} index={index} (the reserved null slot)"
+        );
+        return None;
+    }
     let host_handle = if record.start == record.host_start {
         handle
     } else {
@@ -5891,6 +5917,10 @@ fn descriptor_copy_handle(label: &'static str, handle: u64) -> Option<(u64, Heap
             "DESC-COPY {label} handle={handle:#x} index={index} host_slots={} (past the host heap)",
             record.host_count
         );
+        return None;
+    }
+    if reserves_view_null_slot(record) && is_reserved_view_slot(index, record.host_count) {
+        eprintln!("DESC-COPY {label} handle={handle:#x} index={index} (the reserved null slot)");
         return None;
     }
     let host_handle = if record.start == record.host_start {
@@ -5969,7 +5999,12 @@ fn table_window_offset(record: HeapRecord, slot: usize, offset: u64, range: u64)
     }
     let host_slots = u64::from(record.host_count);
     let reserved = table_window_reserved_cells(host_slots);
-    let start = host_slots.checked_sub(reserved)?;
+    // Leave the heap's last cell free: it is the null slot the translated
+    // shader clamps every out-of-range index to, and a window must not
+    // overwrite it with a title descriptor.
+    let start = host_slots
+        .checked_sub(reserved)?
+        .checked_sub(u64::from(reserves_view_null_slot(record)))?;
     let base = offset / stride;
     if base < start && base.saturating_add(range) <= start {
         return None;
@@ -6023,9 +6058,12 @@ fn table_window_offset(record: HeapRecord, slot: usize, offset: u64, range: u64)
 }
 
 /// The first host cell of the reserved window; a title mirror into it is skipped.
+/// The heap's last cell stays outside the window: it is the null slot.
 fn table_window_reserved_start(record: HeapRecord) -> Option<u64> {
     let host_slots = u64::from(record.host_count);
-    host_slots.checked_sub(table_window_reserved_cells(host_slots))
+    host_slots
+        .checked_sub(table_window_reserved_cells(host_slots))?
+        .checked_sub(u64::from(reserves_view_null_slot(record)))
 }
 
 static DESC_TABLE_MIRROR: AtomicU64 = AtomicU64::new(0);
@@ -24733,6 +24771,23 @@ extern "system" fn get_descriptor_handle_increment_size(this: *mut DeviceObject,
 /// touch past the cap. This is a probe, not a silent truncation.
 const HOST_VIEW_HEAP_CAP: u32 = 1_000_000;
 
+/// The last cell of a host view heap: the null slot every translated shader
+/// clamps an index at or past to (`set_view_heap_limit`).
+fn host_view_null_slot(host_count: u32) -> u32 {
+    host_count.saturating_sub(1)
+}
+
+/// Whether `index` names the reserved null slot (or lies past the host heap).
+fn is_reserved_view_slot(index: u64, host_count: u32) -> bool {
+    host_count != 0 && index >= u64::from(host_view_null_slot(host_count))
+}
+
+/// Whether this heap is the shader-visible view heap whose last cell is the
+/// clamp target. Other heaps (RTV, DSV, non-visible) keep every cell.
+fn reserves_view_null_slot(record: HeapRecord) -> bool {
+    record.kind == 0 && record.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0
+}
+
 fn descriptor_host_count(requested: &DescriptorHeapDesc) -> (u32, bool) {
     let shader_visible = requested.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0;
     if requested.kind == 0 && shader_visible && requested.count > HOST_VIEW_HEAP_CAP {
@@ -24984,6 +25039,14 @@ extern "system" fn create_descriptor_heap(
         // memory (GPU-based validation flags such a read, and a driver may not
         // define it).
         fill_null_descriptors(device.host, host_start, host_count, stride, requested.kind);
+        // The title's logical heap is larger than the host cap. Clamp a view
+        // index at or past the host heap to the last cell, which stays null:
+        // the alternative is a read past the heap (a GPU page fault on AMD).
+        let null_slot = host_view_null_slot(host_count);
+        riptide_shader::emit::set_view_heap_limit(null_slot);
+        eprintln!(
+            "D3D12-DESC-VIEW-LIMIT host_count={host_count} null_slot={null_slot} (translated view indices at or past it read the null cell)"
+        );
     }
     // A placed heap's CPU handle is the title's own 32-bit address; the host
     // heap stays the shader-visible side. This is the virtual-heap storage
@@ -39156,11 +39219,12 @@ mod allocator_callback_tests {
         assert_eq!(words[8], 0);
     }
 
-    /// A handle in the last slot of a shader-visible CBV/SRV/UAV heap maps;
-    /// one past the end is refused by name. This is the bound the view calls
-    /// rely on before the host call.
+    /// A handle in the last usable slot of a shader-visible CBV/SRV/UAV heap
+    /// maps; the heap's final cell is the null-slot clamp target, and one past
+    /// the end is refused by name. This is the bound the view calls rely on
+    /// before the host call.
     #[test]
-    fn a_view_handle_is_valid_at_the_last_heap_slot_and_not_one_past() {
+    fn a_view_handle_is_valid_up_to_the_reserved_null_slot() {
         let start = 0x7fff_0000u64;
         let host_start = 0x7ffe_0000u64;
         register_heap(HeapRecord {
@@ -39174,13 +39238,15 @@ mod allocator_callback_tests {
             logical_count: 4,
             stride: 32,
         });
-        let last = start + 3 * 32;
+        let last_usable = start + 2 * 32;
         let (host_handle, record) =
-            view_handle("Device.CreateShaderResourceView", last).expect("last slot");
-        assert_eq!(host_handle, host_start + 3 * 32);
+            view_handle("Device.CreateShaderResourceView", last_usable).expect("last usable slot");
+        assert_eq!(host_handle, host_start + 2 * 32);
         assert_eq!(record.host_count, 4);
         assert_eq!(record.kind, 0);
         assert!(record.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0);
+        let reserved = start + 3 * 32;
+        assert!(view_handle("Device.CreateShaderResourceView", reserved).is_none());
         let past = start + 4 * 32;
         assert!(view_handle("Device.CreateShaderResourceView", past).is_none());
         unregister_heap(start, host_start);
