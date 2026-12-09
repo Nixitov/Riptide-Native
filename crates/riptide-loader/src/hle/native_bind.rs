@@ -240,6 +240,12 @@ fn create_from(
     let mut root = std::ptr::null_mut();
     // SAFETY: the device and blob are live through the call.
     let hr = unsafe { create(host_device, 0, bytes, len, &IID_ROOT_SIGNATURE, &mut root) };
+    crate::hle::d3d12_xs::removal_trace_after(
+        host_device,
+        "Device.CreateRootSignature(translated)",
+        concat!(file!(), ":", line!()),
+        &[parameters.len() as u64, samplers.len() as u64],
+    );
     // SAFETY: this call owns the blob reference.
     unsafe { method::<Release>(blob, 2)(blob) };
     if hr < 0 || root.is_null() {

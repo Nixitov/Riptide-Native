@@ -2191,6 +2191,12 @@ extern "system" fn create_root_signature(
         unsafe { host_method::<HostCreateRootSignature>(host, pc::device::CREATE_ROOT_SIGNATURE) };
     // SAFETY: the host device is live; the title's arguments are forwarded.
     let hr = unsafe { call(host, node_mask, blob, blob_size, iid, object) };
+    removal_trace_after(
+        host,
+        "Device.CreateRootSignature",
+        concat!(file!(), ":", line!()),
+        &[node_mask as u64, blob_size as u64],
+    );
     eprintln!("D3D12-ROOT-SIG host_hr={hr:#010x} node_mask={node_mask} bytes={blob_size}");
     probe_device_removed(host, "Device.CreateRootSignature");
     fence_oracle("RootSignature");
@@ -3269,6 +3275,12 @@ impl PipelineDevice for HostPipelineDevice {
             let mut object = std::ptr::null_mut();
             // SAFETY: the device is live and the stream outlives the call.
             let hr = unsafe { call(self.host, &stream_desc, self.iid, &mut object) };
+            removal_trace_after(
+                self.host,
+                "Device.CreatePipelineState",
+                concat!(file!(), ":", line!()),
+                &[self.host as u64],
+            );
             return if hr < 0 {
                 Err(PipelineCreateError(hr))
             } else {
@@ -3359,6 +3371,12 @@ impl PipelineDevice for HostPipelineDevice {
         // SAFETY: the host device is live, the description points at live
         // arrays and the shader bytes live through the call.
         let hr = unsafe { call(self.host, &host_desc, self.iid, &mut object) };
+        removal_trace_after(
+            self.host,
+            "Device.CreateGraphicsPipelineState",
+            concat!(file!(), ":", line!()),
+            &[self.host as u64],
+        );
         if hr < 0 {
             drain_info_queue(self.host, "CreateGraphicsPipelineState");
             Err(PipelineCreateError(hr))
@@ -3393,6 +3411,12 @@ impl PipelineDevice for HostPipelineDevice {
         let mut object = std::ptr::null_mut();
         // SAFETY: the host device is live and the description maps one-to-one.
         let hr = unsafe { call(self.host, &host_desc, self.iid, &mut object) };
+        removal_trace_after(
+            self.host,
+            "Device.CreateComputePipelineState",
+            concat!(file!(), ":", line!()),
+            &[self.host as u64],
+        );
         if hr < 0 {
             drain_info_queue(self.host, "CreateComputePipelineState");
             Err(PipelineCreateError(hr))
@@ -14427,9 +14451,55 @@ fn start_device_removed_watch(device: *mut c_void) {
 
 static TITLE_CRASH_REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Whether a debug-print string should capture the current thread's stack. A
+/// device removal always does; under `RIPTIDE_REMOVAL_TRACE` so do the host's
+/// own error and corruption strings, which name the invalid call even when the
+/// runtime does not remove the device.
+pub fn removal_stack_requested(text: &str, trace: bool) -> bool {
+    if text.contains("Removing Device") {
+        return true;
+    }
+    trace && (text.contains("D3D12 ERROR") || text.contains("CORRUPTION"))
+}
+
+/// Capture the removing thread's stack once. The debug-print exception runs on
+/// the thread that called `OutputDebugString`, so the frames name the host call
+/// and our caller.
+fn log_removal_stack() {
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let mut frames = [std::ptr::null_mut(); 32];
+    // SAFETY: 32 frames into our own stack; the array has room.
+    let captured = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+            0,
+            frames.len() as u32,
+            frames.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    eprintln!(
+        "REMOVAL-STACK tid={} frames={captured}",
+        // SAFETY: a plain Win32 call with no preconditions.
+        unsafe { GetCurrentThreadId() }
+    );
+    for (frame, address) in frames.iter().take(captured as usize).enumerate() {
+        let address = *address as usize;
+        let text = crate::eh::module_of(address)
+            .map(|module| module.describe())
+            .unwrap_or_else(|| format!("{address:#x}"));
+        eprintln!("REMOVAL-STACK frame {frame} {text}");
+    }
+}
+
 /// The first `BacktraceBreakpad:` debug string ends the process before the
 /// handler builds and uploads a 30 MB minidump against a dead GPU.
 pub fn note_debug_string(text: &str) {
+    if removal_stack_requested(text, removal_trace_enabled()) {
+        log_removal_stack();
+    }
     if !title_crash_report(text) || TITLE_CRASH_REPORTED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -15759,6 +15829,12 @@ fn present_copy_and_readback(
             );
             let mut allocator: *mut c_void = std::ptr::null_mut();
             let hr = create_allocator(device, 0, &IID_ID3D12_COMMAND_ALLOCATOR, &mut allocator);
+            removal_trace_after(
+                device,
+                "Device.CreateCommandAllocator",
+                concat!(file!(), ":", line!()),
+                &[0],
+            );
             if hr < 0 || allocator.is_null() {
                 return Err(format!("present allocator create failed hr={hr:#x}"));
             }
@@ -15773,6 +15849,12 @@ fn present_copy_and_readback(
                 std::ptr::null_mut(),
                 &IID_ID3D12_GRAPHICS_COMMAND_LIST,
                 &mut list,
+            );
+            removal_trace_after(
+                device,
+                "Device.CreateCommandList",
+                concat!(file!(), ":", line!()),
+                &[0],
             );
             if hr < 0 || list.is_null() {
                 host_release(allocator);
@@ -17675,7 +17757,7 @@ static REMOVAL_TRACE_FIRST: AtomicBool = AtomicBool::new(false);
 /// descriptor path's device is a fallback for calls made before that.
 static TRACE_HOST_DEVICE: AtomicUsize = AtomicUsize::new(0);
 
-fn removal_trace_enabled() -> bool {
+pub(crate) fn removal_trace_enabled() -> bool {
     std::env::var_os("RIPTIDE_REMOVAL_TRACE").is_some()
 }
 
@@ -17703,10 +17785,30 @@ fn list_trace_device(this: *mut ListObject) -> *mut c_void {
     }
 }
 
+/// The device behind a title resource, for a Map/Unmap.
+fn resource_trace_device(this: *mut ResourceObject) -> *mut c_void {
+    if this.is_null() {
+        return removal_trace_device();
+    }
+    // SAFETY: the caller holds a live resource wrapper.
+    let device = unsafe { (*this).device };
+    if device.is_null() {
+        removal_trace_device()
+    } else {
+        // SAFETY: the device outlives the resource.
+        unsafe { (*device).host }
+    }
+}
+
 /// Read the host removed reason after one host call and record it. On the first
 /// non-S_OK the failing call and the previous 32 are printed, then the existing
 /// guard ends the process. Cheap when the env var is absent.
-fn removal_trace_after(host: *mut c_void, label: &'static str, site: &'static str, args: &[u64]) {
+pub(crate) fn removal_trace_after(
+    host: *mut c_void,
+    label: &'static str,
+    site: &'static str,
+    args: &[u64],
+) {
     if !removal_trace_enabled() || host.is_null() {
         return;
     }
@@ -18137,6 +18239,12 @@ extern "system" fn create_command_allocator(
             &mut host,
         )
     };
+    removal_trace_after(
+        device.host,
+        "Device.CreateCommandAllocator",
+        concat!(file!(), ":", line!()),
+        &[u64::from(host_type)],
+    );
     oracle_after_call(device.host, "Device.CreateCommandAllocator");
     if hr < 0 || host.is_null() {
         let reason = if device.host.is_null() {
@@ -26229,6 +26337,12 @@ extern "system" fn create_command_list_x(
             &mut host_allocator,
         )
     };
+    removal_trace_after(
+        device.host,
+        "Device.CreateCommandAllocator",
+        concat!(file!(), ":", line!()),
+        &[u64::from(host_type)],
+    );
     oracle_after_call(device.host, "Device.CreateCommandAllocator(list)");
     if allocator_hr < 0 || host_allocator.is_null() {
         eprintln!(
@@ -26259,6 +26373,12 @@ extern "system" fn create_command_list_x(
         )
     };
     oracle_after_call(device.host, "Device.CreateCommandList");
+    removal_trace_after(
+        device.host,
+        "Device.CreateCommandList",
+        concat!(file!(), ":", line!()),
+        &[host_type as u64],
+    );
     if hr < 0 || host.is_null() {
         eprintln!(
             "D3D12-LIST host create failed kind={} hr={:#x}",
@@ -31569,6 +31689,12 @@ fn copy_map_upload(
     let mut allocator: *mut c_void = std::ptr::null_mut();
     // SAFETY: the host device, a DIRECT allocator and the allocator IID.
     let hr = unsafe { create_allocator(device, 0, &IID_ID3D12_COMMAND_ALLOCATOR, &mut allocator) };
+    removal_trace_after(
+        device,
+        "Device.CreateCommandAllocator",
+        concat!(file!(), ":", line!()),
+        &[0],
+    );
     if hr < 0 || allocator.is_null() {
         eprintln!("MAP-UPLOAD allocator create failed hr={hr:#x}");
         return MapUploadOutcome::Safe;
@@ -31589,6 +31715,12 @@ fn copy_map_upload(
             &mut list,
         )
     };
+    removal_trace_after(
+        device,
+        "Device.CreateCommandList",
+        concat!(file!(), ":", line!()),
+        &[0],
+    );
     if hr < 0 || list.is_null() {
         eprintln!("MAP-UPLOAD list create failed hr={hr:#x}");
         unsafe { host_release(allocator) };
@@ -32064,6 +32196,12 @@ extern "system" fn resource_map(
     crate::hle::resource_watch::note_map();
     // SAFETY: a host resource, a subresource index and the title's range.
     let hr = unsafe { map(host, subresource, range, out) };
+    removal_trace_after(
+        resource_trace_device(this),
+        "Resource.Map",
+        concat!(file!(), ":", line!()),
+        &[host as u64, u64::from(subresource)],
+    );
     oracle_after_call(host, "Resource.Map");
     // SAFETY: checked non-null; the out pointer was written by the host.
     let ptr = unsafe { *out };
@@ -32176,6 +32314,12 @@ extern "system" fn resource_unmap(
     let unmap = unsafe { host_method::<HostResourceUnmap>(host, pc::resource::UNMAP) };
     // SAFETY: a host resource and the title's range.
     unsafe { unmap(host, subresource, range) };
+    removal_trace_after(
+        resource_trace_device(this),
+        "Resource.Unmap",
+        concat!(file!(), ":", line!()),
+        &[host as u64, u64::from(subresource)],
+    );
     crate::hle::xmem::note_mapping("Resource.Unmap", title, 1, 0);
     oracle_after_call(host, "Resource.Unmap");
 }
@@ -42912,5 +43056,20 @@ mod removal_trace_tests {
             record_removal_trace(&mut ring, record(1, 0x887a_0005u32 as i32)).expect("failure");
         assert_eq!(failure.0.seq, 1);
         assert!(failure.1.is_empty());
+    }
+
+    #[test]
+    fn a_removing_device_string_always_requests_a_stack() {
+        assert!(removal_stack_requested("D3D12: Removing Device.\n", false));
+        assert!(removal_stack_requested("D3D12: Removing Device.\n", true));
+    }
+
+    #[test]
+    fn a_d3d12_error_or_corruption_requests_a_stack_only_under_the_trace() {
+        assert!(!removal_stack_requested("D3D12 ERROR: bad", false));
+        assert!(removal_stack_requested("D3D12 ERROR: bad", true));
+        assert!(removal_stack_requested("D3D12 CORRUPTION: bad", true));
+        assert!(!removal_stack_requested("ordinary message", true));
+        assert!(!removal_stack_requested("ordinary message", false));
     }
 }
