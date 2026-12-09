@@ -77,6 +77,8 @@ pub(crate) struct Counts {
     pub(crate) tail_lock_wait_us: u64,
     pub(crate) tail_create_us: u64,
     pub(crate) tail_decode_us: u64,
+    pub(crate) tail_mirror_us: u64,
+    pub(crate) tail_probe_us: u64,
     pub(crate) tail_pages_seen: u64,
     pub(crate) tail_pages_skipped: u64,
     pub(crate) tail_cells_changed: u64,
@@ -140,6 +142,8 @@ impl Counts {
         tail_lock_wait_us: 0,
         tail_create_us: 0,
         tail_decode_us: 0,
+        tail_mirror_us: 0,
+        tail_probe_us: 0,
         tail_pages_seen: 0,
         tail_pages_skipped: 0,
         tail_cells_changed: 0,
@@ -225,6 +229,8 @@ impl Counts {
                 .saturating_sub(earlier.tail_lock_wait_us),
             tail_create_us: self.tail_create_us.saturating_sub(earlier.tail_create_us),
             tail_decode_us: self.tail_decode_us.saturating_sub(earlier.tail_decode_us),
+            tail_mirror_us: self.tail_mirror_us.saturating_sub(earlier.tail_mirror_us),
+            tail_probe_us: self.tail_probe_us.saturating_sub(earlier.tail_probe_us),
             tail_pages_seen: self.tail_pages_seen.saturating_sub(earlier.tail_pages_seen),
             tail_pages_skipped: self
                 .tail_pages_skipped
@@ -372,6 +378,14 @@ counter!(
     "Microseconds in tail host view creates and descriptor copies."
 );
 counter!(TAIL_DECODE_US, "Microseconds decoding tail table cells.");
+counter!(
+    TAIL_MIRROR_US,
+    "Microseconds in the bind-time table mirror."
+);
+counter!(
+    TAIL_PROBE_US,
+    "Microseconds probing title/host cells in the mirror."
+);
 counter!(TAIL_PAGES_SEEN, "Tail pages considered before a submit.");
 counter!(TAIL_PAGES_SKIPPED, "Tail pages skipped as unchanged.");
 counter!(TAIL_CELLS_CHANGED, "Tail cells whose title bytes changed.");
@@ -652,6 +666,14 @@ pub(crate) fn note_tail_decode(us: u64) {
     TAIL_DECODE_US.fetch_add(us, Ordering::Relaxed);
 }
 
+pub(crate) fn note_tail_mirror(us: u64) {
+    TAIL_MIRROR_US.fetch_add(us, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_probe(us: u64) {
+    TAIL_PROBE_US.fetch_add(us, Ordering::Relaxed);
+}
+
 pub(crate) fn note_tail_page_seen() {
     TAIL_PAGES_SEEN.fetch_add(1, Ordering::Relaxed);
 }
@@ -763,6 +785,8 @@ pub(crate) fn snapshot() -> Counts {
         tail_lock_wait_us: TAIL_LOCK_WAIT_US.load(Ordering::Relaxed),
         tail_create_us: TAIL_CREATE_US.load(Ordering::Relaxed),
         tail_decode_us: TAIL_DECODE_US.load(Ordering::Relaxed),
+        tail_mirror_us: TAIL_MIRROR_US.load(Ordering::Relaxed),
+        tail_probe_us: TAIL_PROBE_US.load(Ordering::Relaxed),
         tail_pages_seen: TAIL_PAGES_SEEN.load(Ordering::Relaxed),
         tail_pages_skipped: TAIL_PAGES_SKIPPED.load(Ordering::Relaxed),
         tail_cells_changed: TAIL_CELLS_CHANGED.load(Ordering::Relaxed),
@@ -784,7 +808,7 @@ pub(crate) fn snapshot() -> Counts {
 /// The one `CPU-PROFILE` line, integers only, microseconds from nanoseconds.
 pub(crate) fn render(frame: u64, window: Counts) -> String {
     format!(
-        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} vram_usage={} vram_budget={} desc_translate_hit={} desc_translate_miss={} desc_decode_image={} desc_decode_buffer={} desc_decode_no_resource={} desc_decode_reject={} desc_cell_refresh={} retire_cells_nulled={} heap_index_max={} tail_sync_us={} tail_sync_cells={} tail_dirty_pages={} tail_cbv={} tail_srv={} tail_null={} tail_unaligned={} tail_copy_us={} tail_cmp_us={} tail_lock_wait_us={} tail_create_us={} tail_decode_us={} tail_pages_seen={} tail_pages_skipped={} tail_cells_changed={} tail_null_skipped={} tail_sync_calls={} submits={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
+        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} vram_usage={} vram_budget={} desc_translate_hit={} desc_translate_miss={} desc_decode_image={} desc_decode_buffer={} desc_decode_no_resource={} desc_decode_reject={} desc_cell_refresh={} retire_cells_nulled={} heap_index_max={} tail_sync_us={} tail_sync_cells={} tail_dirty_pages={} tail_cbv={} tail_srv={} tail_null={} tail_unaligned={} tail_copy_us={} tail_cmp_us={} tail_lock_wait_us={} tail_create_us={} tail_decode_us={} tail_mirror_us={} tail_probe_us={} tail_pages_seen={} tail_pages_skipped={} tail_cells_changed={} tail_null_skipped={} tail_sync_calls={} submits={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
         window.vq_calls,
         window.vq_ns / 1_000,
         window.refresh_ns / 1_000,
@@ -828,6 +852,8 @@ pub(crate) fn render(frame: u64, window: Counts) -> String {
         window.tail_lock_wait_us,
         window.tail_create_us,
         window.tail_decode_us,
+        window.tail_mirror_us,
+        window.tail_probe_us,
         window.tail_pages_seen,
         window.tail_pages_skipped,
         window.tail_cells_changed,
@@ -912,6 +938,8 @@ mod tests {
             tail_lock_wait_us: 0,
             tail_create_us: 0,
             tail_decode_us: 0,
+            tail_mirror_us: 0,
+            tail_probe_us: 0,
             tail_pages_seen: 0,
             tail_pages_skipped: 0,
             tail_cells_changed: 0,
@@ -996,6 +1024,8 @@ mod tests {
             tail_lock_wait_us: 13,
             tail_create_us: 14,
             tail_decode_us: 15,
+            tail_mirror_us: 22,
+            tail_probe_us: 23,
             tail_pages_seen: 16,
             tail_pages_skipped: 17,
             tail_cells_changed: 18,
@@ -1014,7 +1044,7 @@ mod tests {
         };
         assert_eq!(
             render(120, window),
-            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 vram_usage=7000000000 vram_budget=12000000000 desc_translate_hit=5 desc_translate_miss=7 desc_decode_image=2 desc_decode_buffer=3 desc_decode_no_resource=4 desc_decode_reject=6 desc_cell_refresh=9 retire_cells_nulled=1 heap_index_max=995235 tail_sync_us=7 tail_sync_cells=12 tail_dirty_pages=1 tail_cbv=2 tail_srv=3 tail_null=4 tail_unaligned=5 tail_copy_us=11 tail_cmp_us=12 tail_lock_wait_us=13 tail_create_us=14 tail_decode_us=15 tail_pages_seen=16 tail_pages_skipped=17 tail_cells_changed=18 tail_null_skipped=19 tail_sync_calls=20 submits=21 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
+            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 vram_usage=7000000000 vram_budget=12000000000 desc_translate_hit=5 desc_translate_miss=7 desc_decode_image=2 desc_decode_buffer=3 desc_decode_no_resource=4 desc_decode_reject=6 desc_cell_refresh=9 retire_cells_nulled=1 heap_index_max=995235 tail_sync_us=7 tail_sync_cells=12 tail_dirty_pages=1 tail_cbv=2 tail_srv=3 tail_null=4 tail_unaligned=5 tail_copy_us=11 tail_cmp_us=12 tail_lock_wait_us=13 tail_create_us=14 tail_decode_us=15 tail_mirror_us=22 tail_probe_us=23 tail_pages_seen=16 tail_pages_skipped=17 tail_cells_changed=18 tail_null_skipped=19 tail_sync_calls=20 submits=21 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
         );
     }
 
@@ -1022,7 +1052,7 @@ mod tests {
     fn a_render_of_zero_counters_still_names_the_frame() {
         assert_eq!(
             render(60, Counts::ZERO),
-            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 vram_usage=0 vram_budget=0 desc_translate_hit=0 desc_translate_miss=0 desc_decode_image=0 desc_decode_buffer=0 desc_decode_no_resource=0 desc_decode_reject=0 desc_cell_refresh=0 retire_cells_nulled=0 heap_index_max=0 tail_sync_us=0 tail_sync_cells=0 tail_dirty_pages=0 tail_cbv=0 tail_srv=0 tail_null=0 tail_unaligned=0 tail_copy_us=0 tail_cmp_us=0 tail_lock_wait_us=0 tail_create_us=0 tail_decode_us=0 tail_pages_seen=0 tail_pages_skipped=0 tail_cells_changed=0 tail_null_skipped=0 tail_sync_calls=0 submits=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
+            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 vram_usage=0 vram_budget=0 desc_translate_hit=0 desc_translate_miss=0 desc_decode_image=0 desc_decode_buffer=0 desc_decode_no_resource=0 desc_decode_reject=0 desc_cell_refresh=0 retire_cells_nulled=0 heap_index_max=0 tail_sync_us=0 tail_sync_cells=0 tail_dirty_pages=0 tail_cbv=0 tail_srv=0 tail_null=0 tail_unaligned=0 tail_copy_us=0 tail_cmp_us=0 tail_lock_wait_us=0 tail_create_us=0 tail_decode_us=0 tail_mirror_us=0 tail_probe_us=0 tail_pages_seen=0 tail_pages_skipped=0 tail_cells_changed=0 tail_null_skipped=0 tail_sync_calls=0 submits=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
         );
     }
 }

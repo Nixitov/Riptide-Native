@@ -1032,11 +1032,15 @@ mod tail_sync_tests {
 
     #[test]
     fn a_cell_the_mirror_says_is_null_is_not_rewritten() {
+        // Absent means the startup null fill; a NullCbv is the all-zero null,
+        // valid for either kind; a NullSrv is replaced for a CBV request.
+        assert!(tail_null_skip(None, TailCell::NullCbv));
+        assert!(tail_null_skip(None, TailCell::NullSrv));
         assert!(tail_null_skip(Some(TailCell::NullCbv), TailCell::NullCbv));
+        assert!(tail_null_skip(Some(TailCell::NullCbv), TailCell::NullSrv));
         assert!(tail_null_skip(Some(TailCell::NullSrv), TailCell::NullSrv));
         assert!(!tail_null_skip(Some(TailCell::NullSrv), TailCell::NullCbv));
         assert!(!tail_null_skip(Some(TailCell::Other), TailCell::NullCbv));
-        assert!(!tail_null_skip(None, TailCell::NullCbv));
     }
 }
 
@@ -6361,6 +6365,7 @@ fn mirror_table_range_typed(
         }
         let from = record.start.saturating_add(cell_offset);
         let to = record.host_start.saturating_add(cell_offset);
+        let probe_start = Instant::now();
         let source_committed =
             query_mbi(from).is_some_and(|(base, _allocation, region, state, protect)| {
                 let at = from as usize;
@@ -6369,11 +6374,12 @@ fn mirror_table_range_typed(
                     && at >= base
                     && at.saturating_add(stride as usize) <= base.saturating_add(region)
             });
-        if cell_offset.saturating_add(stride) > span
-            || !source_committed
-            || !desc_readable(from as usize, stride as usize)
-            || !desc_readable(to as usize, stride as usize)
-        {
+        let readable = cell_offset.saturating_add(stride) <= span
+            && source_committed
+            && desc_readable(from as usize, stride as usize)
+            && desc_readable(to as usize, stride as usize);
+        crate::hle::cpu_profile::note_tail_probe(micros(probe_start.elapsed()));
+        if !readable {
             skipped.push(cell);
             continue;
         }
@@ -6818,6 +6824,7 @@ fn sync_tail_binds() {
             continue;
         }
         let stride = u64::from(record.stride.max(1));
+        let mirror_start = Instant::now();
         let (mirrored, skipped) = mirror_table_range_typed(
             record,
             bind.offset,
@@ -6825,13 +6832,14 @@ fn sync_tail_binds() {
             bind.declared,
             bind.srv_cells.as_deref(),
         );
+        crate::hle::cpu_profile::note_tail_mirror(micros(mirror_start.elapsed()));
         cells += mirrored;
         // The ring writes a whole page at a time; cells past the bound range
         // (the shader's direct index) are translated from the same page. Read
         // each page once per submit, however many binds share it.
         let page = (record.start.saturating_add(bind.offset)) & !(TAIL_PAGE_BYTES - 1);
         if pages.insert(page) {
-            sync_tail_page(record, bind.offset, bind.srv_cells.as_deref());
+            sync_tail_page(record, bind.offset, bind.count, bind.srv_cells.as_deref());
         }
         let span_cells = u64::from(record.logical_count);
         let reserved = table_window_reserved_start(record);
@@ -6881,11 +6889,12 @@ fn tail_page_unchanged(previous: Option<&[u8]>, current: &[u8]) -> bool {
 /// a host CBV (or SRV when the root range says SRV), a T# an SRV, and a cell
 /// that decodes as neither a null of the same kind. Only cells that changed
 /// since the previous submit are written.
-fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
+fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option<&[u16]>) {
     let stride = u64::from(record.stride.max(1));
     if stride != 32 {
         return;
     }
+    tail_cells_ensure(record.host_start, record.host_count as usize);
     let title = record.start.saturating_add(offset);
     let page = title & !(TAIL_PAGE_BYTES - 1);
     let logical_end = record
@@ -6948,19 +6957,27 @@ fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
         // The table that contains this cell names its register type. The map
         // is persistent, so a table bound in an earlier submit still counts;
         // a cell no bind ever named falls back to this bind's range type.
-        let prefer_cbv = tail_table_cbv()
+        let table_kind = tail_table_cbv()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(&index)
-            .copied()
-            .unwrap_or_else(|| {
-                srv_cells.is_some_and(|cells| {
-                    let local = cell_byte.saturating_sub(offset) / stride;
-                    !cells.contains(&u16::try_from(local).unwrap_or(u16::MAX))
-                })
-            });
+            .copied();
+        let in_bind =
+            cell_byte >= offset && cell_byte < offset.saturating_add(count.saturating_mul(stride));
+        let in_table = table_kind.is_some() || in_bind;
+        let prefer_cbv = table_kind.unwrap_or_else(|| {
+            srv_cells.is_some_and(|cells| {
+                let local = cell_byte.saturating_sub(offset) / stride;
+                !cells.contains(&u16::try_from(local).unwrap_or(u16::MAX))
+            })
+        });
         crate::hle::cpu_profile::note_tail_cell_changed();
-        write_tail_cell(host_page.saturating_add(cell * stride), words, prefer_cbv);
+        write_tail_cell(
+            host_page.saturating_add(cell * stride),
+            words,
+            prefer_cbv,
+            in_table,
+        );
         translated += 1;
     }
     let lock_start = Instant::now();
@@ -6987,11 +7004,11 @@ fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
 /// when the root range is not SRV, a T# an SRV, and a rejected cell a null of
 /// the same kind. The host view create is a write into the shared visible heap,
 /// so it runs under the same critical section as the direct cell writes.
-fn write_tail_cell(host_cell: u64, words: [u32; 8], prefer_cbv: bool) {
+fn write_tail_cell(host_cell: u64, words: [u32; 8], prefer_cbv: bool, in_table: bool) {
     let lock_start = Instant::now();
     with_descriptor_write(|| {
         crate::hle::cpu_profile::note_tail_lock_wait(micros(lock_start.elapsed()));
-        write_tail_cell_locked(host_cell, words, prefer_cbv);
+        write_tail_cell_locked(host_cell, words, prefer_cbv, in_table);
     });
 }
 
@@ -6999,7 +7016,7 @@ fn micros(elapsed: std::time::Duration) -> u64 {
     u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
-fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool) {
+fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool, in_table: bool) {
     let device = desc_host_device() as *mut c_void;
     if device.is_null() || !desc_readable(host_cell as usize, 32) {
         return;
@@ -7012,6 +7029,12 @@ fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool) {
         None
     };
     crate::hle::cpu_profile::note_tail_decode(micros(decode_start.elapsed()));
+    // A changed cell outside every recorded table that is not a descriptor is
+    // neighbour data on the page, not a table entry: leave the host cell alone
+    // (the startup fill or the last real view) and skip the null write.
+    if buffer.is_none() && image.is_none() && !in_table {
+        return;
+    }
     let create_start = Instant::now();
     'create: {
         if let Some(buffer) = buffer {
@@ -7027,6 +7050,9 @@ fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool) {
                 note_tail_cell_state(host_cell, TailCell::Other);
                 break 'create;
             }
+            if !in_table {
+                break 'create;
+            }
             write_null_cbv(device, host_cell);
             break 'create;
         }
@@ -7038,7 +7064,13 @@ fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool) {
                 note_tail_cell_state(host_cell, TailCell::Other);
                 break 'create;
             }
+            if !in_table {
+                break 'create;
+            }
             write_null_srv(device, host_cell);
+            break 'create;
+        }
+        if !in_table {
             break 'create;
         }
         if prefer_cbv {
@@ -7060,35 +7092,105 @@ enum TailCell {
     Other,
 }
 
-static TAIL_CELLS: OnceLock<Mutex<HashMap<u64, TailCell>>> = OnceLock::new();
-const TAIL_CELL_CAP: usize = 1 << 16;
+impl TailCell {
+    fn code(self) -> u8 {
+        match self {
+            TailCell::NullCbv => 1,
+            TailCell::NullSrv => 2,
+            TailCell::Other => 3,
+        }
+    }
 
-fn tail_cells() -> &'static Mutex<HashMap<u64, TailCell>> {
-    TAIL_CELLS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(TailCell::NullCbv),
+            2 => Some(TailCell::NullSrv),
+            3 => Some(TailCell::Other),
+            _ => None,
+        }
+    }
+}
+
+/// One byte per cell of the shader-visible view heap: 0 is absent, which means
+/// the startup null fill is still there. The 1M-cell heap costs ~1 MB and is
+/// never cleared on overflow.
+struct TailCells {
+    base: u64,
+    count: usize,
+    states: Vec<u8>,
+}
+
+static TAIL_CELLS: OnceLock<Mutex<TailCells>> = OnceLock::new();
+
+fn tail_cells() -> &'static Mutex<TailCells> {
+    TAIL_CELLS.get_or_init(|| {
+        Mutex::new(TailCells {
+            base: 0,
+            count: 0,
+            states: Vec::new(),
+        })
+    })
+}
+
+/// Point the dense mirror at a heap. A different base or size resets it; the
+/// view heap is one host heap, so this happens once.
+fn tail_cells_ensure(base: u64, count: usize) {
+    let mut cells = tail_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cells.base != base || cells.count != count {
+        cells.base = base;
+        cells.count = count;
+        cells.states = vec![0u8; count];
+    }
 }
 
 fn tail_cell_state(cell: u64) -> Option<TailCell> {
-    tail_cells()
+    let cells = tail_cells()
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&cell)
-        .copied()
+        .unwrap_or_else(|error| error.into_inner());
+    if cells.count == 0 || cell < cells.base {
+        return None;
+    }
+    let delta = cell - cells.base;
+    if delta % 32 != 0 {
+        return None;
+    }
+    let index = (delta / 32) as usize;
+    if index >= cells.count {
+        return None;
+    }
+    TailCell::from_code(cells.states[index])
 }
 
 fn note_tail_cell_state(cell: u64, state: TailCell) {
     let mut cells = tail_cells()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if cells.len() >= TAIL_CELL_CAP && !cells.contains_key(&cell) {
-        cells.clear();
+    if cells.count == 0 || cell < cells.base {
+        return;
     }
-    cells.insert(cell, state);
+    let delta = cell - cells.base;
+    if delta % 32 != 0 {
+        return;
+    }
+    let index = (delta / 32) as usize;
+    if index < cells.count {
+        cells.states[index] = state.code();
+    }
 }
 
-/// Whether a null write can be skipped: the mirror says the cell already holds
-/// that null kind.
+/// Whether a null write can be skipped. Absent means the startup null fill is
+/// still in the cell; NullCbv is the all-zero null, valid for any kind;
+/// NullSrv is the format-28 null SRV and must be replaced for a CBV request;
+/// Other is a real view and must be replaced.
 fn tail_null_skip(current: Option<TailCell>, want: TailCell) -> bool {
-    current == Some(want)
+    match current {
+        None => true,
+        Some(TailCell::NullCbv) => true,
+        Some(TailCell::NullSrv) => want == TailCell::NullSrv,
+        Some(TailCell::Other) => false,
+    }
 }
 
 fn write_null_cbv(device: *mut c_void, dst: u64) {
