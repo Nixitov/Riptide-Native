@@ -1025,10 +1025,14 @@ mod tail_sync_tests {
 
     #[test]
     fn an_unchanged_tail_page_is_skipped_before_the_lock() {
-        let page = vec![1u8, 2, 3];
-        assert!(tail_page_unchanged(Some(&page), &[1, 2, 3]));
-        assert!(!tail_page_unchanged(Some(&page), &[1, 2, 4]));
-        assert!(!tail_page_unchanged(None, &[1, 2, 3]));
+        let page = (7u64, vec![1u8, 2, 3]);
+        assert!(tail_page_unchanged(Some(&page), &[1, 2, 3], 7));
+        assert!(!tail_page_unchanged(Some(&page), &[1, 2, 4], 7));
+        assert!(!tail_page_unchanged(None, &[1, 2, 3], 7));
+        assert!(
+            !tail_page_unchanged(Some(&page), &[1, 2, 3], 8),
+            "a descriptor-map change must re-translate the page"
+        );
     }
 
     #[test]
@@ -6616,6 +6620,7 @@ fn mirror_table_range_typed(
         record.host_count,
         record.kind,
     ) {
+        crate::hle::cpu_profile::note_tail_skip_cache();
         return (0, skipped);
     }
     for cell in 0..count {
@@ -6716,6 +6721,8 @@ fn mirror_table_range_typed(
                         unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
                     }
                 }
+            } else {
+                crate::hle::cpu_profile::note_tail_skip_known();
             }
             if let Some(resource_host) = mapped_host {
                 // A live host descriptor in this cell: a release must null it.
@@ -7093,17 +7100,21 @@ fn sync_tail_binds() {
 const TAIL_PAGE_BYTES: u64 = 0x10000;
 const TAIL_PAGE_SHADOW_CAP: usize = 64;
 
-static TAIL_PAGE_SHADOW: OnceLock<Mutex<HashMap<u64, Vec<u8>>>> = OnceLock::new();
+type TailPageShadow = HashMap<u64, (u64, Vec<u8>)>;
 
-fn tail_page_shadow() -> &'static Mutex<HashMap<u64, Vec<u8>>> {
+static TAIL_PAGE_SHADOW: OnceLock<Mutex<TailPageShadow>> = OnceLock::new();
+
+fn tail_page_shadow() -> &'static Mutex<TailPageShadow> {
     TAIL_PAGE_SHADOW.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Whether the title page is byte-identical to the last translated page. The
-/// comparison is done outside the shadow lock so an unchanged page costs one
-/// copy and one compare per submit, not a lock hold across every cell.
-fn tail_page_unchanged(previous: Option<&[u8]>, current: &[u8]) -> bool {
-    previous.is_some_and(|old| old == current)
+/// Whether the title page is byte-identical to the last translated page *and*
+/// no descriptor map changed since. A new SRV record can change the plan for an
+/// unchanged cell, so the generation is part of the key. The comparison is done
+/// outside the shadow lock so an unchanged page costs one copy and one compare
+/// per submit, not a lock hold across every cell.
+fn tail_page_unchanged(previous: Option<&(u64, Vec<u8>)>, current: &[u8], generation: u64) -> bool {
+    previous.is_some_and(|(old_generation, old)| *old_generation == generation && old == current)
 }
 
 /// Translate the cells of the tail page that holds a bound table: a V# becomes
@@ -7128,12 +7139,14 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
     crate::hle::cpu_profile::note_tail_page_seen();
     let copy_start = Instant::now();
     if !desc_readable(page as usize, len) {
+        crate::hle::cpu_profile::note_tail_skip_unreadable();
         return;
     }
     let mut bytes = vec![0u8; len];
     // SAFETY: the title page was checked readable.
     unsafe { std::ptr::copy_nonoverlapping(page as *const u8, bytes.as_mut_ptr(), len) };
     crate::hle::cpu_profile::note_tail_copy(micros(copy_start.elapsed()));
+    let generation = DESC_GENERATION.load(Ordering::Relaxed);
     let lock_start = Instant::now();
     let previous = {
         let shadow = tail_page_shadow()
@@ -7143,10 +7156,11 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
     };
     crate::hle::cpu_profile::note_tail_lock_wait(micros(lock_start.elapsed()));
     let cmp_start = Instant::now();
-    let unchanged = tail_page_unchanged(previous.as_deref(), &bytes);
+    let unchanged = tail_page_unchanged(previous.as_ref(), &bytes, generation);
     crate::hle::cpu_profile::note_tail_cmp(micros(cmp_start.elapsed()));
     if unchanged {
         crate::hle::cpu_profile::note_tail_page_skipped();
+        crate::hle::cpu_profile::note_tail_skip_unchanged();
         return;
     }
     let cells = tail_page_cells(len as u64, stride);
@@ -7169,8 +7183,9 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
         }
         if previous
             .as_ref()
-            .is_some_and(|old| old[at..at + 32] == bytes[at..at + 32])
+            .is_some_and(|(_, old)| old[at..at + 32] == bytes[at..at + 32])
         {
+            crate::hle::cpu_profile::note_tail_skip_cell_unchanged();
             continue;
         }
         let cell_byte = page.saturating_sub(record.start) + cell * stride;
@@ -7209,7 +7224,7 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
         if shadow.len() >= TAIL_PAGE_SHADOW_CAP && !shadow.contains_key(&page) {
             shadow.clear();
         }
-        shadow.insert(page, bytes);
+        shadow.insert(page, (generation, bytes));
     }
     crate::hle::cpu_profile::note_tail_lock_wait(micros(lock_start.elapsed()));
     if translated > 0 {
@@ -7240,11 +7255,13 @@ fn write_tail_cell(
     // DESC_WRITE_LOCK's rank, so it runs before the lock.
     let decode_start = Instant::now();
     let plan = translate_console_cell(&words, kind);
+    note_tail_plan(plan);
     crate::hle::cpu_profile::note_tail_decode(micros(decode_start.elapsed()));
     // Commit and check the cell before taking DESC_WRITE_LOCK: the commit may
     // take the title-map read guard, and the lock order is title-map (10)
     // before DESC (20). Nothing under DESC may queue behind a title-map writer.
     if !desc_readable(host_cell as usize, 32) {
+        crate::hle::cpu_profile::note_tail_skip_unreadable();
         return plan;
     }
     let lock_start = Instant::now();
@@ -7259,11 +7276,27 @@ fn micros(elapsed: std::time::Duration) -> u64 {
     u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
+fn note_tail_plan(plan: HostCellPlan) {
+    match plan {
+        HostCellPlan::Copy(_) => crate::hle::cpu_profile::note_tail_plan_copy(),
+        HostCellPlan::SrvRecord(_) => crate::hle::cpu_profile::note_tail_plan_srv_record(),
+        HostCellPlan::Image(..) => crate::hle::cpu_profile::note_tail_plan_image(),
+        HostCellPlan::XboxImage(..) => crate::hle::cpu_profile::note_tail_plan_xbox(),
+        HostCellPlan::Buffer(_) => crate::hle::cpu_profile::note_tail_plan_buffer(),
+        HostCellPlan::Null => crate::hle::cpu_profile::note_tail_plan_null(),
+    }
+}
+
 fn write_tail_cell_locked(host_cell: u64, plan: HostCellPlan, kind: CellKind, in_table: bool) {
     let device = desc_host_device() as *mut c_void;
     // `write_tail_cell` committed and checked the cell before the lock; the
     // locked section must not take the title-map guard.
-    if device.is_null() || !desc_host_readable(host_cell as usize, 32) {
+    if device.is_null() {
+        crate::hle::cpu_profile::note_tail_skip_no_device();
+        return;
+    }
+    if !desc_host_readable(host_cell as usize, 32) {
+        crate::hle::cpu_profile::note_tail_skip_unreadable();
         return;
     }
     let create_start = Instant::now();
@@ -7273,11 +7306,14 @@ fn write_tail_cell_locked(host_cell: u64, plan: HostCellPlan, kind: CellKind, in
     // neighbour data on the page, not a table entry: leave the host cell alone
     // (the startup fill or the last real view) and skip the null write.
     if wrote {
+        crate::hle::cpu_profile::note_tail_apply_ok();
         crate::hle::cpu_profile::note_tail_srv();
         note_tail_cell_state(host_cell, TailCell::Other);
         return;
     }
+    crate::hle::cpu_profile::note_tail_apply_fail();
     if !in_table {
+        crate::hle::cpu_profile::note_tail_skip_not_in_table();
         return;
     }
     match kind {
@@ -8388,9 +8424,15 @@ fn image_dxgi(image: &crate::hle::rdna_desc::ImageDesc) -> Option<u32> {
 }
 
 /// Create the host SRV for a decoded title image descriptor at `dst`. The
-/// resource is found by its base address; the host view uses the resource's
-/// own host format (the console format may have a stand-in).
-fn create_decoded_image_view(dst: u64, image: &crate::hle::rdna_desc::ImageDesc) -> bool {
+/// resource its base resolved to is passed in (resolved before
+/// `DESC_WRITE_LOCK`, so this path never takes the page-table lock under it);
+/// the host view uses the resource's own host format (the console format may
+/// have a stand-in).
+fn create_decoded_image_view(
+    dst: u64,
+    image: &crate::hle::rdna_desc::ImageDesc,
+    resolved: ResolvedResource,
+) -> bool {
     let device = desc_host_device();
     if device == 0 || !desc_readable(dst as usize, 32) {
         return false;
@@ -8398,10 +8440,8 @@ fn create_decoded_image_view(dst: u64, image: &crate::hle::rdna_desc::ImageDesc)
     let Some(_dxgi) = image_dxgi(image) else {
         return false;
     };
-    let Some((resource, offset, _gpu, _size)) = resource_containing_gpu(image.base) else {
-        return false;
-    };
-    if offset != 0 {
+    let resource = resolved.pointer;
+    if resource.is_null() || resolved.offset != 0 {
         return false;
     }
     // SAFETY: the registry holds live resource wrappers.
@@ -9203,6 +9243,16 @@ fn srv_desc_for_resource(desc: &ResourceDesc) -> Option<ShaderResourceViewDesc> 
     })
 }
 
+/// The resource a descriptor's GPU base resolved to, with the byte offset into
+/// it and the host size. Resolved before `DESC_WRITE_LOCK` so the create never
+/// takes the page-table lock under it.
+#[derive(Clone, Copy, Debug)]
+struct ResolvedResource {
+    pointer: *mut ResourceObject,
+    offset: u64,
+    size: u64,
+}
+
 /// What a console descriptor cell names, before the host write.
 #[derive(Clone, Copy, Debug)]
 enum HostCellPlan {
@@ -9210,10 +9260,10 @@ enum HostCellPlan {
     Copy(HostDescriptor),
     /// The title's own SRV create registered these bytes and the resource.
     SrvRecord(SrvRecord),
-    /// A GFX10 image descriptor (T#).
-    Image(crate::hle::rdna_desc::ImageDesc),
-    /// An Xbox image descriptor (T#).
-    XboxImage(crate::hle::rdna_desc::ImageDesc),
+    /// A GFX10 image descriptor (T#) and the resource its base resolved to.
+    Image(crate::hle::rdna_desc::ImageDesc, ResolvedResource),
+    /// An Xbox image descriptor (T#) and the resource its base resolved to.
+    XboxImage(crate::hle::rdna_desc::ImageDesc, ResolvedResource),
     /// A buffer descriptor (V#).
     Buffer(crate::hle::rdna_desc::BufferDesc),
     /// Nothing matched.
@@ -9225,8 +9275,8 @@ impl HostCellPlan {
         match self {
             Self::Copy(_) => "copy",
             Self::SrvRecord(_) => "srv-record",
-            Self::Image(_) => "image",
-            Self::XboxImage(_) => "xbox-image",
+            Self::Image(..) => "image",
+            Self::XboxImage(..) => "xbox-image",
             Self::Buffer(_) => "buffer",
             Self::Null => "null",
         }
@@ -9280,24 +9330,55 @@ fn translate_console_cell(console: &[u32], kind_hint: CellKind) -> HostCellPlan 
     {
         return HostCellPlan::Copy(entry);
     }
-    let record = srv_descriptors()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&words)
-        .copied();
-    if let Some(record) = record {
-        return HostCellPlan::SrvRecord(record);
-    }
-    if let Some(image) = crate::hle::rdna_desc::decode_image(words) {
-        return HostCellPlan::Image(image);
-    }
-    if let Some(image) = crate::hle::rdna_desc::decode_xbox_image(words) {
-        return HostCellPlan::XboxImage(image);
+    // The cell's GPU base is the authority: resolve it to the resource that
+    // owns the address *now*. A stale SRV record must not win over a current
+    // placement; the record is only the fallback when nothing resolves.
+    let record = || {
+        srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&words)
+            .copied()
+    };
+    let image = crate::hle::rdna_desc::decode_image(words)
+        .map(|image| (image, true))
+        .or_else(|| crate::hle::rdna_desc::decode_xbox_image(words).map(|image| (image, false)));
+    if let Some((image, gfx10)) = image {
+        if let Some((pointer, offset, _gpu, size)) = resource_for_console_gpu(image.base) {
+            crate::hle::cpu_profile::note_desc_gpu_resolved();
+            let resolved = ResolvedResource {
+                pointer,
+                offset,
+                size,
+            };
+            return if gfx10 {
+                HostCellPlan::Image(image, resolved)
+            } else {
+                HostCellPlan::XboxImage(image, resolved)
+            };
+        }
+        crate::hle::cpu_profile::note_desc_gpu_unresolved();
+        if let Some(record) = record() {
+            return HostCellPlan::SrvRecord(record);
+        }
+        return HostCellPlan::Null;
     }
     if let Some(buffer) =
         crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]])
     {
+        let want = u64::from(buffer_bytes(&buffer).max(1));
+        if resource_covering_gpu(buffer.base, want).is_some() {
+            crate::hle::cpu_profile::note_desc_gpu_resolved();
+            return HostCellPlan::Buffer(buffer);
+        }
+        crate::hle::cpu_profile::note_desc_gpu_unresolved();
+        if let Some(record) = record() {
+            return HostCellPlan::SrvRecord(record);
+        }
         return HostCellPlan::Buffer(buffer);
+    }
+    if let Some(record) = record() {
+        return HostCellPlan::SrvRecord(record);
     }
     HostCellPlan::Null
 }
@@ -9365,8 +9446,8 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
     match plan {
         HostCellPlan::Copy(entry) => copy_host_descriptor(dst, entry, kind),
         HostCellPlan::SrvRecord(record) => create_srv_record_view(dst, &record),
-        HostCellPlan::Image(image) | HostCellPlan::XboxImage(image) => {
-            create_decoded_image_view(dst, &image)
+        HostCellPlan::Image(image, resolved) | HostCellPlan::XboxImage(image, resolved) => {
+            create_decoded_image_view(dst, &image, resolved)
         }
         HostCellPlan::Buffer(buffer) => match kind {
             CellKind::Cbv => create_decoded_cbv_view(dst, &buffer),
@@ -9413,13 +9494,18 @@ fn translate_mirrored_cell(console: &[u32], dst: u64, kind: CellKind, offset: u6
             }
             wrote
         }
-        HostCellPlan::Image(image) | HostCellPlan::XboxImage(image) => {
+        HostCellPlan::Image(image, resolved) | HostCellPlan::XboxImage(image, resolved) => {
             crate::hle::cpu_profile::note_desc_decode_image();
-            let located = resource_containing_gpu(image.base)
-                .map(|(_, offset, gpu, size)| (gpu, offset, size));
             log_decoded_descriptor(format_args!(
-                "kind=image base={:#x} {}x{} fmt={} type={} gpu_resource={located:?}",
-                image.base, image.width, image.height, image.format, image.image_type
+                "kind=image base={:#x} {}x{} fmt={} type={} resource={:p} offset={:#x} size={:#x}",
+                image.base,
+                image.width,
+                image.height,
+                image.format,
+                image.image_type,
+                resolved.pointer,
+                resolved.offset,
+                resolved.size
             ));
             let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
             if !wrote {
@@ -9476,6 +9562,50 @@ mod desc_translate_tests {
             .unwrap_or_else(|error| error.into_inner())
             .clear();
         guard
+    }
+
+    const FAKE_HOST: usize = 0x1234;
+
+    fn fake_texture(gpu: u64, title: u64) -> *mut super::ResourceObject {
+        let resource = Box::new(super::ResourceObject {
+            vtable: std::ptr::null(),
+            bits: 0,
+            refs: std::sync::atomic::AtomicU32::new(1),
+            desc: ResourceDesc {
+                dimension: 3,
+                width: 3840,
+                height: 2160,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 28,
+                sample_count: 1,
+                ..ResourceDesc::default()
+            },
+            host: FAKE_HOST as *mut std::ffi::c_void,
+            device: std::ptr::null_mut(),
+            title_address: title,
+            gpu_address: gpu,
+            host_bytes: 0x1fe_0000,
+            loader_owned: false,
+            page_key: 0,
+        });
+        super::resource_width_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(FAKE_HOST, 0x1fe_0000);
+        let pointer = Box::into_raw(resource);
+        super::register_resource(pointer);
+        pointer
+    }
+
+    fn drop_fake_texture(pointer: *mut super::ResourceObject) {
+        super::unregister_resource(pointer);
+        super::resource_width_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&FAKE_HOST);
+        // SAFETY: the pointer came from `fake_texture`'s Box.
+        unsafe { drop(Box::from_raw(pointer)) };
     }
 
     #[test]
@@ -9548,10 +9678,26 @@ mod desc_translate_tests {
             0,
         ];
         let mut dst = [0x5au32; 8];
-        // Without the record the tail must still reach the Xbox decode.
+        // Without the record the tail must still reach the Xbox decode, which
+        // resolves to the resource currently at the descriptor's GPU base.
+        let fake = fake_texture(0x2_f6a0_0000, 0x10_6212_0000);
+        let xbox_before =
+            crate::hle::cpu_profile::TAIL_PLAN_XBOX.load(std::sync::atomic::Ordering::Relaxed);
+        let skip_before =
+            crate::hle::cpu_profile::TAIL_SKIP_UNCHANGED.load(std::sync::atomic::Ordering::Relaxed);
         let plan = super::write_tail_cell(dst.as_mut_ptr() as u64, words, true, true);
+        assert_eq!(
+            crate::hle::cpu_profile::TAIL_PLAN_XBOX.load(std::sync::atomic::Ordering::Relaxed),
+            xbox_before + 1,
+            "the tail entry point must count the plan it applied"
+        );
+        assert_eq!(
+            crate::hle::cpu_profile::TAIL_SKIP_UNCHANGED.load(std::sync::atomic::Ordering::Relaxed),
+            skip_before,
+            "a first-sight cell is not an unchanged-page skip"
+        );
         match plan {
-            super::HostCellPlan::XboxImage(image) => {
+            super::HostCellPlan::XboxImage(image, _) => {
                 assert_eq!(image.base, 0x2_f6a0_0000);
                 assert_eq!(image.width, 3840);
                 assert_eq!(image.height, 2160);
@@ -9559,6 +9705,7 @@ mod desc_translate_tests {
             }
             other => panic!("expected an Xbox image plan, got {other:?}"),
         }
+        drop_fake_texture(fake);
         // With the title's own SRV record the record wins, even under a CBV
         // hint: the create is the ground truth, not the root range.
         super::srv_descriptors()
@@ -9581,11 +9728,110 @@ mod desc_translate_tests {
                     },
                 },
             );
+        let srv_before = crate::hle::cpu_profile::TAIL_PLAN_SRV_RECORD
+            .load(std::sync::atomic::Ordering::Relaxed);
         let plan = super::write_tail_cell(dst.as_mut_ptr() as u64, words, true, true);
+        assert_eq!(
+            crate::hle::cpu_profile::TAIL_PLAN_SRV_RECORD
+                .load(std::sync::atomic::Ordering::Relaxed),
+            srv_before + 1,
+            "the tail entry point must count the SRV-record plan"
+        );
         match plan {
             super::HostCellPlan::SrvRecord(record) => assert_eq!(record.host, 0x1000),
             other => panic!("expected an SRV-record plan, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_current_gpu_va_wins_over_a_stale_srv_record() {
+        let _guard = setup();
+        let words = [
+            0xf6a0_0000u32,
+            0x0000_0002,
+            0x0007_0020,
+            0x3008_0b1a,
+            0x1542_0eff,
+            0x0000_086f,
+            0x0300_0000,
+            0,
+        ];
+        let desc = ResourceDesc {
+            dimension: 3,
+            width: 3840,
+            height: 2160,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            ..ResourceDesc::default()
+        };
+        // The stale record for the old offscreen.
+        super::srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                words,
+                super::SrvRecord {
+                    host: 0x1000,
+                    title: 0xd5cd_7000,
+                    desc,
+                },
+            );
+        // Nothing covers the descriptor base: the record is the fallback.
+        match super::translate_console_cell(&words, CellKind::Srv) {
+            super::HostCellPlan::SrvRecord(record) => assert_eq!(record.host, 0x1000),
+            other => panic!("expected the SRV-record fallback, got {other:?}"),
+        }
+        // A current resource at the descriptor's GPU base wins.
+        let pointer = fake_texture(0x2_f6a0_0000, 0x10_6212_0000);
+        match super::translate_console_cell(&words, CellKind::Srv) {
+            super::HostCellPlan::XboxImage(image, resolved) => {
+                assert_eq!(image.base, 0x2_f6a0_0000);
+                assert_eq!(image.width, 3840);
+                assert_eq!(image.height, 2160);
+                assert_eq!(image.dxgi, Some(28));
+                assert_eq!(resolved.pointer, pointer);
+                assert_eq!(resolved.offset, 0);
+            }
+            other => panic!("expected the current GPU-VA decode, got {other:?}"),
+        }
+        drop_fake_texture(pointer);
+    }
+
+    #[test]
+    fn releasing_a_resource_drops_its_srv_record() {
+        let _guard = setup();
+        let words = [
+            0xf6a0_0000u32,
+            0x0000_0002,
+            0x0007_0020,
+            0x3008_0b1a,
+            0x1542_0eff,
+            0x0000_086f,
+            0x0300_0000,
+            0,
+        ];
+        super::srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                words,
+                super::SrvRecord {
+                    host: 0x1000,
+                    title: 0xd5cd_7000,
+                    desc: ResourceDesc::default(),
+                },
+            );
+        super::null_cells_naming(0x1000);
+        assert!(
+            super::srv_descriptors()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&words)
+                .is_none(),
+            "a released resource must not leave its SRV record resolvable"
+        );
     }
 
     #[test]
@@ -22817,23 +23063,27 @@ fn maybe_composite_probe(
                 record.desc.format,
                 record.desc.dimension
             ),
-            HostCellPlan::Image(image) => format!(
-                "T# base={:#x} {}x{} fmt={} type={} {}",
+            HostCellPlan::Image(image, resolved) => format!(
+                "T# base={:#x} {}x{} fmt={} type={} resource={:p} offset={:#x} size={:#x}",
                 image.base,
                 image.width,
                 image.height,
                 image.format,
                 image.image_type,
-                located(image.base).unwrap_or_else(|| "unresolved".to_owned())
+                resolved.pointer,
+                resolved.offset,
+                resolved.size
             ),
-            HostCellPlan::XboxImage(image) => format!(
-                "xbox-T# base={:#x} {}x{} dxgi={:?} type={} {}",
+            HostCellPlan::XboxImage(image, resolved) => format!(
+                "xbox-T# base={:#x} {}x{} dxgi={:?} type={} resource={:p} offset={:#x} size={:#x}",
                 image.base,
                 image.width,
                 image.height,
                 image.dxgi,
                 image.image_type,
-                located(image.base).unwrap_or_else(|| "unresolved".to_owned())
+                resolved.pointer,
+                resolved.offset,
+                resolved.size
             ),
             HostCellPlan::Buffer(buffer) => format!(
                 "V# base={:#x} stride={} records={} fmt={} {}",
@@ -31229,6 +31479,12 @@ fn supersede_loader_resources(address: u64, keep: *mut ResourceObject) {
     // Drop the pooled wrappers' page references before taking the queue: a
     // page release pushes onto the same queue.
     for &pointer in &victims {
+        // The old resource is replaced now: drop its SRV records and null the
+        // cells naming it before it is unregistered.
+        let host = unsafe { (*pointer).host as usize };
+        if host != 0 {
+            null_cells_naming(host);
+        }
         unregister_resource(pointer);
         if unsafe { (*pointer).page_key } != 0 {
             detach_pooled_wrapper(pointer);
@@ -31241,7 +31497,13 @@ fn supersede_loader_resources(address: u64, keep: *mut ResourceObject) {
         // SAFETY: the wrapper is live and now unregistered.
         let (host, bytes, page_key) =
             unsafe { ((*pointer).host, (*pointer).host_bytes, (*pointer).page_key) };
-        if page_key != 0 || host.is_null() {
+        if host.is_null() {
+            continue;
+        }
+        // The old resource is replaced now: drop its SRV records and null the
+        // cells naming it before a later bind can resolve the stale record.
+        null_cells_naming(host as usize);
+        if page_key != 0 {
             continue;
         }
         // SAFETY: clear the host pointer so nothing can release it twice. The
@@ -32097,6 +32359,12 @@ pub(crate) fn title_pages_replaced(start: u64, end: u64) {
     // Drop the pooled wrappers' page references before taking the queue: a
     // page release pushes onto the same queue.
     for &pointer in &victims {
+        // The old resource is replaced now: drop its SRV records and null the
+        // cells naming it before it is unregistered.
+        let host = unsafe { (*pointer).host as usize };
+        if host != 0 {
+            null_cells_naming(host);
+        }
         unregister_resource(pointer);
         if unsafe { (*pointer).page_key } != 0 {
             detach_pooled_wrapper(pointer);
@@ -32464,6 +32732,57 @@ fn resource_containing_gpu(address: u64) -> Option<(*mut ResourceObject, u64, u6
 /// `[address, address + size)`. A V# that names a 1 KiB constant buffer inside
 /// a 64 KiB page must resolve the page, not a 512-byte view placed at the same
 /// address: a shorter resource cannot express the CBV.
+/// Resolve a descriptor's GPU base to the resource that owns the address now.
+/// A host GPU VA resolves directly; a title VA is accepted; a console GPU VA
+/// aliases a title page's backing, so the page table names the resource. When
+/// several resources share the backing, the latest placement (highest title
+/// address) wins, so a re-placed target is not answered by the old resource.
+fn resource_for_console_gpu(address: u64) -> Option<(*mut ResourceObject, u64, u64, u64)> {
+    if address == 0 {
+        return None;
+    }
+    if let Some(found) = resource_containing_gpu(address) {
+        return Some(found);
+    }
+    if let Some(found) = resource_containing(address) {
+        return Some(found);
+    }
+    let (backing, offset) = crate::hle::xmem::query_backing(address)?;
+    let registry = resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut best: Option<(*mut ResourceObject, u64, u64, u64)> = None;
+    let mut best_title = 0;
+    for &entry in registry.iter() {
+        let pointer = entry as *mut ResourceObject;
+        if pointer.is_null() {
+            continue;
+        }
+        // SAFETY: the registry holds live resource objects.
+        let object = unsafe { &*pointer };
+        if object.title_address == 0 || object.title_address < best_title {
+            continue;
+        }
+        let Some((resource_backing, resource_offset)) =
+            crate::hle::xmem::query_backing(object.title_address)
+        else {
+            continue;
+        };
+        if resource_backing != backing || offset < resource_offset {
+            continue;
+        }
+        let within = address & (riptide_mem::PAGE_SIZE - 1);
+        let resource_bytes = (offset - resource_offset) + within;
+        let size = checked_resource_width(object.host, object.host_bytes);
+        if size == 0 || resource_bytes >= size {
+            continue;
+        }
+        best = Some((pointer, resource_bytes, object.gpu_address, size));
+        best_title = object.title_address;
+    }
+    best
+}
+
 fn resource_covering_gpu(address: u64, size: u64) -> Option<(*mut ResourceObject, u64, u64, u64)> {
     let registry = resource_registry()
         .lock()
