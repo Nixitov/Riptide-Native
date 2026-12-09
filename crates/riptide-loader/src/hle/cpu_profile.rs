@@ -55,6 +55,11 @@ pub(crate) struct Counts {
     pub(crate) zero_view_null: u64,
     pub(crate) vram_usage: u64,
     pub(crate) vram_budget: u64,
+    /// Host resources placed on a custom L0 (system-memory) heap. A total:
+    /// the window carries it unchanged, like `vram_usage`.
+    pub(crate) l0_resources: u64,
+    /// Bytes of those placements, the same total.
+    pub(crate) l0_bytes: u64,
     pub(crate) desc_translate_hit: u64,
     pub(crate) desc_translate_miss: u64,
     pub(crate) desc_decode_image: u64,
@@ -123,6 +128,8 @@ impl Counts {
         zero_view_null: 0,
         vram_usage: 0,
         vram_budget: 0,
+        l0_resources: 0,
+        l0_bytes: 0,
         desc_translate_hit: 0,
         desc_translate_miss: 0,
         desc_decode_image: 0,
@@ -191,6 +198,8 @@ impl Counts {
             zero_view_null: self.zero_view_null.saturating_sub(earlier.zero_view_null),
             vram_usage: self.vram_usage,
             vram_budget: self.vram_budget,
+            l0_resources: self.l0_resources,
+            l0_bytes: self.l0_bytes,
             desc_translate_hit: self
                 .desc_translate_hit
                 .saturating_sub(earlier.desc_translate_hit),
@@ -312,6 +321,11 @@ counter!(
     VRAM_BUDGET,
     "Local video-memory budget reported by IDXGIAdapter3."
 );
+counter!(
+    L0_RESOURCES,
+    "Host resources placed on a custom L0 (system-memory) heap."
+);
+counter!(L0_BYTES, "Bytes of those custom L0 placements.");
 counter!(
     DESC_TRANSLATE_HIT,
     "Mirrored table cells replaced by a creation-time host descriptor."
@@ -586,6 +600,13 @@ pub(crate) fn note_vram(usage: u64, budget: u64) {
     VRAM_BUDGET.store(budget, Ordering::Relaxed);
 }
 
+/// A host resource went to a custom L0 (system-memory) heap instead of local
+/// video memory. Cumulative, like `RESOURCE_BYTES`.
+pub(crate) fn note_l0_alloc(bytes: u64) {
+    L0_RESOURCES.fetch_add(1, Ordering::Relaxed);
+    L0_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
 /// One mirrored table cell replaced by the host descriptor that its console
 /// bytes produced at view creation.
 pub(crate) fn note_desc_translate_hit() {
@@ -786,6 +807,8 @@ pub(crate) fn snapshot() -> Counts {
         zero_view_null: ZERO_VIEW_NULL.load(Ordering::Relaxed),
         vram_usage: VRAM_USAGE.load(Ordering::Relaxed),
         vram_budget: VRAM_BUDGET.load(Ordering::Relaxed),
+        l0_resources: L0_RESOURCES.load(Ordering::Relaxed),
+        l0_bytes: L0_BYTES.load(Ordering::Relaxed),
         desc_translate_hit: DESC_TRANSLATE_HIT.load(Ordering::Relaxed),
         desc_translate_miss: DESC_TRANSLATE_MISS.load(Ordering::Relaxed),
         desc_decode_image: DESC_DECODE_IMAGE.load(Ordering::Relaxed),
@@ -852,7 +875,7 @@ pub(crate) fn note_xmem(ns: u64) {
 /// The one `CPU-PROFILE` line, integers only, microseconds from nanoseconds.
 pub(crate) fn render(frame: u64, window: Counts) -> String {
     format!(
-        "CPU-PROFILE frame={frame} report_us={} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} vram_usage={} vram_budget={} desc_translate_hit={} desc_translate_miss={} desc_decode_image={} desc_decode_buffer={} desc_decode_no_resource={} desc_decode_reject={} desc_cell_refresh={} retire_cells_nulled={} heap_index_max={} tail_sync_us={} tail_sync_cells={} tail_dirty_pages={} tail_cbv={} tail_cbv_direct={} tail_cbv_copied={} tail_srv={} tail_null={} tail_unaligned={} tail_copy_us={} tail_cmp_us={} tail_lock_wait_us={} tail_create_us={} tail_decode_us={} tail_mirror_us={} tail_probe_us={} tail_pages_seen={} tail_pages_skipped={} tail_cells_changed={} tail_null_skipped={} tail_sync_calls={} submits={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
+        "CPU-PROFILE frame={frame} report_us={} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} vram_usage={} vram_budget={} l0_resources={} l0_bytes={} desc_translate_hit={} desc_translate_miss={} desc_decode_image={} desc_decode_buffer={} desc_decode_no_resource={} desc_decode_reject={} desc_cell_refresh={} retire_cells_nulled={} heap_index_max={} tail_sync_us={} tail_sync_cells={} tail_dirty_pages={} tail_cbv={} tail_cbv_direct={} tail_cbv_copied={} tail_srv={} tail_null={} tail_unaligned={} tail_copy_us={} tail_cmp_us={} tail_lock_wait_us={} tail_create_us={} tail_decode_us={} tail_mirror_us={} tail_probe_us={} tail_pages_seen={} tail_pages_skipped={} tail_cells_changed={} tail_null_skipped={} tail_sync_calls={} submits={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
         REPORT_NS.load(Ordering::Relaxed) / 1_000,
         window.vq_calls,
         window.vq_ns / 1_000,
@@ -876,6 +899,8 @@ pub(crate) fn render(frame: u64, window: Counts) -> String {
         window.zero_view_null,
         window.vram_usage,
         window.vram_budget,
+        window.l0_resources,
+        window.l0_bytes,
         window.desc_translate_hit,
         window.desc_translate_miss,
         window.desc_decode_image,
@@ -973,6 +998,8 @@ mod tests {
             zero_view_null: 0,
             vram_usage: 0,
             vram_budget: 0,
+            l0_resources: 0,
+            l0_bytes: 0,
             desc_translate_hit: 0,
             desc_translate_miss: 0,
             desc_decode_image: 0,
@@ -1037,6 +1064,19 @@ mod tests {
     }
 
     #[test]
+    fn a_window_carries_the_l0_totals_forward() {
+        let mut earlier = counts(100, 1_000);
+        earlier.l0_resources = 40;
+        earlier.l0_bytes = 3_000;
+        let mut now = counts(175, 4_000);
+        now.l0_resources = 42;
+        now.l0_bytes = 3_500;
+        let window = now.window(earlier);
+        assert_eq!(window.l0_resources, 42);
+        assert_eq!(window.l0_bytes, 3_500);
+    }
+
+    #[test]
     fn the_profile_line_names_every_counter_in_microseconds() {
         let window = Counts {
             vq_calls: 12_345,
@@ -1061,6 +1101,8 @@ mod tests {
             zero_view_null: 23,
             vram_usage: 7_000_000_000,
             vram_budget: 12_000_000_000,
+            l0_resources: 42,
+            l0_bytes: 3_500_000_000,
             desc_translate_hit: 5,
             desc_translate_miss: 7,
             desc_decode_image: 2,
@@ -1104,7 +1146,7 @@ mod tests {
         };
         assert_eq!(
             render(120, window),
-            "CPU-PROFILE frame=120 report_us=0 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 vram_usage=7000000000 vram_budget=12000000000 desc_translate_hit=5 desc_translate_miss=7 desc_decode_image=2 desc_decode_buffer=3 desc_decode_no_resource=4 desc_decode_reject=6 desc_cell_refresh=9 retire_cells_nulled=1 heap_index_max=995235 tail_sync_us=7 tail_sync_cells=12 tail_dirty_pages=1 tail_cbv=2 tail_cbv_direct=24 tail_cbv_copied=25 tail_srv=3 tail_null=4 tail_unaligned=5 tail_copy_us=11 tail_cmp_us=12 tail_lock_wait_us=13 tail_create_us=14 tail_decode_us=15 tail_mirror_us=22 tail_probe_us=23 tail_pages_seen=16 tail_pages_skipped=17 tail_cells_changed=18 tail_null_skipped=19 tail_sync_calls=20 submits=21 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
+            "CPU-PROFILE frame=120 report_us=0 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 vram_usage=7000000000 vram_budget=12000000000 l0_resources=42 l0_bytes=3500000000 desc_translate_hit=5 desc_translate_miss=7 desc_decode_image=2 desc_decode_buffer=3 desc_decode_no_resource=4 desc_decode_reject=6 desc_cell_refresh=9 retire_cells_nulled=1 heap_index_max=995235 tail_sync_us=7 tail_sync_cells=12 tail_dirty_pages=1 tail_cbv=2 tail_cbv_direct=24 tail_cbv_copied=25 tail_srv=3 tail_null=4 tail_unaligned=5 tail_copy_us=11 tail_cmp_us=12 tail_lock_wait_us=13 tail_create_us=14 tail_decode_us=15 tail_mirror_us=22 tail_probe_us=23 tail_pages_seen=16 tail_pages_skipped=17 tail_cells_changed=18 tail_null_skipped=19 tail_sync_calls=20 submits=21 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
         );
     }
 
@@ -1112,7 +1154,7 @@ mod tests {
     fn a_render_of_zero_counters_still_names_the_frame() {
         assert_eq!(
             render(60, Counts::ZERO),
-            "CPU-PROFILE frame=60 report_us=0 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 vram_usage=0 vram_budget=0 desc_translate_hit=0 desc_translate_miss=0 desc_decode_image=0 desc_decode_buffer=0 desc_decode_no_resource=0 desc_decode_reject=0 desc_cell_refresh=0 retire_cells_nulled=0 heap_index_max=0 tail_sync_us=0 tail_sync_cells=0 tail_dirty_pages=0 tail_cbv=0 tail_cbv_direct=0 tail_cbv_copied=0 tail_srv=0 tail_null=0 tail_unaligned=0 tail_copy_us=0 tail_cmp_us=0 tail_lock_wait_us=0 tail_create_us=0 tail_decode_us=0 tail_mirror_us=0 tail_probe_us=0 tail_pages_seen=0 tail_pages_skipped=0 tail_cells_changed=0 tail_null_skipped=0 tail_sync_calls=0 submits=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
+            "CPU-PROFILE frame=60 report_us=0 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 vram_usage=0 vram_budget=0 l0_resources=0 l0_bytes=0 desc_translate_hit=0 desc_translate_miss=0 desc_decode_image=0 desc_decode_buffer=0 desc_decode_no_resource=0 desc_decode_reject=0 desc_cell_refresh=0 retire_cells_nulled=0 heap_index_max=0 tail_sync_us=0 tail_sync_cells=0 tail_dirty_pages=0 tail_cbv=0 tail_cbv_direct=0 tail_cbv_copied=0 tail_srv=0 tail_null=0 tail_unaligned=0 tail_copy_us=0 tail_cmp_us=0 tail_lock_wait_us=0 tail_create_us=0 tail_decode_us=0 tail_mirror_us=0 tail_probe_us=0 tail_pages_seen=0 tail_pages_skipped=0 tail_cells_changed=0 tail_null_skipped=0 tail_sync_calls=0 submits=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
         );
     }
 }

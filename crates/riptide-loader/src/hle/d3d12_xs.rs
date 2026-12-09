@@ -577,6 +577,7 @@ struct DxgiVideoMemoryInfo {
 const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
 const VRAM_RECHECK_BYTES: u64 = 256 * 1024 * 1024;
 const VRAM_DEFAULT_MARGIN_MB: u64 = 1536;
+const VRAM_OVERFLOW_DEFAULT_MB: u64 = 3072;
 
 static VRAM_ADAPTER3: OnceLock<usize> = OnceLock::new();
 static VRAM_USAGE: AtomicU64 = AtomicU64::new(0);
@@ -2092,7 +2093,32 @@ extern "system" fn create_committed_resource(
     let properties = unsafe { *heap };
     let requested = unsafe { *desc };
     let host_desc = host_resource_desc(&requested);
-    vram_guard_request(device.host, vram_request_bytes(&requested), "committed");
+    let request = vram_request_bytes(&requested);
+    // A read-only default-heap resource moves to the custom L0 heap when it
+    // would cross the overflow margin. A custom heap may only start COMMON,
+    // which is also the only state a committed default-heap resource may
+    // start in; any other initial state keeps the local heap.
+    let placement = if properties.heap_type == D3D12_HEAP_TYPE_DEFAULT && initial_state == 0 {
+        placement_for(request, host_desc.flags)
+    } else {
+        HostPlacement::Default
+    };
+    // `None` forwards the title's own heap description, pointer and all.
+    let l0_heap = match placement {
+        HostPlacement::Default => {
+            vram_guard_request(device.host, request, "committed");
+            None
+        }
+        // System memory: the request never reaches the local budget the guard
+        // protects, so it is not checked against it.
+        HostPlacement::SystemL0 => {
+            note_l0_placement(request, &requested);
+            Some(system_l0_heap())
+        }
+    };
+    let host_heap_type = l0_heap
+        .as_ref()
+        .map_or(properties.heap_type, |h| h.heap_type);
     let create = unsafe {
         host_method::<HostCreateCommittedResource>(
             device.host,
@@ -2101,12 +2127,12 @@ extern "system" fn create_committed_resource(
     };
     let mut host_resource: *mut c_void = std::ptr::null_mut();
     probe_device_removed(device.host, "Device.CreateCommittedResource.before");
-    // SAFETY: a live host device; the title's heap, description, state, clear
-    // value and IID.
+    // SAFETY: a live host device; the heap (the title's or the custom L0 one),
+    // description, state, clear value and IID.
     let hr = unsafe {
         create(
             device.host,
-            heap,
+            l0_heap.as_ref().map_or(heap, std::ptr::from_ref),
             heap_flags,
             &host_desc,
             initial_state,
@@ -2128,8 +2154,7 @@ extern "system" fn create_committed_resource(
     );
     probe_device_removed(device.host, "Device.CreateCommittedResource");
     eprintln!(
-        "D3D12-RESOURCE CreateCommittedResource heap_type={} heap_flags={heap_flags:#x} state={initial_state:#x} dim={} width={} height={} format={} flags={:#x} host={host_resource:p} hr={hr:#x} from={}",
-        properties.heap_type,
+        "D3D12-RESOURCE CreateCommittedResource heap_type={host_heap_type} heap_flags={heap_flags:#x} state={initial_state:#x} dim={} width={} height={} format={} flags={:#x} host={host_resource:p} hr={hr:#x} from={}",
         requested.dimension,
         requested.width,
         requested.height,
@@ -14747,9 +14772,148 @@ fn vram_allows(usage: u64, budget: u64, request: u64, margin: u64) -> bool {
     usage.saturating_add(request) <= budget.saturating_sub(margin)
 }
 
+/// `D3D12_RESOURCE_FLAG_*` bits that make a host resource writable on the GPU:
+/// render target, depth/stencil, unordered access, simultaneous access. A
+/// resource with none of them is read-only and may live in system memory.
+const HOST_WRITABLE_FLAGS: u32 = 0x1 | 0x2 | 0x4 | 0x20;
+
+/// Where the host resource for a title resource is created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostPlacement {
+    /// `D3D12_HEAP_TYPE_DEFAULT`: local video memory (L1).
+    Default,
+    /// `D3D12_HEAP_TYPE_CUSTOM`, `WRITE_BACK` CPU pages, `MEMORY_POOL_L0`:
+    /// system memory, which the local video-memory budget never counts.
+    SystemL0,
+}
+
+/// A read-only resource moves to system memory once local usage plus the
+/// request would cross the budget less the overflow margin. A writable
+/// resource, an unknown budget (0) and a zero margin keep the local heap.
+fn host_placement(
+    host_flags: u32,
+    usage: u64,
+    budget: u64,
+    request: u64,
+    overflow_margin: u64,
+) -> HostPlacement {
+    if host_flags & HOST_WRITABLE_FLAGS != 0 || overflow_margin == 0 || budget == 0 {
+        return HostPlacement::Default;
+    }
+    if usage.saturating_add(request) > budget.saturating_sub(overflow_margin) {
+        HostPlacement::SystemL0
+    } else {
+        HostPlacement::Default
+    }
+}
+
 #[cfg(test)]
 mod vram_guard_tests {
-    use super::vram_allows;
+    use super::{HostPlacement, host_placement, vram_allows};
+
+    const GB: u64 = 1024 * 1024 * 1024;
+    const OVERFLOW: u64 = 3 * 1024 * 1024 * 1024;
+
+    #[test]
+    fn a_read_only_resource_that_crosses_the_overflow_margin_moves_to_system_memory() {
+        assert_eq!(
+            host_placement(0, 10 * GB, 12 * GB, 11 * 1024 * 1024, OVERFLOW),
+            HostPlacement::SystemL0
+        );
+    }
+
+    #[test]
+    fn a_read_only_resource_under_the_overflow_margin_stays_in_local_memory() {
+        assert_eq!(
+            host_placement(0, 2 * GB, 12 * GB, 11 * 1024 * 1024, OVERFLOW),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn the_request_is_measured_against_the_margin_not_just_the_usage() {
+        // Usage alone sits 4 MiB under the threshold; the 8 MiB request crosses it.
+        assert_eq!(
+            host_placement(
+                0,
+                9 * GB - 4 * 1024 * 1024,
+                12 * GB,
+                8 * 1024 * 1024,
+                OVERFLOW
+            ),
+            HostPlacement::SystemL0
+        );
+    }
+
+    #[test]
+    fn a_request_ending_exactly_on_the_threshold_stays_in_local_memory() {
+        assert_eq!(
+            host_placement(
+                0,
+                9 * GB - 8 * 1024 * 1024,
+                12 * GB,
+                8 * 1024 * 1024,
+                OVERFLOW
+            ),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn a_render_target_never_moves_to_system_memory() {
+        assert_eq!(
+            host_placement(0x1, 11 * GB, 12 * GB, 1024 * 1024, OVERFLOW),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn a_depth_target_never_moves_to_system_memory() {
+        assert_eq!(
+            host_placement(0x2, 11 * GB, 12 * GB, 1024 * 1024, OVERFLOW),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn an_unordered_access_resource_never_moves_to_system_memory() {
+        assert_eq!(
+            host_placement(0x4, 11 * GB, 12 * GB, 1024 * 1024, OVERFLOW),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn a_simultaneous_access_resource_never_moves_to_system_memory() {
+        assert_eq!(
+            host_placement(0x20, 11 * GB, 12 * GB, 1024 * 1024, OVERFLOW),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn deny_shader_resource_and_cross_adapter_read_flags_still_move() {
+        assert_eq!(
+            host_placement(0x8 | 0x10, 11 * GB, 12 * GB, 1024 * 1024, OVERFLOW),
+            HostPlacement::SystemL0
+        );
+    }
+
+    #[test]
+    fn an_unknown_budget_keeps_the_local_heap() {
+        assert_eq!(
+            host_placement(0, 0, 0, 11 * GB, OVERFLOW),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn a_zero_overflow_margin_disables_system_memory_placement() {
+        assert_eq!(
+            host_placement(0, 11 * GB, 12 * GB, 1024 * 1024, 0),
+            HostPlacement::Default
+        );
+    }
 
     #[test]
     fn a_request_that_fits_under_the_margin_is_allowed() {
@@ -14920,6 +15084,72 @@ fn vram_margin_bytes() -> u64 {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(VRAM_DEFAULT_MARGIN_MB)
         .saturating_mul(1024 * 1024)
+}
+
+/// The headroom a read-only resource keeps before it leaves local memory.
+/// `RIPTIDE_VRAM_OVERFLOW_MB=0` disables system-memory placement.
+fn vram_overflow_margin_bytes() -> u64 {
+    std::env::var("RIPTIDE_VRAM_OVERFLOW_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(VRAM_OVERFLOW_DEFAULT_MB)
+        .saturating_mul(1024 * 1024)
+}
+
+/// The custom heap the title's own `GetCustomHeapProperties` describes:
+/// CPU-visible `WRITE_BACK` pages in `MEMORY_POOL_L0`, one node. A resource on
+/// it is a full GPU resource — every barrier state the copy and shader paths
+/// use stays legal — but its bytes are system memory, not local video memory.
+fn system_l0_heap() -> HeapProperties {
+    HeapProperties {
+        heap_type: D3D12_HEAP_TYPE_CUSTOM,
+        cpu_page_property: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+        memory_pool_preference: 0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    }
+}
+
+/// The placement decision against the last measured local usage and budget.
+/// A missing measurement is taken first, so the first large resource of a
+/// stream is not placed blind.
+fn placement_for(request: u64, host_flags: u32) -> HostPlacement {
+    let overflow = vram_overflow_margin_bytes();
+    if overflow == 0 || host_flags & HOST_WRITABLE_FLAGS != 0 {
+        return HostPlacement::Default;
+    }
+    if VRAM_BUDGET.load(Ordering::Relaxed) == 0
+        && let Some((usage, budget)) = query_vram()
+    {
+        note_vram(usage, budget);
+    }
+    host_placement(
+        host_flags,
+        VRAM_USAGE.load(Ordering::Relaxed),
+        VRAM_BUDGET.load(Ordering::Relaxed),
+        request,
+        overflow,
+    )
+}
+
+/// Count the placement, and name the first sixteen in the log.
+fn note_l0_placement(bytes: u64, desc: &ResourceDesc) {
+    crate::hle::cpu_profile::note_l0_alloc(bytes);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 {
+        eprintln!(
+            "D3D12-RESOURCE l0 n={n} dim={} {}x{}x{} fmt={} flags={:#x} bytes={bytes} usage={} budget={}",
+            desc.dimension,
+            desc.width,
+            desc.height,
+            desc.depth_or_array_size,
+            desc.format,
+            desc.flags,
+            VRAM_USAGE.load(Ordering::Relaxed),
+            VRAM_BUDGET.load(Ordering::Relaxed)
+        );
+    }
 }
 
 /// The adapter the device runs on, from the LUID match. The pointer is kept
@@ -30655,7 +30885,7 @@ fn page_backing_acquire(
         0xffff_ffff,
         std::ptr::null(),
     );
-    let Some((host, gpu, bytes, _alignment)) = created else {
+    let Some((host, gpu, bytes, _alignment, _heap_type)) = created else {
         // The reference is dropped with the failed acquire.
         page_backing_release(host_device, page_key);
         return None;
@@ -30872,7 +31102,7 @@ fn page_materialize(resource: *mut ResourceObject, reason: &'static str) -> bool
         return false;
     }
     // SAFETY: a live device.
-    let Some((host, gpu, bytes, _alignment)) =
+    let Some((host, gpu, bytes, _alignment, _heap_type)) =
         create_host_backing(unsafe { &*device }, &desc, 0xffff_ffff, std::ptr::null())
     else {
         log_page_pool_fallback("materialize-failed", address, &desc);
@@ -33340,7 +33570,7 @@ fn create_gpu_local_resource(
             Err(reason) => log_page_pool_fallback(reason, address, requested),
         }
     }
-    let Some((host_resource, gpu_address, info_size, info_alignment)) =
+    let Some((host_resource, gpu_address, info_size, info_alignment, heap_type)) =
         create_host_backing(device, requested, layout, clear)
     else {
         return refuse_backing(address, requested, "host refused the resource backing");
@@ -33367,8 +33597,7 @@ fn create_gpu_local_resource(
     let created = RESOURCES_GPU_LOCAL.fetch_add(1, Ordering::Relaxed) + 1;
     RESOURCE_BYTES.fetch_add(info_size, Ordering::Relaxed);
     eprintln!(
-        "D3D12-RESOURCE backing va={address:#x} class={class_label} kind=gpu-local heap_type={} host={host_resource:p} gpu={gpu_address:#x} size={:#x} align={:#x} watch={watched} watch_bytes={watch_len} created_total={created} refused={} bytes={} debug_copies={} from={}",
-        D3D12_HEAP_TYPE_DEFAULT,
+        "D3D12-RESOURCE backing va={address:#x} class={class_label} kind=gpu-local heap_type={heap_type} host={host_resource:p} gpu={gpu_address:#x} size={:#x} align={:#x} watch={watched} watch_bytes={watch_len} created_total={created} refused={} bytes={} debug_copies={} from={}",
         info_size,
         info_alignment,
         RESOURCES_REFUSED.load(Ordering::Relaxed),
@@ -33389,15 +33618,19 @@ fn create_gpu_local_resource(
     )
 }
 
-/// Create one private committed GPU-local default-heap resource for a
-/// description and return `(host, gpu, bytes, alignment)`. The backing every
-/// non-pooled placement and each console page get; no wrapper, no counters.
+/// Create one private committed resource for a description and return
+/// `(host, gpu, bytes, alignment, heap_type)`. The backing every non-pooled
+/// placement and each console page get; no wrapper, no counters.
+///
+/// `heap_type` is `D3D12_HEAP_TYPE_DEFAULT` (local video memory) or
+/// `D3D12_HEAP_TYPE_CUSTOM` (the system-memory L0 heap a read-only resource
+/// moves to once local usage would cross the overflow margin).
 fn create_host_backing(
     device: &DeviceObject,
     requested: &ResourceDesc,
     layout: u32,
     clear: *const c_void,
-) -> Option<(*mut c_void, u64, u64, u64)> {
+) -> Option<(*mut c_void, u64, u64, u64, u32)> {
     if device.host.is_null() {
         return None;
     }
@@ -33427,13 +33660,24 @@ fn create_host_backing(
         );
         return None;
     }
-    vram_guard_request(device.host, info.size, "committed");
-    let properties = HeapProperties {
-        heap_type: D3D12_HEAP_TYPE_DEFAULT,
-        cpu_page_property: 0,
-        memory_pool_preference: 0,
-        creation_node_mask: 1,
-        visible_node_mask: 1,
+    let placement = placement_for(info.size, host_desc.flags);
+    let properties = match placement {
+        HostPlacement::Default => {
+            vram_guard_request(device.host, info.size, "committed");
+            HeapProperties {
+                heap_type: D3D12_HEAP_TYPE_DEFAULT,
+                cpu_page_property: 0,
+                memory_pool_preference: 0,
+                creation_node_mask: 1,
+                visible_node_mask: 1,
+            }
+        }
+        // An L0 page is system memory: its bytes never reach the local budget
+        // the guard protects, so the request is not checked against it.
+        HostPlacement::SystemL0 => {
+            note_l0_placement(info.size, requested);
+            system_l0_heap()
+        }
     };
     let create = unsafe {
         host_method::<HostCreateCommittedResource>(
@@ -33460,9 +33704,9 @@ fn create_host_backing(
     );
     let mut host_resource: *mut c_void = std::ptr::null_mut();
     probe_device_removed(device.host, "Device.CreateCommittedResource.before");
-    // SAFETY: the host device, a default heap description, the console
-    // description and the clear value (converted or omitted for the depth
-    // stand-in).
+    // SAFETY: the host device, a committed heap description (local or the
+    // custom L0 heap), the console description and the clear value (converted
+    // or omitted for the depth stand-in).
     let hr = unsafe {
         create(
             device.host,
@@ -33511,7 +33755,13 @@ fn create_host_backing(
     };
     // SAFETY: a host resource.
     let gpu_address = unsafe { gpu(host_resource) };
-    Some((host_resource, gpu_address, info.size, info.alignment))
+    Some((
+        host_resource,
+        gpu_address,
+        info.size,
+        info.alignment,
+        properties.heap_type,
+    ))
 }
 
 static COMMITTED3_FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -33559,7 +33809,31 @@ extern "system" fn create_committed_resource3(
     // SAFETY: checked non-null at the top.
     let heap_desc = unsafe { *heap };
     let host_desc = host_resource_desc(&requested);
-    vram_guard_request(device.host, vram_request_bytes(&requested), "committed3");
+    let request = vram_request_bytes(&requested);
+    // The same read-only rule as `CreateCommittedResource`: a default-heap
+    // resource that would cross the overflow margin moves to the custom L0
+    // heap, whose required initial layout is COMMON.
+    let placement = if heap_desc.heap_type == D3D12_HEAP_TYPE_DEFAULT {
+        placement_for(request, host_desc.flags)
+    } else {
+        HostPlacement::Default
+    };
+    // `None` forwards the title's own heap description, pointer and all.
+    let l0_heap = match placement {
+        HostPlacement::Default => {
+            vram_guard_request(device.host, request, "committed3");
+            None
+        }
+        // System memory: the request never reaches the local budget the guard
+        // protects, so it is not checked against it.
+        HostPlacement::SystemL0 => {
+            note_l0_placement(request, &requested);
+            Some(system_l0_heap())
+        }
+    };
+    let host_heap_type = l0_heap
+        .as_ref()
+        .map_or(heap_desc.heap_type, |h| h.heap_type);
     // The console `create_committed3` description is the 56-byte form in the
     // translator; its mip region is not read. The host form is 72 bytes.
     let desc1 = ResourceDesc1 {
@@ -33576,10 +33850,9 @@ extern "system" fn create_committed_resource3(
     // call. Device10 is used for default-heap resources; UPLOAD/READBACK heaps
     // use the legacy method, whose initial state maps their read/COPY_DEST
     // barrier layout.
-    let used_device10 =
-        qi >= 0 && !device10.is_null() && heap_desc.heap_type == D3D12_HEAP_TYPE_DEFAULT;
+    let used_device10 = qi >= 0 && !device10.is_null() && host_heap_type == D3D12_HEAP_TYPE_DEFAULT;
     let mut host_resource: *mut c_void = std::ptr::null_mut();
-    let host_layout = host_initial_layout(heap_desc.heap_type);
+    let host_layout = host_initial_layout(host_heap_type);
     probe_device_removed(device.host, "Device.CreateCommittedResource3.before");
     let hr = if used_device10 {
         let create = unsafe {
@@ -33595,7 +33868,7 @@ extern "system" fn create_committed_resource3(
         let hr = unsafe {
             create(
                 device10,
-                heap,
+                l0_heap.as_ref().map_or(heap, std::ptr::from_ref),
                 heap_flags,
                 &desc1,
                 host_layout,
@@ -33621,15 +33894,15 @@ extern "system" fn create_committed_resource3(
                 pc::device::CREATE_COMMITTED_RESOURCE,
             )
         };
-        // SAFETY: the host device, the console heap and description, COMMON, the
-        // clear value, the title IID and a local host-resource out pointer.
+        // SAFETY: the host device, the heap and description, COMMON, the clear
+        // value, the title IID and a local host-resource out pointer.
         unsafe {
             create(
                 device.host,
-                heap,
+                l0_heap.as_ref().map_or(heap, std::ptr::from_ref),
                 heap_flags,
                 &host_desc,
-                legacy_state_for_heap(heap_desc.heap_type, layout),
+                legacy_state_for_heap(host_heap_type, layout),
                 clear,
                 iid,
                 &mut host_resource,
@@ -33679,7 +33952,7 @@ extern "system" fn create_committed_resource3(
         );
     }
     eprintln!(
-        "D3D12-RESOURCE CreateCommittedResource3 device10={used_device10} heap_flags={heap_flags:#x} layout={layout:#x} castable={castable_count} dim={} width={} height={} format={} flags={:#x} host={host_resource:p} gpu={gpu_address:#x} hr={hr:#x} from={}",
+        "D3D12-RESOURCE CreateCommittedResource3 device10={used_device10} heap_type={host_heap_type} heap_flags={heap_flags:#x} layout={layout:#x} castable={castable_count} dim={} width={} height={} format={} flags={:#x} host={host_resource:p} gpu={gpu_address:#x} hr={hr:#x} from={}",
         requested.dimension,
         requested.width,
         requested.height,
