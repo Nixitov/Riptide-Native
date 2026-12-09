@@ -111,6 +111,18 @@ pub(crate) struct Counts {
     pub(crate) tail_apply_fail: u64,
     pub(crate) desc_gpu_resolved: u64,
     pub(crate) desc_gpu_unresolved: u64,
+    pub(crate) tail_plan_host: u64,
+    pub(crate) tail_host_copy: u64,
+    pub(crate) tail_host_copy_dead: u64,
+    pub(crate) tail_fail_null: u64,
+    pub(crate) tail_fail_copy: u64,
+    pub(crate) tail_fail_host: u64,
+    pub(crate) tail_fail_srv_record: u64,
+    pub(crate) tail_fail_image: u64,
+    pub(crate) tail_fail_buffer: u64,
+    pub(crate) tail_fail_no_resource: u64,
+    pub(crate) tail_fail_validator: u64,
+    pub(crate) tail_fail_desc: u64,
     pub(crate) tail_sync_calls: u64,
     pub(crate) submits: u64,
     pub(crate) shadow_bytes: u64,
@@ -200,6 +212,18 @@ impl Counts {
         tail_apply_fail: 0,
         desc_gpu_resolved: 0,
         desc_gpu_unresolved: 0,
+        tail_plan_host: 0,
+        tail_host_copy: 0,
+        tail_host_copy_dead: 0,
+        tail_fail_null: 0,
+        tail_fail_copy: 0,
+        tail_fail_host: 0,
+        tail_fail_srv_record: 0,
+        tail_fail_image: 0,
+        tail_fail_buffer: 0,
+        tail_fail_no_resource: 0,
+        tail_fail_validator: 0,
+        tail_fail_desc: 0,
         tail_sync_calls: 0,
         submits: 0,
         shadow_bytes: 0,
@@ -337,6 +361,28 @@ impl Counts {
             desc_gpu_unresolved: self
                 .desc_gpu_unresolved
                 .saturating_sub(earlier.desc_gpu_unresolved),
+            tail_plan_host: self.tail_plan_host.saturating_sub(earlier.tail_plan_host),
+            tail_host_copy: self.tail_host_copy.saturating_sub(earlier.tail_host_copy),
+            tail_host_copy_dead: self
+                .tail_host_copy_dead
+                .saturating_sub(earlier.tail_host_copy_dead),
+            tail_fail_null: self.tail_fail_null.saturating_sub(earlier.tail_fail_null),
+            tail_fail_copy: self.tail_fail_copy.saturating_sub(earlier.tail_fail_copy),
+            tail_fail_host: self.tail_fail_host.saturating_sub(earlier.tail_fail_host),
+            tail_fail_srv_record: self
+                .tail_fail_srv_record
+                .saturating_sub(earlier.tail_fail_srv_record),
+            tail_fail_image: self.tail_fail_image.saturating_sub(earlier.tail_fail_image),
+            tail_fail_buffer: self
+                .tail_fail_buffer
+                .saturating_sub(earlier.tail_fail_buffer),
+            tail_fail_no_resource: self
+                .tail_fail_no_resource
+                .saturating_sub(earlier.tail_fail_no_resource),
+            tail_fail_validator: self
+                .tail_fail_validator
+                .saturating_sub(earlier.tail_fail_validator),
+            tail_fail_desc: self.tail_fail_desc.saturating_sub(earlier.tail_fail_desc),
             tail_sync_calls: self.tail_sync_calls.saturating_sub(earlier.tail_sync_calls),
             submits: self.submits.saturating_sub(earlier.submits),
             shadow_bytes: self.shadow_bytes,
@@ -579,6 +625,39 @@ counter!(
 counter!(
     DESC_GPU_UNRESOLVED,
     "Decoded descriptor bases that resolved to no current resource."
+);
+counter!(
+    TAIL_PLAN_HOST,
+    "Tail cells whose plan copied recorded host descriptor bytes."
+);
+counter!(
+    TAIL_HOST_COPY,
+    "Host descriptor cells copied verbatim into the shader-visible heap."
+);
+counter!(
+    TAIL_HOST_COPY_DEAD,
+    "Host descriptor cells refused because their resource was retired."
+);
+counter!(TAIL_FAIL_NULL, "Tail plans that were null.");
+counter!(TAIL_FAIL_COPY, "Tail content-map copies that failed.");
+counter!(TAIL_FAIL_HOST, "Tail host-descriptor copies that failed.");
+counter!(
+    TAIL_FAIL_SRV_RECORD,
+    "Tail SRV-record plans whose create failed."
+);
+counter!(TAIL_FAIL_IMAGE, "Tail image plans whose create failed.");
+counter!(TAIL_FAIL_BUFFER, "Tail buffer plans whose create failed.");
+counter!(
+    TAIL_FAIL_NO_RESOURCE,
+    "Failed plans whose GPU base named no live resource."
+);
+counter!(
+    TAIL_FAIL_VALIDATOR,
+    "Failed plans the host view validator refused."
+);
+counter!(
+    TAIL_FAIL_DESC,
+    "Failed plans with no usable view description."
 );
 counter!(SHADOW_BYTES, "Bytes of mapped-shadow host buffers alive.");
 counter!(SHADOW_COUNT, "Mapped-shadow host buffers alive.");
@@ -947,6 +1026,10 @@ pub(crate) fn note_tail_plan_image() {
     TAIL_PLAN_IMAGE.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Retired: the NVIDIA image layout is now classified as host bytes
+/// (`tail_plan_host`), so no plan is created from it. Kept so the profile
+/// field and the logged history stay stable.
+#[allow(dead_code)]
 pub(crate) fn note_tail_plan_xbox() {
     TAIL_PLAN_XBOX.fetch_add(1, Ordering::Relaxed);
 }
@@ -973,6 +1056,54 @@ pub(crate) fn note_desc_gpu_resolved() {
 
 pub(crate) fn note_desc_gpu_unresolved() {
     DESC_GPU_UNRESOLVED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_plan_host() {
+    TAIL_PLAN_HOST.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_host_copy() {
+    TAIL_HOST_COPY.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_host_copy_dead() {
+    TAIL_HOST_COPY_DEAD.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_fail_null() {
+    TAIL_FAIL_NULL.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_fail_copy() {
+    TAIL_FAIL_COPY.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_fail_host() {
+    TAIL_FAIL_HOST.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_fail_srv_record() {
+    TAIL_FAIL_SRV_RECORD.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_fail_image() {
+    TAIL_FAIL_IMAGE.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_fail_buffer() {
+    TAIL_FAIL_BUFFER.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_fail_no_resource() {
+    TAIL_FAIL_NO_RESOURCE.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_fail_validator() {
+    TAIL_FAIL_VALIDATOR.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_fail_desc() {
+    TAIL_FAIL_DESC.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn note_tail_sync_call() {
@@ -1100,6 +1231,18 @@ pub(crate) fn snapshot() -> Counts {
         tail_apply_fail: TAIL_APPLY_FAIL.load(Ordering::Relaxed),
         desc_gpu_resolved: DESC_GPU_RESOLVED.load(Ordering::Relaxed),
         desc_gpu_unresolved: DESC_GPU_UNRESOLVED.load(Ordering::Relaxed),
+        tail_plan_host: TAIL_PLAN_HOST.load(Ordering::Relaxed),
+        tail_host_copy: TAIL_HOST_COPY.load(Ordering::Relaxed),
+        tail_host_copy_dead: TAIL_HOST_COPY_DEAD.load(Ordering::Relaxed),
+        tail_fail_null: TAIL_FAIL_NULL.load(Ordering::Relaxed),
+        tail_fail_copy: TAIL_FAIL_COPY.load(Ordering::Relaxed),
+        tail_fail_host: TAIL_FAIL_HOST.load(Ordering::Relaxed),
+        tail_fail_srv_record: TAIL_FAIL_SRV_RECORD.load(Ordering::Relaxed),
+        tail_fail_image: TAIL_FAIL_IMAGE.load(Ordering::Relaxed),
+        tail_fail_buffer: TAIL_FAIL_BUFFER.load(Ordering::Relaxed),
+        tail_fail_no_resource: TAIL_FAIL_NO_RESOURCE.load(Ordering::Relaxed),
+        tail_fail_validator: TAIL_FAIL_VALIDATOR.load(Ordering::Relaxed),
+        tail_fail_desc: TAIL_FAIL_DESC.load(Ordering::Relaxed),
         tail_sync_calls: TAIL_SYNC_CALLS.load(Ordering::Relaxed),
         submits: crate::hle::d3d12_xs::submits(),
         shadow_bytes: SHADOW_BYTES.load(Ordering::Relaxed),
@@ -1137,7 +1280,7 @@ pub(crate) fn note_xmem(ns: u64) {
 /// The one `CPU-PROFILE` line, integers only, microseconds from nanoseconds.
 pub(crate) fn render(frame: u64, window: Counts) -> String {
     format!(
-        "CPU-PROFILE frame={frame} report_us={} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} vram_usage={} vram_budget={} l0_attempts={} l0_resources={} l0_fallbacks={} l0_bytes={} desc_translate_hit={} desc_translate_miss={} desc_srv_record_hit={} desc_decode_image={} desc_decode_buffer={} desc_decode_no_resource={} desc_decode_reject={} desc_cell_refresh={} retire_cells_nulled={} heap_index_max={} tail_sync_us={} tail_sync_cells={} tail_dirty_pages={} tail_cbv={} tail_cbv_direct={} tail_cbv_copied={} tail_srv={} tail_null={} tail_unaligned={} tail_copy_us={} tail_cmp_us={} tail_lock_wait_us={} tail_create_us={} tail_decode_us={} tail_mirror_us={} tail_probe_us={} tail_pages_seen={} tail_pages_skipped={} tail_cells_changed={} tail_null_skipped={} tail_skip_unchanged={} tail_skip_cell_unchanged={} tail_skip_cache={} tail_skip_known={} tail_skip_unreadable={} tail_skip_not_in_table={} tail_skip_no_device={} tail_plan_copy={} tail_plan_srv_record={} tail_plan_image={} tail_plan_xbox={} tail_plan_buffer={} tail_plan_null={} tail_apply_ok={} tail_apply_fail={} desc_gpu_resolved={} desc_gpu_unresolved={} tail_sync_calls={} submits={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
+        "CPU-PROFILE frame={frame} report_us={} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} vram_usage={} vram_budget={} l0_attempts={} l0_resources={} l0_fallbacks={} l0_bytes={} desc_translate_hit={} desc_translate_miss={} desc_srv_record_hit={} desc_decode_image={} desc_decode_buffer={} desc_decode_no_resource={} desc_decode_reject={} desc_cell_refresh={} retire_cells_nulled={} heap_index_max={} tail_sync_us={} tail_sync_cells={} tail_dirty_pages={} tail_cbv={} tail_cbv_direct={} tail_cbv_copied={} tail_srv={} tail_null={} tail_unaligned={} tail_copy_us={} tail_cmp_us={} tail_lock_wait_us={} tail_create_us={} tail_decode_us={} tail_mirror_us={} tail_probe_us={} tail_pages_seen={} tail_pages_skipped={} tail_cells_changed={} tail_null_skipped={} tail_skip_unchanged={} tail_skip_cell_unchanged={} tail_skip_cache={} tail_skip_known={} tail_skip_unreadable={} tail_skip_not_in_table={} tail_skip_no_device={} tail_plan_copy={} tail_plan_srv_record={} tail_plan_image={} tail_plan_xbox={} tail_plan_buffer={} tail_plan_null={} tail_apply_ok={} tail_apply_fail={} desc_gpu_resolved={} desc_gpu_unresolved={} tail_plan_host={} tail_host_copy={} tail_host_copy_dead={} tail_fail_null={} tail_fail_copy={} tail_fail_host={} tail_fail_srv_record={} tail_fail_image={} tail_fail_buffer={} tail_fail_no_resource={} tail_fail_validator={} tail_fail_desc={} tail_sync_calls={} submits={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
         REPORT_NS.load(Ordering::Relaxed) / 1_000,
         window.vq_calls,
         window.vq_ns / 1_000,
@@ -1212,6 +1355,18 @@ pub(crate) fn render(frame: u64, window: Counts) -> String {
         window.tail_apply_fail,
         window.desc_gpu_resolved,
         window.desc_gpu_unresolved,
+        window.tail_plan_host,
+        window.tail_host_copy,
+        window.tail_host_copy_dead,
+        window.tail_fail_null,
+        window.tail_fail_copy,
+        window.tail_fail_host,
+        window.tail_fail_srv_record,
+        window.tail_fail_image,
+        window.tail_fail_buffer,
+        window.tail_fail_no_resource,
+        window.tail_fail_validator,
+        window.tail_fail_desc,
         window.tail_sync_calls,
         window.submits,
         window.shadow_bytes,
@@ -1331,6 +1486,18 @@ mod tests {
             tail_apply_fail: 0,
             desc_gpu_resolved: 0,
             desc_gpu_unresolved: 0,
+            tail_plan_host: 0,
+            tail_host_copy: 0,
+            tail_host_copy_dead: 0,
+            tail_fail_null: 0,
+            tail_fail_copy: 0,
+            tail_fail_host: 0,
+            tail_fail_srv_record: 0,
+            tail_fail_image: 0,
+            tail_fail_buffer: 0,
+            tail_fail_no_resource: 0,
+            tail_fail_validator: 0,
+            tail_fail_desc: 0,
             tail_sync_calls: 0,
             submits: 0,
             shadow_bytes: 0,
@@ -1460,6 +1627,18 @@ mod tests {
             tail_apply_fail: 0,
             desc_gpu_resolved: 0,
             desc_gpu_unresolved: 0,
+            tail_plan_host: 0,
+            tail_host_copy: 0,
+            tail_host_copy_dead: 0,
+            tail_fail_null: 0,
+            tail_fail_copy: 0,
+            tail_fail_host: 0,
+            tail_fail_srv_record: 0,
+            tail_fail_image: 0,
+            tail_fail_buffer: 0,
+            tail_fail_no_resource: 0,
+            tail_fail_validator: 0,
+            tail_fail_desc: 0,
             tail_sync_calls: 20,
             submits: 21,
             shadow_bytes: 8192,
@@ -1474,7 +1653,7 @@ mod tests {
         };
         assert_eq!(
             render(120, window),
-            "CPU-PROFILE frame=120 report_us=0 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 vram_usage=7000000000 vram_budget=12000000000 l0_attempts=50 l0_resources=42 l0_fallbacks=8 l0_bytes=3500000000 desc_translate_hit=5 desc_translate_miss=7 desc_srv_record_hit=5 desc_decode_image=2 desc_decode_buffer=3 desc_decode_no_resource=4 desc_decode_reject=6 desc_cell_refresh=9 retire_cells_nulled=1 heap_index_max=995235 tail_sync_us=7 tail_sync_cells=12 tail_dirty_pages=1 tail_cbv=2 tail_cbv_direct=24 tail_cbv_copied=25 tail_srv=3 tail_null=4 tail_unaligned=5 tail_copy_us=11 tail_cmp_us=12 tail_lock_wait_us=13 tail_create_us=14 tail_decode_us=15 tail_mirror_us=22 tail_probe_us=23 tail_pages_seen=16 tail_pages_skipped=17 tail_cells_changed=18 tail_null_skipped=19 tail_skip_unchanged=0 tail_skip_cell_unchanged=0 tail_skip_cache=0 tail_skip_known=0 tail_skip_unreadable=0 tail_skip_not_in_table=0 tail_skip_no_device=0 tail_plan_copy=0 tail_plan_srv_record=0 tail_plan_image=0 tail_plan_xbox=0 tail_plan_buffer=0 tail_plan_null=0 tail_apply_ok=0 tail_apply_fail=0 desc_gpu_resolved=0 desc_gpu_unresolved=0 tail_sync_calls=20 submits=21 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
+            "CPU-PROFILE frame=120 report_us=0 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 vram_usage=7000000000 vram_budget=12000000000 l0_attempts=50 l0_resources=42 l0_fallbacks=8 l0_bytes=3500000000 desc_translate_hit=5 desc_translate_miss=7 desc_srv_record_hit=5 desc_decode_image=2 desc_decode_buffer=3 desc_decode_no_resource=4 desc_decode_reject=6 desc_cell_refresh=9 retire_cells_nulled=1 heap_index_max=995235 tail_sync_us=7 tail_sync_cells=12 tail_dirty_pages=1 tail_cbv=2 tail_cbv_direct=24 tail_cbv_copied=25 tail_srv=3 tail_null=4 tail_unaligned=5 tail_copy_us=11 tail_cmp_us=12 tail_lock_wait_us=13 tail_create_us=14 tail_decode_us=15 tail_mirror_us=22 tail_probe_us=23 tail_pages_seen=16 tail_pages_skipped=17 tail_cells_changed=18 tail_null_skipped=19 tail_skip_unchanged=0 tail_skip_cell_unchanged=0 tail_skip_cache=0 tail_skip_known=0 tail_skip_unreadable=0 tail_skip_not_in_table=0 tail_skip_no_device=0 tail_plan_copy=0 tail_plan_srv_record=0 tail_plan_image=0 tail_plan_xbox=0 tail_plan_buffer=0 tail_plan_null=0 tail_apply_ok=0 tail_apply_fail=0 desc_gpu_resolved=0 desc_gpu_unresolved=0 tail_plan_host=0 tail_host_copy=0 tail_host_copy_dead=0 tail_fail_null=0 tail_fail_copy=0 tail_fail_host=0 tail_fail_srv_record=0 tail_fail_image=0 tail_fail_buffer=0 tail_fail_no_resource=0 tail_fail_validator=0 tail_fail_desc=0 tail_sync_calls=20 submits=21 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
         );
     }
 
@@ -1482,7 +1661,7 @@ mod tests {
     fn a_render_of_zero_counters_still_names_the_frame() {
         assert_eq!(
             render(60, Counts::ZERO),
-            "CPU-PROFILE frame=60 report_us=0 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 vram_usage=0 vram_budget=0 l0_attempts=0 l0_resources=0 l0_fallbacks=0 l0_bytes=0 desc_translate_hit=0 desc_translate_miss=0 desc_srv_record_hit=0 desc_decode_image=0 desc_decode_buffer=0 desc_decode_no_resource=0 desc_decode_reject=0 desc_cell_refresh=0 retire_cells_nulled=0 heap_index_max=0 tail_sync_us=0 tail_sync_cells=0 tail_dirty_pages=0 tail_cbv=0 tail_cbv_direct=0 tail_cbv_copied=0 tail_srv=0 tail_null=0 tail_unaligned=0 tail_copy_us=0 tail_cmp_us=0 tail_lock_wait_us=0 tail_create_us=0 tail_decode_us=0 tail_mirror_us=0 tail_probe_us=0 tail_pages_seen=0 tail_pages_skipped=0 tail_cells_changed=0 tail_null_skipped=0 tail_skip_unchanged=0 tail_skip_cell_unchanged=0 tail_skip_cache=0 tail_skip_known=0 tail_skip_unreadable=0 tail_skip_not_in_table=0 tail_skip_no_device=0 tail_plan_copy=0 tail_plan_srv_record=0 tail_plan_image=0 tail_plan_xbox=0 tail_plan_buffer=0 tail_plan_null=0 tail_apply_ok=0 tail_apply_fail=0 desc_gpu_resolved=0 desc_gpu_unresolved=0 tail_sync_calls=0 submits=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
+            "CPU-PROFILE frame=60 report_us=0 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 vram_usage=0 vram_budget=0 l0_attempts=0 l0_resources=0 l0_fallbacks=0 l0_bytes=0 desc_translate_hit=0 desc_translate_miss=0 desc_srv_record_hit=0 desc_decode_image=0 desc_decode_buffer=0 desc_decode_no_resource=0 desc_decode_reject=0 desc_cell_refresh=0 retire_cells_nulled=0 heap_index_max=0 tail_sync_us=0 tail_sync_cells=0 tail_dirty_pages=0 tail_cbv=0 tail_cbv_direct=0 tail_cbv_copied=0 tail_srv=0 tail_null=0 tail_unaligned=0 tail_copy_us=0 tail_cmp_us=0 tail_lock_wait_us=0 tail_create_us=0 tail_decode_us=0 tail_mirror_us=0 tail_probe_us=0 tail_pages_seen=0 tail_pages_skipped=0 tail_cells_changed=0 tail_null_skipped=0 tail_skip_unchanged=0 tail_skip_cell_unchanged=0 tail_skip_cache=0 tail_skip_known=0 tail_skip_unreadable=0 tail_skip_not_in_table=0 tail_skip_no_device=0 tail_plan_copy=0 tail_plan_srv_record=0 tail_plan_image=0 tail_plan_xbox=0 tail_plan_buffer=0 tail_plan_null=0 tail_apply_ok=0 tail_apply_fail=0 desc_gpu_resolved=0 desc_gpu_unresolved=0 tail_plan_host=0 tail_host_copy=0 tail_host_copy_dead=0 tail_fail_null=0 tail_fail_copy=0 tail_fail_host=0 tail_fail_srv_record=0 tail_fail_image=0 tail_fail_buffer=0 tail_fail_no_resource=0 tail_fail_validator=0 tail_fail_desc=0 tail_sync_calls=0 submits=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
         );
     }
 }
