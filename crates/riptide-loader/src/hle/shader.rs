@@ -12,6 +12,9 @@
 //! the host is proven to accept it; the pre-pass then fails named instead of
 //! handing the bitcode to the host.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use riptide_dxbc::Container;
 use riptide_shader::emit::HostShader;
 
@@ -122,7 +125,7 @@ pub fn pre_pass(bitcode: &[u8]) -> Result<(), ConsoleOnly> {
 }
 
 /// A container the loader may submit.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Prepared {
     /// No host-visible rewrite was needed; submit the original bytes.
     Unchanged,
@@ -207,6 +210,58 @@ pub fn prepare(container: &[u8]) -> Result<Prepared, PrepareError> {
 
 /// [`prepare`] with the compute pipeline state that joins the native pack key.
 pub fn prepare_with_state(
+    container: &[u8],
+    node_mask: u32,
+    flags: u32,
+) -> Result<Prepared, PrepareError> {
+    let start = std::time::Instant::now();
+    let result = prepare_with_state_cached(container, node_mask, flags);
+    let elapsed = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    crate::hle::cpu_profile::note_shader(elapsed);
+    result
+}
+
+fn prepare_with_state_cached(
+    container: &[u8],
+    node_mask: u32,
+    flags: u32,
+) -> Result<Prepared, PrepareError> {
+    // The DXIL rewrite path parses, lowers and verifies the whole container on
+    // every call; a deferred PSO's first bind otherwise pays that again for a
+    // shader already translated for another pipeline. Key on the source
+    // container's blake3 plus the pipeline state that joins the pack key.
+    let key = (*blake3::hash(container).as_bytes(), node_mask, flags);
+    if let Some(prepared) = prepared_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(prepared);
+    }
+    let result = prepare_uncached(container, node_mask, flags);
+    if let Ok(prepared) = &result {
+        let mut cache = prepared_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if cache.len() >= (1 << 12) {
+            cache.clear();
+        }
+        cache.insert(key, prepared.clone());
+    }
+    result
+}
+
+type PrepareKey = ([u8; 32], u32, u32);
+type PrepareCache = HashMap<PrepareKey, Prepared>;
+
+static PREPARED_CACHE: OnceLock<Mutex<PrepareCache>> = OnceLock::new();
+
+fn prepared_cache() -> &'static Mutex<PrepareCache> {
+    PREPARED_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prepare_uncached(
     container: &[u8],
     node_mask: u32,
     flags: u32,

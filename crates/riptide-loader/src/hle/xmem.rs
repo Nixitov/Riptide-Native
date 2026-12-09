@@ -1166,6 +1166,14 @@ pub(crate) fn lazy_commit(address: u64) -> bool {
 /// a host call that reads or writes the title range directly (a placed resource
 /// opened over the title's pages), where no CPU fault will happen first.
 pub(crate) fn ensure_committed(address: u64, bytes: u64) -> u64 {
+    let start = std::time::Instant::now();
+    let result = ensure_committed_inner(address, bytes);
+    let elapsed = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    crate::hle::cpu_profile::note_xmem(elapsed);
+    result
+}
+
+fn ensure_committed_inner(address: u64, bytes: u64) -> u64 {
     if !lazy_xmem_enabled() {
         return 0;
     }

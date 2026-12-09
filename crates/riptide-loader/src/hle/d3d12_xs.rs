@@ -17214,6 +17214,9 @@ struct FrameCounters {
     submit_wait_ns: u64,
     present_ns: u64,
     map_upload_ns: u64,
+    shader_ns: u64,
+    xmem_ns: u64,
+    stderr_ns: u64,
 }
 
 static FRAME_SPIKE: Mutex<Option<(Instant, FrameCounters)>> = Mutex::new(None);
@@ -17226,6 +17229,9 @@ fn frame_counters() -> FrameCounters {
         submit_wait_ns: SUBMIT_WAIT_NS.load(Ordering::Relaxed),
         present_ns: PRESENT_NS.load(Ordering::Relaxed),
         map_upload_ns: MAP_UPLOAD_NS.load(Ordering::Relaxed),
+        shader_ns: crate::hle::cpu_profile::SHADER_NS.load(Ordering::Relaxed),
+        xmem_ns: crate::hle::cpu_profile::XMEM_NS.load(Ordering::Relaxed),
+        stderr_ns: crate::hle::cpu_profile::STDERR_WRITE_NS.load(Ordering::Relaxed),
     }
 }
 
@@ -17240,15 +17246,29 @@ fn frame_spike_tick() {
         let ms = now.duration_since(last).as_secs_f64() * 1000.0;
         if ms > 250.0 {
             let ms_of = |ns: u64| ns as f64 / 1_000_000.0;
+            let tail_ms = current.tail_us.saturating_sub(before.tail_us) as f64 / 1000.0;
+            let pso_ms = ms_of(current.pso_ns.saturating_sub(before.pso_ns));
+            let pre_root_ms = ms_of(current.pre_root_ns.saturating_sub(before.pre_root_ns));
+            let submit_wait_ms =
+                ms_of(current.submit_wait_ns.saturating_sub(before.submit_wait_ns));
+            let present_ms = ms_of(current.present_ns.saturating_sub(before.present_ns));
+            let map_upload_ms = ms_of(current.map_upload_ns.saturating_sub(before.map_upload_ns));
+            let shader_ms = ms_of(current.shader_ns.saturating_sub(before.shader_ns));
+            let xmem_ms = ms_of(current.xmem_ns.saturating_sub(before.xmem_ns));
+            let stderr_ms = ms_of(current.stderr_ns.saturating_sub(before.stderr_ns));
+            let measured = tail_ms
+                + pso_ms
+                + pre_root_ms
+                + submit_wait_ms
+                + present_ms
+                + map_upload_ms
+                + shader_ms
+                + xmem_ms
+                + stderr_ms;
+            let other_ms = (ms - measured).max(0.0);
             eprintln!(
-                "FRAME-SPIKE frame={} ms={ms:.1} tail_ms={:.1} pso_ms={:.1} pre_root_ms={:.1} submit_wait_ms={:.1} present_ms={:.1} map_upload_ms={:.1}",
+                "FRAME-SPIKE frame={} ms={ms:.1} tail_ms={tail_ms:.1} pso_ms={pso_ms:.1} pre_root_ms={pre_root_ms:.1} submit_wait_ms={submit_wait_ms:.1} present_ms={present_ms:.1} map_upload_ms={map_upload_ms:.1} shader_ms={shader_ms:.1} xmem_ms={xmem_ms:.1} stderr_ms={stderr_ms:.1} other_ms={other_ms:.1}",
                 frame_count(),
-                current.tail_us.saturating_sub(before.tail_us) as f64 / 1000.0,
-                ms_of(current.pso_ns.saturating_sub(before.pso_ns)),
-                ms_of(current.pre_root_ns.saturating_sub(before.pre_root_ns)),
-                ms_of(current.submit_wait_ns.saturating_sub(before.submit_wait_ns)),
-                ms_of(current.present_ns.saturating_sub(before.present_ns)),
-                ms_of(current.map_upload_ns.saturating_sub(before.map_upload_ns)),
             );
         }
     }
@@ -17657,6 +17677,7 @@ extern "system" fn queue_present_x(
     vram_guard_present();
     let presents = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
     frame_spike_tick();
+    let report_start = Instant::now();
     crate::hle::cpu_profile::report(frame_count());
     if fps_enabled() {
         static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -17725,6 +17746,9 @@ extern "system" fn queue_present_x(
             }
         }
     }
+    crate::hle::cpu_profile::note_report(
+        report_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+    );
     crate::hle::census::note("Present");
     if status >= 0 {
         readback_note(format_args!(
