@@ -8121,8 +8121,10 @@ fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDe
         return false;
     }
     let want = u64::from(buffer_bytes(buffer).max(1));
-    let Some((resource, offset, _gpu, resource_size)) =
-        resource_covering_gpu(buffer.base, want).or_else(|| resource_containing_gpu(buffer.base))
+    // Only a resource that covers the whole V# range may hold the view; the
+    // containing fallback picked a 104-byte resource for an 8 KiB offset
+    // (id 31). No covering resource means no view (a null is written).
+    let Some((resource, offset, _gpu, resource_size)) = resource_covering_gpu(buffer.base, want)
     else {
         return false;
     };
@@ -8185,17 +8187,19 @@ fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc)
         return false;
     }
     let want = u64::from(buffer_bytes(buffer).max(1));
-    // Prefer a resource that covers the whole buffer; a shorter view at the
-    // same base would make the CBV's range exceed its resource (id 649).
-    let Some((resource, offset, _gpu, resource_size)) =
-        resource_covering_gpu(buffer.base, want).or_else(|| resource_containing_gpu(buffer.base))
-    else {
-        return false;
+    // A resource that covers the whole buffer bounds the upload; a merely
+    // containing one only supplies the title address (the upload copies from
+    // title memory, which may extend past a short placed view).
+    let (resource, offset, covered) = match resource_covering_gpu(buffer.base, want) {
+        Some((resource, offset, _gpu, size)) => (resource, offset, Some(size)),
+        None => match resource_containing_gpu(buffer.base) {
+            Some((resource, offset, _gpu, _size)) => (resource, offset, None),
+            None => return false,
+        },
     };
-    let available = resource_size
-        .saturating_sub(offset)
-        .min(u64::from(u32::MAX)) as u32;
-    let bytes = buffer_bytes(buffer).min(available).max(1);
+    let bytes = covered
+        .map_or(want, |size| want.min(size.saturating_sub(offset)))
+        .max(1) as u32;
     // Always copy through the constant-upload book: its GPU VA is in a
     // resource we created, so a V# base that lands inside a page view can
     // never make the CBV range exceed the resource the runtime knows
@@ -8603,6 +8607,28 @@ mod buffer_srv_tests {
     }
 
     #[test]
+    fn the_validator_rejects_an_offset_past_a_104_byte_resource() {
+        // id 31: format R10G10B10A2_UINT (25), FirstElement 2048 (0x2000),
+        // NumElements 256 against the real 104-byte host resource.
+        let desc = ShaderResourceViewDesc {
+            format: 25,
+            view_dimension: 1,
+            shader4_component_mapping: 0x1688,
+            _pad: 0,
+            data: SrvData {
+                buffer: BufferSrvDesc {
+                    first_element: 2048,
+                    num_elements: 256,
+                    structure_byte_stride: 0,
+                    flags: 0,
+                },
+            },
+        };
+        assert!(!validate_buffer_srv(&desc, 0x2000, 1024, 104));
+        assert!(validate_buffer_srv(&desc, 0x2000, 1024, 0x1_0000));
+    }
+
+    #[test]
     fn the_validator_rejects_unknown_format_and_an_over_range_cbv() {
         assert!(!validate_decoded_view(
             DecodedView::BufferSrv,
@@ -8653,6 +8679,17 @@ mod gpu_covering_tests {
     fn a_range_no_resource_covers_is_not_covered() {
         let entries = [(0x1000u64, 0x200u64)];
         assert_eq!(gpu_covering(&entries, 0x1000, 0x300), None);
+    }
+
+    #[test]
+    fn a_104_byte_view_does_not_cover_an_8_kib_offset() {
+        // id 31: FirstElement 2048 (offset 0x2000) against a 104-byte view;
+        // the 64 KiB page that holds the ring slot must win.
+        let entries = [(0x3033_c9000u64, 104u64), (0x3033_c8000, 0x1_0000)];
+        assert_eq!(
+            gpu_covering(&entries, 0x3033_cb000, 0x400),
+            Some((1, 0x3000))
+        );
     }
 }
 
@@ -29913,14 +29950,11 @@ fn resource_containing_gpu(address: u64) -> Option<(*mut ResourceObject, u64, u6
         if object.gpu_address == 0 {
             continue;
         }
-        // A buffer's console width is its bound; a texture's host allocation is
-        // the only size the wrapper keeps. The page-pool page can be larger
+        // The host resource's own byte size: the runtime validates a view
+        // against this, not the console width (a 104-byte placed view can
+        // carry a much larger console width). The page-pool page is larger
         // than the view it materialised, which is what a V# base names.
-        let size = if object.desc.dimension == 1 {
-            object.host_bytes.max(object.desc.width)
-        } else {
-            object.host_bytes
-        };
+        let size = object.host_bytes;
         if size == 0 {
             continue;
         }
@@ -29958,11 +29992,9 @@ fn resource_covering_gpu(address: u64, size: u64) -> Option<(*mut ResourceObject
         if object.gpu_address == 0 {
             continue;
         }
-        let size = if object.desc.dimension == 1 {
-            object.host_bytes.max(object.desc.width)
-        } else {
-            object.host_bytes
-        };
+        // The host resource's own byte size: the runtime validates a view
+        // against this, not the console width.
+        let size = object.host_bytes;
         if size == 0 {
             continue;
         }
