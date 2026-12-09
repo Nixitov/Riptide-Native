@@ -11234,7 +11234,11 @@ fn hang_kill_enabled(setting: Option<&str>) -> bool {
 /// A removed device reports the fence sentinel (`u64::MAX`) or a failed
 /// `GetDeviceRemovedReason`. Either is removal, not a slow submit.
 fn device_removed(completed: u64, reason: i32) -> bool {
-    completed == u64::MAX || reason != S_OK
+    // Hard rule: only GetDeviceRemovedReason on the host device decides. The
+    // u64::MAX sentinel prompts a reason read; it is not removal on its own
+    // (a fence can read MAX before a removal and the present check passes MAX).
+    let _ = completed;
+    reason != S_OK
 }
 
 /// The earliest reliable Breakpad marker: its first debug string names the
@@ -11248,8 +11252,8 @@ mod device_removed_tests {
     use super::{S_OK, device_removed, title_crash_report};
 
     #[test]
-    fn the_removed_sentinel_is_a_removal() {
-        assert!(device_removed(u64::MAX, S_OK));
+    fn the_removed_sentinel_with_a_failed_reason_is_a_removal() {
+        assert!(device_removed(u64::MAX, 0x887a_0005u32 as i32));
     }
 
     #[test]
@@ -11260,6 +11264,11 @@ mod device_removed_tests {
     #[test]
     fn a_healthy_fence_is_not_a_removal() {
         assert!(!device_removed(7, S_OK));
+    }
+
+    #[test]
+    fn a_healthy_reason_with_the_removed_sentinel_is_not_a_removal() {
+        assert!(!device_removed(u64::MAX, S_OK));
     }
 
     #[test]
@@ -11319,7 +11328,10 @@ static DEVICE_REMOVED_KILLED: AtomicBool = AtomicBool::new(false);
 /// page fault, then end the process. The 750 ms sleep lets the stderr pump
 /// push the line and the DRED output to disk before exit.
 fn kill_on_device_removed(device: *mut c_void, reason: i32, source: &'static str) {
-    if !device_removed_kill_enabled() || DEVICE_REMOVED_KILLED.swap(true, Ordering::SeqCst) {
+    if reason == S_OK || !device_removed_kill_enabled() {
+        return;
+    }
+    if DEVICE_REMOVED_KILLED.swap(true, Ordering::SeqCst) {
         return;
     }
     eprintln!(
@@ -11401,7 +11413,9 @@ fn start_device_removed_watch(device: *mut c_void) {
             if wait == WAIT_OBJECT_0 {
                 let device = device_addr as *mut c_void;
                 let reason = device_reason(device);
-                kill_on_device_removed(device, reason, "fence-watch");
+                if device_removed(u64::MAX, reason) {
+                    kill_on_device_removed(device, reason, "fence-watch");
+                }
             }
         });
     // The fence and event must outlive the watcher: the process ends when it
@@ -11488,21 +11502,18 @@ fn wait_for_submit(
     let deadline = Instant::now() + Duration::from_secs(submit_wait_secs());
     let mut completed = unsafe { get(fence) };
     // `0xffffffffffffffff` is the removed sentinel, not a value past `value`.
-    // Check it before the loop: `MAX < value` is false, so the old loop skipped
-    // the check and reported a removed device as a completed submit.
+    // The sentinel alone only prompts a reason read: removal requires the host
+    // device's GetDeviceRemovedReason to fail.
     if completed == u64::MAX {
-        dump_gpu_stall(device, completed, value, "removed");
         let reason = device_reason(device);
-        kill_on_device_removed(device, reason, "submit-wait");
-        return Err("submit wait: device removed".to_owned());
-    }
-    while completed < value {
-        if completed == u64::MAX {
+        if device_removed(completed, reason) {
             dump_gpu_stall(device, completed, value, "removed");
-            let reason = device_reason(device);
             kill_on_device_removed(device, reason, "submit-wait");
             return Err("submit wait: device removed".to_owned());
         }
+        completed = 0;
+    }
+    while completed < value {
         if Instant::now() >= deadline {
             dump_gpu_stall(device, completed, value, "timeout");
             let reason = device_reason(device);
@@ -11515,6 +11526,15 @@ fn wait_for_submit(
         }
         std::thread::sleep(Duration::from_micros(200));
         completed = unsafe { get(fence) };
+        if completed == u64::MAX {
+            let reason = device_reason(device);
+            if device_removed(completed, reason) {
+                dump_gpu_stall(device, completed, value, "removed");
+                kill_on_device_removed(device, reason, "submit-wait");
+                return Err("submit wait: device removed".to_owned());
+            }
+            completed = 0;
+        }
     }
     static WAIT_LOGGED: AtomicU64 = AtomicU64::new(0);
     let seen = WAIT_LOGGED.fetch_add(1, Ordering::Relaxed);
