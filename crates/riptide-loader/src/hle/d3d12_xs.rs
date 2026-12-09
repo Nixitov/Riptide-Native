@@ -908,6 +908,77 @@ mod heap_index_tests {
 }
 
 #[cfg(test)]
+mod tail_sync_tests {
+    use super::*;
+
+    fn bind(start: u64, offset: u64) -> TailBind {
+        TailBind {
+            record: HeapRecord {
+                start,
+                host_start: start + 0x1000,
+                host_count: 8,
+                shadow_count: 4,
+                logical_count: 8,
+                stride: 32,
+                ..HeapRecord::default()
+            },
+            offset,
+            count: 4,
+            declared: 1,
+        }
+    }
+
+    #[test]
+    fn a_bind_is_a_tail_bind_only_when_it_reaches_past_the_backed_shadow() {
+        assert!(!tail_bind_past_shadow(0, 4, 32, 4));
+        assert!(tail_bind_past_shadow(3 * 32, 2, 32, 4));
+        assert!(tail_bind_past_shadow(4 * 32, 4, 32, 4));
+    }
+
+    #[test]
+    fn the_same_bind_is_recorded_once_and_taken_once() {
+        let mut binds = TailBinds::default();
+        binds.note(bind(0x1000, 3 * 32));
+        binds.note(bind(0x1000, 3 * 32));
+        assert_eq!(binds.take().len(), 1);
+        assert!(binds.take().is_empty());
+    }
+
+    #[test]
+    fn a_different_offset_is_a_different_bind() {
+        let mut binds = TailBinds::default();
+        binds.note(bind(0x1000, 3 * 32));
+        binds.note(bind(0x1000, 5 * 32));
+        assert_eq!(binds.take().len(), 2);
+    }
+
+    #[test]
+    fn only_in_place_tail_ranges_are_re_synced() {
+        let record = HeapRecord {
+            host_count: 8,
+            shadow_count: 4,
+            stride: 32,
+            ..HeapRecord::default()
+        };
+        // Fully backed: the bind-time copy is enough.
+        assert!(!tail_bind_in_place(record, 0, 4));
+        // Past the shadow, inside the host heap, outside the window ring.
+        assert!(tail_bind_in_place(record, 4 * 32, 2));
+        // Past the host heap: a window-served bind, never written in place.
+        assert!(!tail_bind_in_place(record, 7 * 32, 2));
+    }
+
+    #[test]
+    fn the_bind_list_is_capped() {
+        let mut binds = TailBinds::default();
+        for index in 0..=TAIL_BIND_CAP {
+            binds.note(bind(0x1000 + index as u64 * 0x1000, 3 * 32));
+        }
+        assert_eq!(binds.take().len(), TAIL_BIND_CAP);
+    }
+}
+
+#[cfg(test)]
 mod view_limit_tests {
     use super::*;
 
@@ -6416,6 +6487,118 @@ fn bound_table_last_index(offset: u64, range: u64, stride: u64) -> u64 {
     offset / stride.max(1) + range.saturating_sub(1)
 }
 
+/// One tail table bind remembered until the next submit: the title may write
+/// the cells after the bind and before the GPU reads them.
+#[derive(Clone, Copy)]
+struct TailBind {
+    record: HeapRecord,
+    offset: u64,
+    count: u64,
+    declared: u64,
+}
+
+const TAIL_BIND_CAP: usize = 64;
+
+#[derive(Default)]
+struct TailBinds {
+    binds: Vec<TailBind>,
+}
+
+impl TailBinds {
+    fn note(&mut self, bind: TailBind) {
+        let key = |b: &TailBind| (b.record.start, b.record.host_start, b.offset, b.count);
+        if let Some(existing) = self.binds.iter_mut().find(|b| key(b) == key(&bind)) {
+            *existing = bind;
+            return;
+        }
+        if self.binds.len() >= TAIL_BIND_CAP {
+            self.binds.remove(0);
+        }
+        self.binds.push(bind);
+    }
+
+    fn take(&mut self) -> Vec<TailBind> {
+        std::mem::take(&mut self.binds)
+    }
+}
+
+static TAIL_BINDS: OnceLock<Mutex<TailBinds>> = OnceLock::new();
+
+fn tail_binds() -> &'static Mutex<TailBinds> {
+    TAIL_BINDS.get_or_init(|| Mutex::new(TailBinds::default()))
+}
+
+/// Whether a bound range reaches past the cells the title's shadow backs. Only
+/// that region needs the pre-submit re-sync: the backed cells were copied at
+/// the bind and the title writes them through the same shadow.
+fn tail_bind_past_shadow(offset: u64, count: u64, stride: u64, shadow_count: u64) -> bool {
+    offset / stride.max(1) + count > shadow_count
+}
+
+/// Whether a bound range is served in place from the host heap: past the
+/// backed shadow but inside the host cells and outside the window ring. A
+/// window-served table is copied at the bind, not at the submit, and an
+/// out-of-heap offset must never be written.
+fn tail_bind_in_place(record: HeapRecord, offset: u64, count: u64) -> bool {
+    let stride = u64::from(record.stride.max(1));
+    if !tail_bind_past_shadow(offset, count, stride, u64::from(record.shadow_count)) {
+        return false;
+    }
+    let end = (offset / stride).saturating_add(count);
+    if end > u64::from(record.host_count) {
+        return false;
+    }
+    table_window_reserved_start(record).is_none_or(|start| end <= start)
+}
+
+/// Re-sync the tail table cells the title may have written between the bind
+/// and this submit. The content map -> decoder -> null path is the same one the
+/// bind uses; the per-cell source cache makes an unchanged cell one compare.
+fn sync_tail_binds() {
+    let binds = tail_binds()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    if binds.is_empty() {
+        return;
+    }
+    let started = Instant::now();
+    let mut cells = 0u64;
+    for bind in binds {
+        let record = bind.record;
+        if !tail_bind_in_place(record, bind.offset, bind.count) {
+            continue;
+        }
+        let stride = u64::from(record.stride.max(1));
+        let (mirrored, skipped) =
+            mirror_table_range(record, bind.offset, bind.count, bind.declared);
+        cells += mirrored;
+        let span_cells = u64::from(record.logical_count);
+        let reserved = table_window_reserved_start(record);
+        for cell in skipped {
+            let index = bind.offset / stride + cell;
+            if index >= u64::from(record.host_count) || index >= span_cells {
+                continue;
+            }
+            if reserved.is_some_and(|start| index >= start) {
+                continue;
+            }
+            let at = record.host_start + bind.offset + cell * stride;
+            if desc_readable(at as usize, 32) {
+                // SAFETY: the host cell was checked readable; a zero cell is
+                // the null descriptor.
+                unsafe { std::ptr::write_bytes(at as *mut u8, 0, 32) };
+            }
+        }
+    }
+    let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    crate::hle::cpu_profile::note_tail_sync(us, cells);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+        eprintln!("D3D12-DESC-TAIL-SYNC cells={cells} us={us}");
+    }
+}
+
 fn mirror_bound_table(
     this: *mut ListObject,
     native: &mut crate::hle::native_bind::ListNative,
@@ -6472,6 +6655,17 @@ fn mirror_bound_table(
         );
     }
     let range = declared.clamp(4, 32);
+    if tail_bind_in_place(record, offset, range) {
+        tail_binds()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .note(TailBind {
+                record,
+                offset,
+                count: range,
+                declared,
+            });
+    }
     {
         let stride = u64::from(record.stride.max(1));
         crate::hle::cpu_profile::note_heap_index_max(bound_table_last_index(offset, range, stride));
@@ -13461,6 +13655,9 @@ fn execute_lists(
     if unsafe { (*this).kind } == 0 {
         reupload_dirty_shadows(device, host);
     }
+    // A tail table cell may have been written after the bind and before this
+    // submit; the GPU must see the title's current cell, not the bind's.
+    sync_tail_binds();
     bracket_call(device, "Queue.ExecuteCommandLists", || {
         // SAFETY: the host queue and the host lists are live; the lists are closed.
         unsafe { execute(host, count, host_lists.as_ptr()) }
