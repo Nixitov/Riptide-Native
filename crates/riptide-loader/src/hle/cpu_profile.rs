@@ -52,6 +52,7 @@ pub(crate) struct Counts {
     pub(crate) live_uploads: u64,
     pub(crate) live_bytes: u64,
     pub(crate) live_resources: u64,
+    pub(crate) zero_view_null: u64,
     pub(crate) shadow_bytes: u64,
     pub(crate) shadow_count: u64,
     pub(crate) parked_uploads: u64,
@@ -85,6 +86,7 @@ impl Counts {
         live_uploads: 0,
         live_bytes: 0,
         live_resources: 0,
+        zero_view_null: 0,
         shadow_bytes: 0,
         shadow_count: 0,
         parked_uploads: 0,
@@ -119,6 +121,7 @@ impl Counts {
             live_uploads: self.live_uploads,
             live_bytes: self.live_bytes,
             live_resources: self.live_resources,
+            zero_view_null: self.zero_view_null.saturating_sub(earlier.zero_view_null),
             shadow_bytes: self.shadow_bytes,
             shadow_count: self.shadow_count,
             parked_uploads: self.parked_uploads,
@@ -169,6 +172,10 @@ counter!(
 counter!(
     LIVE_HOST_RESOURCES,
     "Host resources our resource wrappers still hold."
+);
+counter!(
+    ZERO_VIEW_NULL,
+    "Placed views whose record named no memory and took the null path."
 );
 counter!(SHADOW_BYTES, "Bytes of mapped-shadow host buffers alive.");
 counter!(SHADOW_COUNT, "Mapped-shadow host buffers alive.");
@@ -337,6 +344,11 @@ pub(crate) fn note_host_resource_released(bytes: u64) {
     LIVE_HOST_RESOURCES.fetch_sub(1, Ordering::Relaxed);
 }
 
+/// A placed view whose record named no memory took the null descriptor path.
+pub(crate) fn note_zero_view_null() {
+    ZERO_VIEW_NULL.fetch_add(1, Ordering::Relaxed);
+}
+
 /// A mapped-shadow host buffer was allocated / dropped.
 pub(crate) fn note_shadow_alloc(bytes: u64) {
     SHADOW_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -404,6 +416,7 @@ pub(crate) fn snapshot() -> Counts {
         live_uploads: LIVE_UPLOADS.load(Ordering::Relaxed),
         live_bytes: LIVE_HOST_BYTES.load(Ordering::Relaxed),
         live_resources: LIVE_HOST_RESOURCES.load(Ordering::Relaxed),
+        zero_view_null: ZERO_VIEW_NULL.load(Ordering::Relaxed),
         shadow_bytes: SHADOW_BYTES.load(Ordering::Relaxed),
         shadow_count: SHADOW_COUNT.load(Ordering::Relaxed),
         parked_uploads: PARKED_UPLOADS.load(Ordering::Relaxed),
@@ -419,7 +432,7 @@ pub(crate) fn snapshot() -> Counts {
 /// The one `CPU-PROFILE` line, integers only, microseconds from nanoseconds.
 pub(crate) fn render(frame: u64, window: Counts) -> String {
     format!(
-        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
+        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
         window.vq_calls,
         window.vq_ns / 1_000,
         window.refresh_ns / 1_000,
@@ -439,6 +452,7 @@ pub(crate) fn render(frame: u64, window: Counts) -> String {
         window.live_uploads,
         window.live_bytes,
         window.live_resources,
+        window.zero_view_null,
         window.shadow_bytes,
         window.shadow_count,
         window.parked_uploads,
@@ -493,6 +507,7 @@ mod tests {
             live_uploads: 0,
             live_bytes: 0,
             live_resources: 0,
+            zero_view_null: 0,
             shadow_bytes: 0,
             shadow_count: 0,
             parked_uploads: 0,
@@ -547,6 +562,7 @@ mod tests {
             live_uploads: 7,
             live_bytes: 4096,
             live_resources: 2,
+            zero_view_null: 23,
             shadow_bytes: 8192,
             shadow_count: 3,
             parked_uploads: 4,
@@ -559,7 +575,7 @@ mod tests {
         };
         assert_eq!(
             render(120, window),
-            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
+            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
         );
     }
 
@@ -567,7 +583,7 @@ mod tests {
     fn a_render_of_zero_counters_still_names_the_frame() {
         assert_eq!(
             render(60, Counts::ZERO),
-            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
+            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
         );
     }
 }

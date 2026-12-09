@@ -10088,12 +10088,36 @@ extern "system" fn create_depth_stencil_view(
 static PLACED_VIEWS: AtomicU64 = AtomicU64::new(0);
 static PLACED_LOGGED: AtomicU64 = AtomicU64::new(0);
 
+/// A placed-view record whose view words 10/11 are zero names no memory at all,
+/// not a resource at address zero: the title never placed anything there. The
+/// console binds the null descriptor for the record's dimension and format; the
+/// all-zero descriptor is D3D12's null for every view type, and the root
+/// signature fixes the type the shader declares.
+fn placed_view_is_null(address: u64) -> bool {
+    address == 0
+}
+
+#[cfg(test)]
+mod placed_view_null_tests {
+    use super::placed_view_is_null;
+
+    #[test]
+    fn an_address_zero_placed_view_is_a_null_view() {
+        assert!(placed_view_is_null(0));
+    }
+
+    #[test]
+    fn a_placed_view_with_an_address_keeps_the_resource_path() {
+        assert!(!placed_view_is_null(0x0000_000b_4380_0000));
+    }
+}
+
 /// Console slots 70/71: a view of memory the title placed by description and
 /// address, without a resource object (`CreatePlacedSRVX`/`CreatePlacedUAVX`).
 /// The 14-word resource description carries the resource shape; the 16-word
 /// view description carries the standard 10-word view followed by the title
-/// address in words 10/11. The host resource is the one already created for
-/// that title address.
+/// address in words 10/11. A nonzero address names the host resource already
+/// created for it; zero is a null view (`placed_view_is_null`).
 fn create_placed_view_impl(
     this: *mut DeviceObject,
     resource_desc: *const [u32; 14],
@@ -10129,6 +10153,33 @@ fn create_placed_view_impl(
             view_words[1],
             view_words[2]
         );
+    }
+    // A record with no address names no memory at all. All-zero is the null
+    // descriptor for every D3D12 view dimension: the record's dimension (1 a
+    // buffer, 2/3/4 a 1D/2D/3D texture) and format are what the shader
+    // declared, and the root signature already fixes the type. Writing the
+    // dimension into the descriptor would make it a non-null view.
+    if placed_view_is_null(address) {
+        let Some((host_handle, record)) = view_handle(label, handle) else {
+            return E_INVALIDARG as u32 as u64;
+        };
+        note_view(label, handle, host_handle, record);
+        write_null_view(label, record, host_handle, handle);
+        crate::hle::cpu_profile::note_zero_view_null();
+        record_call(
+            label,
+            0,
+            format!("null address=0x0 handle={handle:#x} host={host_handle:#x}"),
+        );
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let total = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+        if total <= 4 || total.is_multiple_of(1024) {
+            eprintln!(
+                "D3D12-VIEW {label} zero-address null view dimension={} format={} handle={handle:#x} (the record names no memory; no resource)",
+                resource_words[0], resource_words[8]
+            );
+        }
+        return 0;
     }
     // Dump a small placed buffer's title bytes once (the 192-byte and 128-byte
     // per-draw buffers). The title VA is the source; the host backing has no
