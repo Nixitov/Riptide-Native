@@ -2099,7 +2099,7 @@ extern "system" fn create_committed_resource(
     // which is also the only state a committed default-heap resource may
     // start in; any other initial state keeps the local heap.
     let placement = if properties.heap_type == D3D12_HEAP_TYPE_DEFAULT && initial_state == 0 {
-        placement_for(request, host_desc.flags)
+        placement_for(request, &host_desc)
     } else {
         HostPlacement::Default
     };
@@ -14857,11 +14857,60 @@ fn create_retry(placement: HostPlacement, hr: i32) -> CreateRetry {
 
 #[cfg(test)]
 mod vram_guard_tests {
-    use super::{CreateRetry, HostPlacement, create_retry, host_placement, vram_allows};
+    use super::{
+        CreateRetry, HostPlacement, create_retry, host_placement, l0_shape_supported,
+        system_l0_heap, vram_allows,
+    };
 
     const GB: u64 = 1024 * 1024 * 1024;
     const OVERFLOW: u64 = 3 * 1024 * 1024 * 1024;
     const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+
+    #[test]
+    fn the_l0_heap_description_names_the_system_memory_pool() {
+        // Measured: `D3D12_MEMORY_POOL_L0` is 1. A custom heap with pool 0
+        // (`UNKNOWN`) is refused with E_INVALIDARG for every resource shape.
+        let heap = system_l0_heap();
+        assert_eq!(heap.heap_type, 4, "D3D12_HEAP_TYPE_CUSTOM");
+        assert_eq!(
+            heap.cpu_page_property, 1,
+            "D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE"
+        );
+        assert_eq!(heap.memory_pool_preference, 1, "D3D12_MEMORY_POOL_L0");
+        assert_eq!(heap.creation_node_mask, 1);
+        assert_eq!(heap.visible_node_mask, 1);
+    }
+
+    #[test]
+    fn a_row_major_buffer_may_use_system_memory() {
+        let desc = super::ResourceDesc {
+            dimension: 1,
+            layout: 1,
+            ..super::ResourceDesc::default()
+        };
+        assert!(l0_shape_supported(&desc));
+    }
+
+    #[test]
+    fn an_unknown_layout_texture_may_use_system_memory() {
+        let desc = super::ResourceDesc {
+            dimension: 3,
+            layout: 0,
+            ..super::ResourceDesc::default()
+        };
+        assert!(l0_shape_supported(&desc));
+    }
+
+    #[test]
+    fn a_row_major_texture_stays_local() {
+        // Measured: a ROW_MAJOR texture is refused on every custom heap.
+        let desc = super::ResourceDesc {
+            dimension: 3,
+            layout: 1,
+            ..super::ResourceDesc::default()
+        };
+        assert!(!l0_shape_supported(&desc));
+    }
 
     #[test]
     fn a_failed_l0_create_is_retried_on_the_local_heap() {
@@ -15185,19 +15234,35 @@ fn default_heap() -> HeapProperties {
     }
 }
 
+/// `D3D12_MEMORY_POOL_L0` (system memory). `UNKNOWN` (0) is the default for the
+/// other heap types but is refused for a custom heap, so this value is the
+/// whole difference between a working L0 heap and E_INVALIDARG on every create.
+const D3D12_MEMORY_POOL_L0: u32 = 1;
+/// `D3D12_TEXTURE_LAYOUT_UNKNOWN`: the only layout a custom heap accepts for a
+/// texture.
+const D3D12_TEXTURE_LAYOUT_UNKNOWN: u32 = 0;
+
+/// The shapes the custom L0 heap accepts, measured with
+/// `examples/heap_probe.rs` on this adapter: a buffer with any layout and a
+/// texture with an `UNKNOWN` layout succeed, a `ROW_MAJOR` texture is refused
+/// with E_INVALIDARG on every CPU page property. The loader gives every
+/// texture the unknown layout already; the check keeps a future row-major
+/// texture off a heap that cannot hold it.
+fn l0_shape_supported(desc: &ResourceDesc) -> bool {
+    desc.dimension == 1 || desc.layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+}
+
 /// The custom heap for the title's read-only resources: `MEMORY_POOL_L0`
-/// (system memory), one node, and CPU pages the host never maps. `WRITE_BACK`
-/// is rejected by this discrete adapter (E_INVALIDARG on every create, buffers
-/// included), and the loader needs no CPU view anyway: it fills these
-/// resources with GPU copies into `COPY_DEST`. A resource on the resulting
-/// heap is a full GPU resource — every barrier state the copy and shader
-/// paths use stays legal — but its bytes are system memory, not local video
-/// memory.
+/// (system memory), one node, no CPU view. The loader fills these resources
+/// with GPU copies into `COPY_DEST` and never maps them, so all three CPU page
+/// properties were measured to work; `NOT_AVAILABLE` is the one that states
+/// there is no CPU view. A resource on this heap is a full GPU resource, but
+/// its bytes are system memory, not local video memory.
 fn system_l0_heap() -> HeapProperties {
     HeapProperties {
         heap_type: D3D12_HEAP_TYPE_CUSTOM,
         cpu_page_property: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
-        memory_pool_preference: 0,
+        memory_pool_preference: D3D12_MEMORY_POOL_L0,
         creation_node_mask: 1,
         visible_node_mask: 1,
     }
@@ -15205,8 +15270,12 @@ fn system_l0_heap() -> HeapProperties {
 
 /// The placement decision against the last measured local usage and budget.
 /// A missing measurement is taken first, so the first large resource of a
-/// stream is not placed blind.
-fn placement_for(request: u64, host_flags: u32) -> HostPlacement {
+/// stream is not placed blind. A shape the custom heap refuses is local.
+fn placement_for(request: u64, host_desc: &ResourceDesc) -> HostPlacement {
+    if !l0_shape_supported(host_desc) {
+        return HostPlacement::Default;
+    }
+    let host_flags = host_desc.flags;
     let overflow = vram_overflow_margin_bytes();
     if overflow == 0 || host_flags & HOST_WRITABLE_FLAGS != 0 {
         return HostPlacement::Default;
@@ -33780,7 +33849,7 @@ fn create_host_backing(
         );
         return None;
     }
-    let placement = placement_for(info.size, host_desc.flags);
+    let placement = placement_for(info.size, &host_desc);
     // An L0 page is system memory: its bytes never reach the local budget the
     // guard protects, so the request is not checked against it.
     let mut properties = match placement {
@@ -33950,7 +34019,7 @@ extern "system" fn create_committed_resource3(
     // resource that would cross the overflow margin moves to the custom L0
     // heap, whose required initial layout is COMMON.
     let placement = if heap_desc.heap_type == D3D12_HEAP_TYPE_DEFAULT {
-        placement_for(request, host_desc.flags)
+        placement_for(request, &host_desc)
     } else {
         HostPlacement::Default
     };
