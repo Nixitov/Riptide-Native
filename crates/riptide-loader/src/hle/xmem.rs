@@ -1177,6 +1177,16 @@ fn ensure_committed_inner(address: u64, bytes: u64) -> u64 {
     if !lazy_xmem_enabled() {
         return 0;
     }
+    // A span with no page to commit needs no remap serialisation. Taking the
+    // title-map read guard here would invert the lock order: `desc_readable`
+    // runs under DESC_WRITE_LOCK, and the mirror path takes DESC_WRITE_LOCK
+    // while holding the read guard. With a writer queued (a title page map),
+    // this reader waits behind it while the writer waits for the mirror's read
+    // guard (tw-a t=55). A page that becomes uncommitted after this check is
+    // refused by the caller's read and retried on the next call.
+    if lazy_uncommitted_page(address, bytes).is_none() {
+        return 0;
+    }
     // Same serialisation as a fault: a D3D12 heap must not be committed over
     // pages another thread is remapping.
     let _title_map = lazy_title_map_read();
@@ -1338,6 +1348,32 @@ mod lazy_tests {
         );
         drop(_read);
         assert!(!crate::hle::title_map::held_read());
+    }
+
+    #[test]
+    fn a_host_span_does_not_wait_for_a_title_map_writer() {
+        // `desc_readable` runs under DESC_WRITE_LOCK, and the mirror path takes
+        // that lock while holding the title-map read guard. A commit with no
+        // page to commit must not take the read guard: with a writer queued it
+        // would wait behind it while the writer waits for the mirror's read
+        // guard (tw-a t=55: tid 17068 scatter write, tid 18148 mirror read).
+        // No other test reads the lazy switch, so this is its one-time value.
+        unsafe { std::env::set_var("RIPTIDE_LAZY_XMEM", "1") };
+        let writer = std::thread::spawn(|| {
+            let _write = crate::hle::title_map::title_map().write();
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        // 0x1000 is a committed image page: the model has no lazy page there.
+        let start = std::time::Instant::now();
+        let committed = ensure_committed(0x1000, 32);
+        let elapsed = start.elapsed();
+        writer.join().expect("the title-map writer");
+        assert_eq!(committed, 0);
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "ensure_committed waited {elapsed:?} behind the title-map writer"
+        );
     }
 
     #[test]
