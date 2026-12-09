@@ -6672,7 +6672,11 @@ fn mirror_table_range_typed(
                 .get(&host_words)
                 .map(|record| record.host);
             let retired = host_words_retired(&host_words);
-            let known_host = host_cell_known(host_words) || mapped_host.is_some();
+            // A record in `srv_descriptors` is not proof the cell already holds
+            // a host descriptor: the title can copy its own console bytes into
+            // it. Only the host-cell set is. A miss falls through to the
+            // record-backed translation below.
+            let known_host = host_cell_known(host_words);
             if retired {
                 // The resource these bytes named was released, so they are not
                 // a host descriptor any more: keep the cell null instead of
@@ -8322,6 +8326,15 @@ fn descriptor_key(words: &[u32]) -> DescKey {
     DescKey(bytes)
 }
 
+/// The key of the same descriptor truncated to the 32 bytes one heap cell
+/// holds. A view API takes a 64-byte placed-view record, while the title later
+/// memcpys only the first 32 bytes into a cell, so both keys must name it.
+fn descriptor_key_prefix(key: DescKey) -> DescKey {
+    let mut bytes = key.0;
+    bytes[32..].fill(0);
+    DescKey(bytes)
+}
+
 /// Host descriptor cells we created (any kind), keyed by their 32 bytes: a
 /// table cell whose bytes are here is already a host descriptor and must not
 /// be decoded as a console one.
@@ -8384,17 +8397,25 @@ fn note_console_descriptor(key: DescKey, host_handle: u64, kind: u32, device: us
     let mut map = desc_translations()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    let entry = HostDescriptor {
+        device,
+        kind,
+        words,
+    };
     if map.len() >= DESC_TRANSLATION_CAP && !map.contains_key(&key) {
         map.clear();
     }
-    map.insert(
-        key,
-        HostDescriptor {
-            device,
-            kind,
-            words,
-        },
-    );
+    map.insert(key, entry);
+    // A view API passes a 64-byte placed-view record; the title memcpys only
+    // the first 32 bytes into a cell. Record that prefix too, or the cell
+    // misses even though the full record is known.
+    let prefix = descriptor_key_prefix(key);
+    if prefix != key {
+        if map.len() >= DESC_TRANSLATION_CAP && !map.contains_key(&prefix) {
+            map.clear();
+        }
+        map.insert(prefix, entry);
+    }
     drop(map);
     bump_desc_generation();
 }
@@ -9191,6 +9212,114 @@ fn write_host_cell(dst: u64, entry: HostDescriptor) {
     }
 }
 
+/// The host SRV that covers a whole resource: a buffer view over its bytes, or
+/// a texture view at base mip 0 with every mip and slice.
+fn srv_desc_for_resource(desc: &ResourceDesc) -> Option<ShaderResourceViewDesc> {
+    let host = host_resource_desc(desc);
+    if host.format == 0 {
+        return None;
+    }
+    let mips = u32::from(host.mip_levels).max(1);
+    let array = u32::from(host.depth_or_array_size).max(1);
+    let (view_dimension, data) = match host.dimension {
+        1 => {
+            let element = u64::from(buffer_element_bytes(host.format)?);
+            let elements = u32::try_from(host.width / element).ok()?;
+            if elements == 0 {
+                return None;
+            }
+            (
+                1, // BUFFER
+                SrvData {
+                    buffer: BufferSrvDesc {
+                        first_element: 0,
+                        num_elements: elements,
+                        structure_byte_stride: 0,
+                        flags: 0,
+                    },
+                },
+            )
+        }
+        2 => (
+            2,
+            SrvData {
+                texture: [0, mips, 0, 0, 0, 0],
+            },
+        ), // TEXTURE1D
+        3 => (
+            if array > 1 { 5 } else { 4 }, // 2D / 2D array
+            SrvData {
+                texture: [0, mips, 0, array, 0, 0],
+            },
+        ),
+        4 => (
+            8,
+            SrvData {
+                texture: [0, mips, 0, 0, 0, 0],
+            },
+        ), // TEXTURE3D
+        _ => return None,
+    };
+    Some(ShaderResourceViewDesc {
+        format: host.format,
+        view_dimension,
+        shader4_component_mapping: 0x1688,
+        _pad: 0,
+        data,
+    })
+}
+
+/// Build the host SRV for a console cell from the title's own SRV record: the
+/// record holds the live host resource and its description, so no descriptor
+/// decode is needed. True when the view was created.
+fn translate_from_srv_record(console: &[u32], dst: u64, kind: u32) -> bool {
+    // Only the CBV/SRV/UAV heap carries an SRV; RTV/DSV heaps never do.
+    if kind != 0 {
+        return false;
+    }
+    let mut words = [0u32; 8];
+    for (slot, word) in words.iter_mut().zip(console.iter().take(8)) {
+        *slot = *word;
+    }
+    if words.iter().all(|&word| word == 0) {
+        return false;
+    }
+    let record = srv_descriptors()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&words)
+        .copied();
+    let Some(record) = record else {
+        return false;
+    };
+    let Some(resource) = resource_pointer_by_host(record.host) else {
+        return false;
+    };
+    let Some(desc) = srv_desc_for_resource(&record.desc) else {
+        return false;
+    };
+    let device = desc_host_device();
+    if device == 0 {
+        return false;
+    }
+    // SAFETY: the registry holds live resource wrappers.
+    let host_bytes = unsafe { (*resource).host_bytes.max(1) };
+    if !create_host_view_checked(
+        device as *mut c_void,
+        HostViewKind::Srv,
+        record.host as *mut c_void,
+        &desc as *const _ as *const c_void,
+        dst,
+        host_bytes,
+        "srv-record",
+    ) {
+        return false;
+    }
+    register_decoded_cell(dst, resource);
+    crate::hle::cpu_profile::note_desc_srv_record_hit();
+    true
+}
+
 /// Translate one mirrored table cell. True when a creation-time host
 /// descriptor replaced the verbatim console bytes; false keeps them and counts
 /// the miss.
@@ -9205,6 +9334,13 @@ fn translate_mirrored_cell(console: &[u32], dst: u64, kind: u32, offset: u64) ->
         }
     });
     let Some(entry) = entry else {
+        // The content map keys the record the view API received. The title's
+        // own SRV create also registered the console bytes, keyed by the host
+        // cell they produced: when the content map misses, that record still
+        // names the resource and can build the host view.
+        if translate_from_srv_record(console, dst, kind) {
+            return true;
+        }
         crate::hle::cpu_profile::note_desc_translate_miss();
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
@@ -9248,8 +9384,8 @@ fn translate_mirrored_cell(console: &[u32], dst: u64, kind: u32, offset: u64) ->
 #[cfg(test)]
 mod desc_translate_tests {
     use super::{
-        descriptor_key, note_console_descriptor, translate_mirrored_cell, translated_cell,
-        write_host_cell,
+        ResourceDesc, descriptor_key, note_console_descriptor, srv_desc_for_resource,
+        translate_mirrored_cell, translated_cell, write_host_cell,
     };
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -9263,6 +9399,10 @@ mod desc_translate_tests {
         });
         let guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
         super::desc_translations()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        super::srv_descriptors()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
@@ -9293,6 +9433,59 @@ mod desc_translate_tests {
         ));
         write_host_cell(dst.as_mut_ptr() as u64, entry);
         assert_eq!(dst, canonical);
+    }
+
+    #[test]
+    fn a_32_byte_cell_hits_the_64_byte_record() {
+        let _guard = setup();
+        // The view API takes 16 words; the title memcpys only the first 8 into
+        // a cell, so the record must also answer for that prefix.
+        let console = [
+            0x1111_1111u32,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            0x9999_9999,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+        ];
+        let canonical = [0xb1u32, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8];
+        note_console_descriptor(descriptor_key(&console), canonical.as_ptr() as u64, 0, 0);
+        let entry = translated_cell(descriptor_key(&console[..8])).expect("the 32-byte cell key");
+        assert_eq!(entry.words, canonical);
+    }
+
+    #[test]
+    fn a_record_srv_covers_the_whole_composite_texture() {
+        let desc = ResourceDesc {
+            dimension: 3,
+            width: 3840,
+            height: 2160,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            ..ResourceDesc::default()
+        };
+        let srv = srv_desc_for_resource(&desc).expect("a texture SRV");
+        assert_eq!(srv.format, 28);
+        assert_eq!(srv.view_dimension, 4, "TEXTURE2D");
+        assert_eq!(srv.shader4_component_mapping, 0x1688);
+        // SAFETY: a texture-dimension SRV's union is the texture member.
+        let texture = unsafe { srv.data.texture };
+        assert_eq!(texture[0], 0, "MostDetailedMip");
+        assert_eq!(texture[1], 1, "MipLevels");
+        assert_eq!(texture[2], 0, "FirstArraySlice");
+        assert_eq!(texture[3], 1, "ArraySize");
     }
 
     #[test]
@@ -9329,6 +9522,18 @@ fn resource_by_host(host: usize) -> Option<(u64, u64, ResourceDesc)> {
             resource.gpu_address,
             resource.desc,
         ))
+    })
+}
+
+/// The registry wrapper whose host resource is `host`.
+fn resource_pointer_by_host(host: usize) -> Option<*mut ResourceObject> {
+    let registry = resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    registry.iter().find_map(|&pointer| {
+        // SAFETY: the registry holds live resource wrappers.
+        let resource = unsafe { &*(pointer as *const ResourceObject) };
+        (resource.host as usize == host).then_some(pointer as *mut ResourceObject)
     })
 }
 
