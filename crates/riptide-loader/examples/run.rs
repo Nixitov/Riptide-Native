@@ -2824,9 +2824,6 @@ mod windows_impl {
     /// throw that follows.
     unsafe fn log_debug_string(code: i32, record: *const EXCEPTION_RECORD) {
         static SEEN: AtomicUsize = AtomicUsize::new(0);
-        if SEEN.fetch_add(1, Ordering::Relaxed) >= 256 {
-            return;
-        }
         let count = unsafe { (*record).NumberParameters } as usize;
         if count < 2 {
             return;
@@ -2842,7 +2839,10 @@ mod windows_impl {
             riptide_loader::eh::read_ansi(address, length.min(1024))
         };
         if let Some(text) = text {
-            eprintln!("DEBUG-STRING code={code:#010x} {text:?}");
+            riptide_loader::hle::d3d12_xs::note_debug_string(&text);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 256 {
+                eprintln!("DEBUG-STRING code={code:#010x} {text:?}");
+            }
         }
     }
 

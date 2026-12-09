@@ -11231,6 +11231,57 @@ fn hang_kill_enabled(setting: Option<&str>) -> bool {
     setting.is_none_or(|value| value.trim() != "0")
 }
 
+/// A removed device reports the fence sentinel (`u64::MAX`) or a failed
+/// `GetDeviceRemovedReason`. Either is removal, not a slow submit.
+fn device_removed(completed: u64, reason: i32) -> bool {
+    completed == u64::MAX || reason != S_OK
+}
+
+/// The earliest reliable Breakpad marker: its first debug string names the
+/// report before the 30 MB minidump is written.
+fn title_crash_report(text: &str) -> bool {
+    text.contains("BacktraceBreakpad:")
+}
+
+#[cfg(test)]
+mod device_removed_tests {
+    use super::{S_OK, device_removed, title_crash_report};
+
+    #[test]
+    fn the_removed_sentinel_is_a_removal() {
+        assert!(device_removed(u64::MAX, S_OK));
+    }
+
+    #[test]
+    fn a_failed_reason_is_a_removal() {
+        assert!(device_removed(7, 0x887a_0005u32 as i32));
+    }
+
+    #[test]
+    fn a_healthy_fence_is_not_a_removal() {
+        assert!(!device_removed(7, S_OK));
+    }
+
+    #[test]
+    fn the_first_breakpad_line_starts_the_report() {
+        assert!(title_crash_report(
+            "BacktraceBreakpad:c:\\code\\xbox\\breakpad\\src\\src\\common\\windows\\backtrace.cc:99:XSystemGetConsoleId(): 0\n"
+        ));
+    }
+
+    #[test]
+    fn the_http_upload_parameter_line_starts_it() {
+        assert!(title_crash_report(
+            "BacktraceBreakpad:c:\\code\\xbox\\breakpad\\src\\src\\common\\windows\\http_upload.cc:488:parameter `Build Type`\n"
+        ));
+    }
+
+    #[test]
+    fn an_ordinary_debug_string_is_not_a_report() {
+        assert!(!title_crash_report("hello from the title"));
+    }
+}
+
 /// Log, give the stderr pump time to push the log to disk, then terminate.
 fn kill_on_gpu_hang(reason: &str) {
     if !hang_kill_enabled(std::env::var("RIPTIDE_HANG_KILL").ok().as_deref()) {
@@ -11244,6 +11295,131 @@ fn kill_on_gpu_hang(reason: &str) {
     std::thread::sleep(Duration::from_millis(750));
     // SAFETY: terminating our own process; no destructor touches the removed
     // device on the way out.
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            0xDEAD,
+        )
+    };
+}
+
+/// `RIPTIDE_DEVICE_REMOVED_KILL=0` keeps the process alive after a host-device
+/// removal. Default on: a removed device's fences read `u64::MAX` and every
+/// wait returns at once, so the title otherwise keeps submitting to a dead GPU.
+fn device_removed_kill_enabled() -> bool {
+    std::env::var("RIPTIDE_DEVICE_REMOVED_KILL")
+        .ok()
+        .as_deref()
+        .is_none_or(|value| value.trim() != "0")
+}
+
+static DEVICE_REMOVED_KILLED: AtomicBool = AtomicBool::new(false);
+
+/// Print the one removal line and, under `RIPTIDE_DRED`, the breadcrumbs and
+/// page fault, then end the process. The 750 ms sleep lets the stderr pump
+/// push the line and the DRED output to disk before exit.
+fn kill_on_device_removed(device: *mut c_void, reason: i32, source: &'static str) {
+    if !device_removed_kill_enabled() || DEVICE_REMOVED_KILLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    eprintln!(
+        "DEVICE-REMOVED reason={reason:#010x} ({}) frame={} presents={} source={source} (RIPTIDE_DEVICE_REMOVED_KILL=0 keeps the process alive)",
+        device_removed_reason_name(reason),
+        frame_count(),
+        PRESENTS.load(Ordering::Relaxed)
+    );
+    dump_dred(device, reason);
+    std::thread::sleep(Duration::from_millis(750));
+    // SAFETY: terminating our own process; no destructor touches the removed
+    // device on the way out.
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            0xDEAD,
+        )
+    };
+}
+
+/// The always-on removal check: a failed `GetDeviceRemovedReason` ends the
+/// process even when no fence wait is in flight.
+fn check_device_removed(device: *mut c_void, source: &'static str) {
+    if device.is_null() {
+        return;
+    }
+    let reason = device_reason(device);
+    if device_removed(u64::MAX, reason) {
+        kill_on_device_removed(device, reason, source);
+    }
+}
+
+static DEVICE_WATCHED: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+
+/// `ID3D12Fence::SetEventOnCompletion(u64::MAX, event)` is the documented
+/// device-removal notification. A dedicated fence and a watcher thread make
+/// the detection independent of the title calling us after the removal.
+fn start_device_removed_watch(device: *mut c_void) {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    if device.is_null() || !device_removed_kill_enabled() {
+        return;
+    }
+    let watched = DEVICE_WATCHED.get_or_init(|| Mutex::new(HashSet::new()));
+    if !watched
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(device as usize)
+    {
+        return;
+    }
+    let create = unsafe { host_method::<HostCreateFence>(device, pc::device::CREATE_FENCE) };
+    let mut fence: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the host device and its own fence creator.
+    let hr = unsafe { create(device, 0, 0, &IID_ID3D12_FENCE, &mut fence) };
+    if hr < 0 || fence.is_null() {
+        return;
+    }
+    // SAFETY: a private auto-reset event with no name.
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    if event.is_null() {
+        return;
+    }
+    let set = unsafe {
+        host_method::<HostSetEventOnCompletion>(fence, pc::fence::SET_EVENT_ON_COMPLETION)
+    };
+    // SAFETY: a live host fence, the sentinel value and our event.
+    let hr = unsafe { set(fence, u64::MAX, event) };
+    if hr < 0 {
+        return;
+    }
+    let device_addr = device as usize;
+    let event_addr = event as usize;
+    let _ = std::thread::Builder::new()
+        .name("riptide-device-removed".into())
+        .spawn(move || {
+            // SAFETY: the event handle stays open for the process lifetime.
+            let wait = unsafe { WaitForSingleObject(event_addr as *mut c_void, INFINITE) };
+            if wait == WAIT_OBJECT_0 {
+                let device = device_addr as *mut c_void;
+                let reason = device_reason(device);
+                kill_on_device_removed(device, reason, "fence-watch");
+            }
+        });
+    // The fence and event must outlive the watcher: the process ends when it
+    // fires, so both live for the process lifetime on the other path.
+}
+
+static TITLE_CRASH_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// The first `BacktraceBreakpad:` debug string ends the process before the
+/// handler builds and uploads a 30 MB minidump against a dead GPU.
+pub fn note_debug_string(text: &str) {
+    if !title_crash_report(text) || TITLE_CRASH_REPORTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    eprintln!("TITLE-CRASH-REPORT text={text:?}");
+    std::thread::sleep(Duration::from_millis(750));
+    // SAFETY: terminating our own process; the crash handler has not started
+    // writing its dump yet.
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(
             windows_sys::Win32::System::Threading::GetCurrentProcess(),
@@ -11282,6 +11458,7 @@ fn wait_for_submit(
         eprintln!("D3D12-QUEUE submit wait skipped (no host device; instrument)");
         return Ok(());
     }
+    start_device_removed_watch(device);
     // SAFETY: checked non-null; the queue lives for the call.
     let mut fence = unsafe { (*this).submit_fence };
     if fence.is_null() {
@@ -11315,18 +11492,25 @@ fn wait_for_submit(
     // the check and reported a removed device as a completed submit.
     if completed == u64::MAX {
         dump_gpu_stall(device, completed, value, "removed");
-        kill_on_gpu_hang("device removed at submit");
+        let reason = device_reason(device);
+        kill_on_device_removed(device, reason, "submit-wait");
         return Err("submit wait: device removed".to_owned());
     }
     while completed < value {
         if completed == u64::MAX {
             dump_gpu_stall(device, completed, value, "removed");
-            kill_on_gpu_hang("device removed during submit wait");
+            let reason = device_reason(device);
+            kill_on_device_removed(device, reason, "submit-wait");
             return Err("submit wait: device removed".to_owned());
         }
         if Instant::now() >= deadline {
             dump_gpu_stall(device, completed, value, "timeout");
-            kill_on_gpu_hang("submit wait timed out");
+            let reason = device_reason(device);
+            if device_removed(completed, reason) {
+                kill_on_device_removed(device, reason, "submit-timeout");
+            } else {
+                kill_on_gpu_hang("submit wait timed out");
+            }
             return Err(format!("submit wait timed out at {completed} < {value}"));
         }
         std::thread::sleep(Duration::from_micros(200));
@@ -11851,6 +12035,9 @@ fn execute_lists(
             if !DUMPED.swap(true, Ordering::Relaxed) {
                 dump_gpu_stall(device, u64::MAX, 0, "removed-at-submit");
             }
+        }
+        if reason != S_OK {
+            kill_on_device_removed(device, reason, "submit");
         }
     };
     let execute =
@@ -13428,6 +13615,8 @@ extern "system" fn queue_present_x(
         return E_NOTIMPL;
     }
     probe_device_removed(device, "Queue.PresentX");
+    start_device_removed_watch(device);
+    check_device_removed(device, "present");
     fence_oracle("Queue");
     dump_present_planes(count, planes);
     let (token, resources, resource) = present_plane_prefix(count, planes);
@@ -13591,6 +13780,7 @@ extern "system" fn queue_present_x(
             }
         }
     });
+    check_device_removed(device, "present-after");
     let presents = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
     crate::hle::cpu_profile::report(frame_count());
     if fps_enabled() {

@@ -397,11 +397,43 @@ try {
         -RedirectStandardOutput (Join-Path $cacheFull 'stdout.log') `
         -RedirectStandardError (Join-Path $cacheFull 'stderr.log')
 
-    $timedOut = -not $process.WaitForExit($TimeoutSeconds * 1000)
-    if ($timedOut) {
-        try { $process.Kill() } catch { }
+    # The GPU can be reset by the driver (nvlddmkm) while the title keeps
+    # running; the in-process watcher should end it, but this is the outer
+    # guard if that path misses. Poll the System log once a second for a new
+    # nvlddmkm 153/13/14 event and kill the process tree on the first one.
+    $started = Get-Date
+    $deadline = $started.AddSeconds($TimeoutSeconds)
+    $timedOut = $false
+    $driverKill = $false
+    while (-not $process.HasExited) {
+        if ((Get-Date) -ge $deadline) {
+            $timedOut = $true
+            break
+        }
+        Start-Sleep -Milliseconds 1000
+        if ($process.HasExited) { break }
+        $gpuEvent = $null
+        try {
+            $gpuEvent = Get-WinEvent -FilterHashtable @{
+                LogName      = 'System'
+                ProviderName = 'nvlddmkm'
+                StartTime    = $started
+                Id           = @(153, 13, 14)
+            } -MaxEvents 1 -ErrorAction Stop
+        } catch {
+            $gpuEvent = $null
+        }
+        if ($null -ne $gpuEvent) {
+            Write-Output "RUNNER-KILL nvlddmkm id=$($gpuEvent.Id) pid=$($process.Id)"
+            try { & taskkill.exe /PID $process.Id /T /F | Out-Null } catch { }
+            $driverKill = $true
+            break
+        }
     }
-    Write-Output "timeout=$timedOut"
+    if (-not $process.HasExited) {
+        try { & taskkill.exe /PID $process.Id /T /F | Out-Null } catch { }
+    }
+    Write-Output "timeout=$timedOut driver-kill=$driverKill"
 
     Write-Output '--- MISSING-* and BREAKPOINT in order ---'
     Select-String -Path (Join-Path $cacheFull 'stderr.log') `
