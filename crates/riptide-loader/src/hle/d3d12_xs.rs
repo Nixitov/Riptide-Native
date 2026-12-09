@@ -6945,6 +6945,7 @@ fn write_null_cbv(device: *mut c_void, dst: u64) {
     };
     let create =
         unsafe { host_method::<HostCreateCbv>(device, pc::device::CREATE_CONSTANT_BUFFER_VIEW) };
+    // VIEW-CREATE-ALLOWED: null descriptor
     // SAFETY: a live device, one CBV description and a host descriptor cell.
     unsafe { create(device, &desc as *const _ as *const c_void, dst) };
     crate::hle::cpu_profile::note_tail_null();
@@ -6954,6 +6955,7 @@ fn write_null_srv(device: *mut c_void, dst: u64) {
     let desc = null_srv_desc();
     let create =
         unsafe { host_method::<HostCreateView>(device, pc::device::CREATE_SHADER_RESOURCE_VIEW) };
+    // VIEW-CREATE-ALLOWED: null descriptor
     // SAFETY: a live device, a null resource with a valid 2D description, and a
     // host descriptor cell.
     unsafe {
@@ -7957,22 +7959,17 @@ fn create_decoded_image_view(dst: u64, image: &crate::hle::rdna_desc::ImageDesc)
         texture[4] = 0; // PlaneSlice
     }
     texture[5] = 0; // ResourceMinLODClamp
-    let create = unsafe {
-        host_method::<HostCreateView>(
-            device as *mut c_void,
-            pc::device::CREATE_SHADER_RESOURCE_VIEW,
-        )
-    };
-    // SAFETY: a live host device, one of our resources, a view description and
-    // a CPU-visible host descriptor cell.
-    unsafe {
-        create(
-            device as *mut c_void,
-            host_resource,
-            &desc as *const _ as *const c_void,
-            dst,
-        )
-    };
+    if !create_host_view_checked(
+        device as *mut c_void,
+        HostViewKind::Srv,
+        host_resource,
+        &desc as *const _ as *const c_void,
+        dst,
+        host_bytes,
+        "decoded-image",
+    ) {
+        return false;
+    }
     register_decoded_cell(dst, resource);
     true
 }
@@ -7997,6 +7994,9 @@ fn buffer_element_bytes(format: u32) -> Option<u32> {
 enum DecodedView {
     BufferSrv,
     ImageSrv,
+    /// The checked host-view wrapper handles the CBV path; this variant stays
+    /// for the validator's unit test.
+    #[allow(dead_code)]
     Cbv,
 }
 
@@ -8074,6 +8074,148 @@ fn validate_buffer_srv(
         } else {
             offset.is_multiple_of(element)
         }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HostViewKind {
+    Srv,
+    Cbv,
+    Uav,
+}
+
+/// Validate the final host view struct against the resource the runtime will
+/// check: a buffer view's declared element range must fit the real host width.
+fn validate_host_view(kind: HostViewKind, desc: *const c_void, resource_width: u64) -> bool {
+    match kind {
+        HostViewKind::Srv => {
+            // SAFETY: the caller passes a complete SRV description.
+            let srv = unsafe { &*(desc as *const ShaderResourceViewDesc) };
+            if srv.format == 0 {
+                return false;
+            }
+            if srv.view_dimension != 1 {
+                return true; // texture bounds are clamped by the caller
+            }
+            // SAFETY: a buffer-dimension SRV's union is the buffer member.
+            let buffer = unsafe { srv.data.buffer };
+            let raw = buffer.flags & 1 != 0;
+            let element = if raw {
+                4u64
+            } else {
+                match buffer_element_bytes(srv.format) {
+                    Some(element) => u64::from(element),
+                    None => return false,
+                }
+            };
+            let start = buffer.first_element.saturating_mul(element);
+            let len = u64::from(buffer.num_elements).saturating_mul(element);
+            start
+                .checked_add(len)
+                .is_some_and(|end| end <= resource_width)
+                && if raw {
+                    start.is_multiple_of(16)
+                } else {
+                    start.is_multiple_of(element)
+                }
+        }
+        HostViewKind::Cbv => {
+            // SAFETY: the caller passes a complete CBV description.
+            let cbv = unsafe { &*(desc as *const ConstantBufferViewDesc) };
+            cbv.size_in_bytes != 0 && cbv.size_in_bytes.is_multiple_of(256)
+        }
+        HostViewKind::Uav => {
+            // SAFETY: Format @0, ViewDimension @4, union @8 (12 dwords is enough).
+            let words = unsafe { std::slice::from_raw_parts(desc as *const u32, 12) };
+            if words[0] == 0 {
+                return false;
+            }
+            if words[1] != 1 {
+                return true;
+            }
+            let first = u64::from(words[2]) | (u64::from(words[3]) << 32);
+            let count = u64::from(words[4]);
+            let Some(element) = buffer_element_bytes(words[0]).map(u64::from) else {
+                return false;
+            };
+            first
+                .checked_mul(element)
+                .and_then(|start| start.checked_add(count.saturating_mul(element)))
+                .is_some_and(|end| end <= resource_width)
+        }
+    }
+}
+
+/// The one place a host `Create*View` is called with a view built from decoded
+/// or translated data: validate the final struct against the real host
+/// resource width, write nothing on failure, and (under the debug layer) name
+/// the error the create produced.
+#[allow(clippy::too_many_arguments)]
+fn create_host_view_checked(
+    device: *mut c_void,
+    kind: HostViewKind,
+    resource: *mut c_void,
+    desc: *const c_void,
+    handle: u64,
+    resource_width: u64,
+    site: &'static str,
+) -> bool {
+    if device.is_null() || desc.is_null() || handle == 0 {
+        return false;
+    }
+    if !matches!(kind, HostViewKind::Cbv) && resource.is_null() {
+        return false;
+    }
+    if !validate_host_view(kind, desc, resource_width) {
+        // SAFETY: the caller passes at least 12 dwords of description.
+        let words = unsafe { std::slice::from_raw_parts(desc as *const u32, 12) };
+        eprintln!(
+            "VIEW-CREATE-REJECT site={site} kind={kind:?} resource={resource:p} width={resource_width} words={words:08x?}"
+        );
+        return false;
+    }
+    let before = if debug_layer_enabled() {
+        debug_layer_errors_since(device).unwrap_or(0)
+    } else {
+        0
+    };
+    match kind {
+        HostViewKind::Srv => {
+            // SAFETY: a live device, the host resource and a complete description.
+            let create = unsafe {
+                host_method::<HostCreateView>(device, pc::device::CREATE_SHADER_RESOURCE_VIEW)
+            };
+            // VIEW-CREATE-ALLOWED: checked wrapper
+            unsafe { create(device, resource, desc, handle) };
+        }
+        HostViewKind::Cbv => {
+            // SAFETY: a live device and a complete description.
+            let create = unsafe {
+                host_method::<HostCreateCbv>(device, pc::device::CREATE_CONSTANT_BUFFER_VIEW)
+            };
+            // VIEW-CREATE-ALLOWED: checked wrapper
+            unsafe { create(device, desc, handle) };
+        }
+        HostViewKind::Uav => {
+            // SAFETY: a live device, the host resource and a complete description.
+            let create = unsafe {
+                host_method::<HostCreateUav>(device, pc::device::CREATE_UNORDERED_ACCESS_VIEW)
+            };
+            // VIEW-CREATE-ALLOWED: checked wrapper
+            unsafe { create(device, resource, std::ptr::null_mut(), desc, handle) };
+        }
+    }
+    if debug_layer_enabled() {
+        let after = debug_layer_errors_since(device).unwrap_or(0);
+        if after > before {
+            // SAFETY: the caller passes at least 12 dwords of description.
+            let words = unsafe { std::slice::from_raw_parts(desc as *const u32, 12) };
+            eprintln!(
+                "VIEW-CREATE-ERROR site={site} kind={kind:?} resource={resource:p} width={resource_width} words={words:08x?}"
+            );
+            drain_info_queue(device, "view-create");
+        }
+    }
+    true
 }
 
 /// The SRV fields for a decoded V#: `(Format, Flags, FirstElement,
@@ -8158,21 +8300,17 @@ fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDe
     if !validate_buffer_srv(&desc, offset, bytes, resource_size) {
         return false;
     }
-    let create = unsafe {
-        host_method::<HostCreateView>(
-            device as *mut c_void,
-            pc::device::CREATE_SHADER_RESOURCE_VIEW,
-        )
-    };
-    // SAFETY: the validator checked format, alignment and range.
-    unsafe {
-        create(
-            device as *mut c_void,
-            host_resource,
-            &desc as *const _ as *const c_void,
-            dst,
-        )
-    };
+    if !create_host_view_checked(
+        device as *mut c_void,
+        HostViewKind::Srv,
+        host_resource,
+        &desc as *const _ as *const c_void,
+        dst,
+        resource_size,
+        "decoded-buffer",
+    ) {
+        return false;
+    }
     register_decoded_cell(dst, resource);
     true
 }
@@ -8222,30 +8360,17 @@ fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc)
         _pad: 0,
     };
     // Validate the exact struct the host will read.
-    if !validate_decoded_view(
-        DecodedView::Cbv,
-        0,
-        0,
-        desc.buffer_location,
+    if !create_host_view_checked(
+        device as *mut c_void,
+        HostViewKind::Cbv,
+        std::ptr::null_mut(),
+        &desc as *const _ as *const c_void,
+        dst,
         u64::from(desc.size_in_bytes),
-        u64::from(desc.size_in_bytes),
+        "decoded-cbv",
     ) {
         return false;
     }
-    let create = unsafe {
-        host_method::<HostCreateCbv>(
-            device as *mut c_void,
-            pc::device::CREATE_CONSTANT_BUFFER_VIEW,
-        )
-    };
-    // SAFETY: a live device, one CBV description and a host descriptor cell.
-    unsafe {
-        create(
-            device as *mut c_void,
-            &desc as *const _ as *const c_void,
-            dst,
-        )
-    };
     // SAFETY: the destination cell was checked readable for 32 bytes.
     let words = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
     note_host_cell(words);
@@ -8466,6 +8591,48 @@ fn gpu_covering(entries: &[(u64, u64)], address: u64, size: u64) -> Option<(usiz
         })
         .max_by_key(|(_, entry)| entry.0)
         .map(|(index, entry)| (index, address - entry.0))
+}
+
+#[cfg(test)]
+mod view_create_call_site_tests {
+    /// Every host Create*View that can take a decoded or translated
+    /// description must go through `create_host_view_checked`; a new direct
+    /// call is a source-scan failure. The remaining direct calls are the null
+    /// writers, the title-description path and diagnostics, each marked
+    /// `VIEW-CREATE-ALLOWED`.
+    #[test]
+    fn no_view_is_created_outside_the_checked_wrapper() {
+        let source = include_str!("d3d12_xs.rs");
+        let lines: Vec<&str> = source.lines().collect();
+        let slots = [
+            "CREATE_SHADER_RESOURCE_VIEW",
+            "CREATE_CONSTANT_BUFFER_VIEW",
+            "CREATE_UNORDERED_ACCESS_VIEW",
+        ];
+        for (index, line) in lines.iter().enumerate() {
+            if !line.contains("host_method::<HostCreate") {
+                continue;
+            }
+            let window = &lines[index..(index + 4).min(lines.len())];
+            if !window
+                .iter()
+                .any(|line| slots.iter().any(|slot| line.contains(slot)))
+            {
+                continue;
+            }
+            if window
+                .iter()
+                .any(|line| line.contains("VIEW-CREATE-ALLOWED"))
+            {
+                continue;
+            }
+            panic!(
+                "direct view creation at line {}: {}",
+                index + 1,
+                line.trim()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -11138,6 +11305,7 @@ fn verify_view_equality(view: &ViewEquality) {
     if is_uav {
         let create =
             unsafe { host_method::<HostCreateUav>(host, pc::device::CREATE_UNORDERED_ACCESS_VIEW) };
+        // VIEW-CREATE-ALLOWED: equality probe
         bracket_call(host, "verify UAV re-create", || {
             // SAFETY: the same host resource, counter, description and handle
             // the wrapper just used.
@@ -11146,6 +11314,7 @@ fn verify_view_equality(view: &ViewEquality) {
     } else {
         let create =
             unsafe { host_method::<HostCreateView>(host, pc::device::CREATE_SHADER_RESOURCE_VIEW) };
+        // VIEW-CREATE-ALLOWED: equality probe
         bracket_call(host, "verify SRV re-create", || {
             // SAFETY: as above.
             unsafe { create(host, resource, desc, host_handle) }
@@ -11363,6 +11532,7 @@ fn create_view_impl(
         desc
     };
     let create = unsafe { host_method::<HostCreateView>(device.host, host_slot) };
+    // VIEW-CREATE-ALLOWED: title description
     log_view_function(create as usize, host_slot, device.host);
     if std::env::var_os("RIPTIDE_DEVICE_REMOVED_PROBE").is_some() {
         let raw = if desc.is_null() || !desc_readable(desc as usize, 48) {
@@ -11594,6 +11764,7 @@ extern "system" fn create_constant_buffer_view(
     let create = unsafe {
         host_method::<HostCreateCbv>(device.host, pc::device::CREATE_CONSTANT_BUFFER_VIEW)
     };
+    // VIEW-CREATE-ALLOWED: title CBV
     log_view_function(create as usize, 17, device.host);
     bracket_call(device.host, "Device.CreateConstantBufferView", || {
         // SAFETY: a host device, the translated CBV description and a host
@@ -11943,6 +12114,7 @@ extern "system" fn create_unordered_access_view(
     let create = unsafe {
         host_method::<HostCreateUav>(device.host, pc::device::CREATE_UNORDERED_ACCESS_VIEW)
     };
+    // VIEW-CREATE-ALLOWED: title UAV
     log_view_function(create as usize, 19, device.host);
     bracket_call(device.host, "Device.CreateUnorderedAccessView", || {
         // SAFETY: a host device, a host resource and counter, the (stand-in)
@@ -12902,33 +13074,23 @@ fn create_placed_view_impl(
     let host_desc = host_view_words.as_ptr() as *const c_void;
     if unordered {
         draw_diag_note_uav(object.host as usize);
-        let create = unsafe {
-            host_method::<HostCreateUav>(device.host, pc::device::CREATE_UNORDERED_ACCESS_VIEW)
-        };
-        log_view_function(create as usize, 19, device.host);
-        bracket_call(device.host, "Device.CreatePlacedUAVX host", || {
-            // SAFETY: a host device, the host resource, no counter, the
-            // title's view description and a host descriptor handle.
-            unsafe {
-                create(
-                    device.host,
-                    object.host,
-                    std::ptr::null_mut(),
-                    host_desc,
-                    host_handle,
-                )
-            }
-        });
+    }
+    let kind = if unordered {
+        HostViewKind::Uav
     } else {
-        let create = unsafe {
-            host_method::<HostCreateView>(device.host, pc::device::CREATE_SHADER_RESOURCE_VIEW)
-        };
-        log_view_function(create as usize, 18, device.host);
-        bracket_call(device.host, "Device.CreatePlacedSRVX host", || {
-            // SAFETY: a host device, the host resource, the title's view
-            // description and a host descriptor handle.
-            unsafe { create(device.host, object.host, host_desc, host_handle) }
-        });
+        HostViewKind::Srv
+    };
+    if !create_host_view_checked(
+        device.host,
+        kind,
+        object.host,
+        host_desc,
+        host_handle,
+        object.host_bytes,
+        label,
+    ) {
+        write_null_view(label, record, host_handle, handle);
+        return 0;
     }
     // DIAGNOSTIC (RIPTIDE_DEVICE_REMOVED_PROBE): the first placed view after
     // which the device is gone prints everything the host was given.
@@ -26121,6 +26283,7 @@ fn fill_null_descriptors(
     };
     let create =
         unsafe { host_method::<HostCreateView>(device, pc::device::CREATE_SHADER_RESOURCE_VIEW) };
+    // VIEW-CREATE-ALLOWED: null descriptor
     let desc = null_srv_desc();
     // SAFETY: a live device; a null resource with a 2D RGBA8 description is the
     // null descriptor, and the staging cell is one CPU-writable descriptor.
@@ -28099,6 +28262,7 @@ fn record_plane_pass(
     // SAFETY: host device and list methods at their PC slots.
     let create_srv =
         unsafe { host_method::<HostCreateView>(device, pc::device::CREATE_SHADER_RESOURCE_VIEW) };
+    // VIEW-CREATE-ALLOWED: probe
     let create_dsv =
         unsafe { host_method::<HostCreateView>(device, pc::device::CREATE_DEPTH_STENCIL_VIEW) };
     let set_heaps =
