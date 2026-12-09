@@ -5940,17 +5940,42 @@ fn mirror_table_range(
                         }
                         if let Some(image) = crate::hle::rdna_desc::decode_image(cell) {
                             crate::hle::cpu_profile::note_desc_decode_image();
-                            handled = create_decoded_image_view(to, &image);
-                            if !handled {
-                                crate::hle::cpu_profile::note_desc_decode_no_resource();
+                            let located = resource_containing_gpu(image.base)
+                                .map(|(_, offset, gpu, size)| (gpu, offset, size));
+                            log_decoded_descriptor(format_args!(
+                                "kind=image base={:#x} {}x{} fmt={} type={} gpu_resource={located:?}",
+                                image.base,
+                                image.width,
+                                image.height,
+                                image.format,
+                                image.image_type
+                            ));
+                            if crate::hle::rdna_desc::gfx10_format_to_dxgi(image.format).is_some() {
+                                handled = create_decoded_image_view(to, &image);
+                                if !handled {
+                                    crate::hle::cpu_profile::note_desc_decode_no_resource();
+                                }
+                            } else {
+                                crate::hle::cpu_profile::note_desc_decode_reject();
                             }
                         } else if let Some(buffer) = crate::hle::rdna_desc::decode_buffer([
                             cell[0], cell[1], cell[2], cell[3],
                         ]) {
                             crate::hle::cpu_profile::note_desc_decode_buffer();
-                            handled = create_decoded_buffer_view(to, &buffer);
-                            if !handled {
-                                crate::hle::cpu_profile::note_desc_decode_no_resource();
+                            let located = resource_containing_gpu(buffer.base)
+                                .map(|(_, offset, gpu, size)| (gpu, offset, size));
+                            log_decoded_descriptor(format_args!(
+                                "kind=buffer base={:#x} stride={} records={} fmt={} gpu_resource={located:?}",
+                                buffer.base, buffer.stride, buffer.num_records, buffer.format
+                            ));
+                            if crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format).is_some()
+                            {
+                                handled = create_decoded_buffer_view(to, &buffer);
+                                if !handled {
+                                    crate::hle::cpu_profile::note_desc_decode_no_resource();
+                                }
+                            } else {
+                                crate::hle::cpu_profile::note_desc_decode_reject();
                             }
                         } else {
                             crate::hle::cpu_profile::note_desc_decode_reject();
@@ -6678,6 +6703,15 @@ fn desc_host_device() -> usize {
     DESC_HOST_DEVICE.load(Ordering::Relaxed)
 }
 
+/// The first sixteen decoded title descriptors, with the GPU lookup result.
+static DESC_DECODE_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+fn log_decoded_descriptor(desc: std::fmt::Arguments<'_>) {
+    if DESC_DECODE_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+        eprintln!("DESC-DECODE {desc}");
+    }
+}
+
 /// Remember the host descriptor this loader built for a console description.
 /// `host_handle` must hold the finished host descriptor.
 fn note_console_descriptor(key: DescKey, host_handle: u64, kind: u32, device: usize) {
@@ -6716,7 +6750,7 @@ fn create_decoded_image_view(dst: u64, image: &crate::hle::rdna_desc::ImageDesc)
     let Some(_dxgi) = crate::hle::rdna_desc::gfx10_format_to_dxgi(image.format) else {
         return false;
     };
-    let Some((resource, offset, _gpu, _size)) = resource_containing(image.base) else {
+    let Some((resource, offset, _gpu, _size)) = resource_containing_gpu(image.base) else {
         return false;
     };
     if offset != 0 {
@@ -6789,7 +6823,7 @@ fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDe
     let Some(_dxgi) = crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format) else {
         return false;
     };
-    let Some((resource, offset, _gpu, _size)) = resource_containing(buffer.base) else {
+    let Some((resource, offset, _gpu, _size)) = resource_containing_gpu(buffer.base) else {
         return false;
     };
     // SAFETY: the registry holds live resource wrappers.
@@ -6998,6 +7032,48 @@ fn resource_by_host(host: usize) -> Option<(u64, u64, ResourceDesc)> {
             resource.desc,
         ))
     })
+}
+
+/// The entry whose GPU range `[base, base + size)` contains `address`, the
+/// highest base first. Decoded T#/V# bases are GPU virtual addresses, not
+/// title VAs, so `resource_containing` (which compares `title_address`) cannot
+/// answer this.
+fn gpu_containing(entries: &[(u64, u64)], address: u64) -> Option<(usize, u64)> {
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            let (base, size) = **entry;
+            base != 0 && size != 0 && address >= base && address - base < size
+        })
+        .max_by_key(|(_, entry)| entry.0)
+        .map(|(index, entry)| (index, address - entry.0))
+}
+
+#[cfg(test)]
+mod gpu_containing_tests {
+    use super::gpu_containing;
+
+    #[test]
+    fn a_gpu_address_resolves_inside_the_buffer_that_holds_it() {
+        // The 174 MB buffer's GPU base and the page-pool page from scr-c.
+        let entries = [(0x1460_0000u64, 0x0ae0_0000u64), (0x1f9b_9000, 0x1_0000)];
+        assert_eq!(gpu_containing(&entries, 0x14bb_b000), Some((0, 0x5bb000)));
+        assert_eq!(gpu_containing(&entries, 0x1f9b_b000), Some((1, 0x2000)));
+    }
+
+    #[test]
+    fn an_address_past_every_resource_is_not_contained() {
+        // The logged V# base is 0x2000 past a 16-byte resource: not contained.
+        let entries = [(0x1f9b_9000u64, 16u64)];
+        assert_eq!(gpu_containing(&entries, 0x1f9b_b000), None);
+    }
+
+    #[test]
+    fn the_highest_base_that_contains_the_address_wins() {
+        let entries = [(0x1000u64, 0x1000u64), (0x1800, 0x1000)];
+        assert_eq!(gpu_containing(&entries, 0x1900), Some((1, 0x100)));
+    }
 }
 
 fn resource_by_gpu(gpu: u64) -> Option<(usize, u64, u64, ResourceDesc)> {
@@ -27825,6 +27901,50 @@ fn resource_containing(address: u64) -> Option<(*mut ResourceObject, u64, u64, u
         }
     }
     None
+}
+
+/// The registered resource whose **GPU** range contains `address`, with the
+/// offset into it, its GPU base and size. Decoded T#/V# bases are GPU virtual
+/// addresses, so `resource_containing` (title VAs) cannot answer this.
+fn resource_containing_gpu(address: u64) -> Option<(*mut ResourceObject, u64, u64, u64)> {
+    let registry = resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut pointers = Vec::new();
+    let mut entries = Vec::new();
+    for &entry in registry.iter() {
+        let pointer = entry as *mut ResourceObject;
+        if pointer.is_null() {
+            continue;
+        }
+        // SAFETY: the registry only holds live resource objects.
+        let object = unsafe { &*pointer };
+        if object.gpu_address == 0 {
+            continue;
+        }
+        // A buffer's console width is its bound; a texture's host allocation is
+        // the only size the wrapper keeps. The page-pool page can be larger
+        // than the view it materialised, which is what a V# base names.
+        let size = if object.desc.dimension == 1 {
+            object.host_bytes.max(object.desc.width)
+        } else {
+            object.host_bytes
+        };
+        if size == 0 {
+            continue;
+        }
+        pointers.push(pointer);
+        entries.push((object.gpu_address, size));
+    }
+    let (index, offset) = gpu_containing(&entries, address)?;
+    // SAFETY: the registry holds live wrappers; the index is from that list.
+    let object = unsafe { &*pointers[index] };
+    Some((
+        pointers[index],
+        offset,
+        object.gpu_address,
+        entries[index].1,
+    ))
 }
 
 /// Describe the registered resource whose title placement contains `address`,
