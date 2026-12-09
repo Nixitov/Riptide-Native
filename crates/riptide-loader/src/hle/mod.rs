@@ -20,6 +20,7 @@ pub mod gameinput;
 pub(crate) mod gameinput_live;
 pub mod image_patch;
 pub mod kernel;
+pub(crate) mod lock_order;
 pub mod memory;
 pub(crate) mod native_bind;
 pub(crate) mod native_pack;

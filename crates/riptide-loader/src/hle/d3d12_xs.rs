@@ -7223,6 +7223,12 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
 /// the same kind. The host view create is a write into the shared visible heap,
 /// so it runs under the same critical section as the direct cell writes.
 fn write_tail_cell(host_cell: u64, words: [u32; 8], prefer_cbv: bool, in_table: bool) {
+    // Commit and check the cell before taking DESC_WRITE_LOCK: the commit may
+    // take the title-map read guard, and the lock order is title-map (10)
+    // before DESC (20). Nothing under DESC may queue behind a title-map writer.
+    if !desc_readable(host_cell as usize, 32) {
+        return;
+    }
     let lock_start = Instant::now();
     with_descriptor_write(|| {
         crate::hle::cpu_profile::note_tail_lock_wait(micros(lock_start.elapsed()));
@@ -7236,7 +7242,9 @@ fn micros(elapsed: std::time::Duration) -> u64 {
 
 fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool, in_table: bool) {
     let device = desc_host_device() as *mut c_void;
-    if device.is_null() || !desc_readable(host_cell as usize, 32) {
+    // `write_tail_cell` committed and checked the cell before the lock; the
+    // locked section must not take the title-map guard.
+    if device.is_null() || !desc_host_readable(host_cell as usize, 32) {
         return;
     }
     let decode_start = Instant::now();
@@ -9102,6 +9110,9 @@ fn translated_cell(key: DescKey) -> Option<HostDescriptor> {
 static DESC_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 fn with_descriptor_write<T>(work: impl FnOnce() -> T) -> T {
+    // Rank 20, after the title-map guard (rank 10). Nothing inside may take a
+    // rank below this one; see `hle::lock_order`.
+    let _order = crate::hle::lock_order::enter(crate::hle::lock_order::DESC_WRITE);
     let _guard = DESC_WRITE_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -11867,6 +11878,7 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
     let mut regions = RegionAnswers::default();
     {
         let _title_map = crate::hle::title_map::title_map().read();
+        let _order = crate::hle::lock_order::enter(crate::hle::lock_order::CONSTANT_REFRESH);
         let _refresh = CONSTANT_REFRESH
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -11913,16 +11925,21 @@ fn refresh_constant_uploads() {
     // decommit on another thread must wait for the pass to end: RegionAnswers
     // is only sound while no title page changes under it.
     let _title_map = crate::hle::title_map::title_map().read();
+    // Host resources are released before the constant locks: nulling their
+    // cells takes DESC_WRITE_LOCK (rank 20), which must come before
+    // CONSTANT_REFRESH (30) and the book (40).
+    release_superseded_resources();
+    let _order = crate::hle::lock_order::enter(crate::hle::lock_order::CONSTANT_REFRESH);
     let _refresh = CONSTANT_REFRESH
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    let _book_order = crate::hle::lock_order::enter(crate::hle::lock_order::CONSTANT_BOOK);
     let mut book = constant_uploads()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     // A buffer with no cell was retired before this submit: nothing recorded
     // names it, and the previous submit already waited on its fence.
     book.release_retired();
-    release_superseded_resources();
     let (parked, parked_bytes) = book.parked();
     crate::hle::cpu_profile::note_live_uploads(book.index.live.len() as u64);
     crate::hle::cpu_profile::note_upload_memory(parked, parked_bytes);
@@ -37255,6 +37272,13 @@ fn desc_readable(address: usize, len: usize) -> bool {
     // A lazily reserved title page becomes readable on first need: commit it
     // here, before the VirtualQuery below would refuse a reserved page.
     crate::hle::xmem::ensure_committed(address as u64, len as u64);
+    desc_host_readable(address, len)
+}
+
+/// [`desc_readable`] without the commit: for a cell whose page was committed
+/// before `DESC_WRITE_LOCK` was taken. The commit may take the title-map read
+/// guard, which is rank 10 and must never be taken under rank 20.
+fn desc_host_readable(address: usize, len: usize) -> bool {
     let Some((base, _, region, state, protect)) = query_mbi(address as u64) else {
         return false;
     };
@@ -43915,5 +43939,64 @@ mod descriptor_race_tests {
                 .unwrap_or_else(|error| error.into_inner())
                 .contains_key(&(pointer as usize))
         );
+    }
+
+    /// tw-a: the mirror held the title-map read guard and wanted
+    /// DESC_WRITE_LOCK; a descriptor writer held DESC_WRITE_LOCK and wanted the
+    /// title-map read guard; a scatter queued a title-map write. The writer now
+    /// commits before DESC, so nothing under DESC takes the title-map guard.
+    /// Three threads for a few thousand rounds; a deadlock fails the test
+    /// instead of hanging it.
+    #[test]
+    fn the_mirror_writer_and_scatter_do_not_deadlock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        const ROUNDS: usize = 3000;
+        let (done, finished) = mpsc::channel();
+        let mirror = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                for _ in 0..ROUNDS {
+                    let _read = crate::hle::title_map::title_map().read();
+                    with_descriptor_write(|| ());
+                }
+                let _ = done.send(());
+            })
+        };
+        let writer = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                for _ in 0..ROUNDS {
+                    // Commit and check the cell first, then the lock section.
+                    let _ = desc_readable(0x1000, 32);
+                    with_descriptor_write(|| {
+                        let _ = crate::hle::xmem::ensure_committed(0x1000, 32);
+                        assert!(
+                            !crate::hle::lock_order::held(crate::hle::lock_order::TITLE_MAP),
+                            "the title-map guard was taken under DESC_WRITE_LOCK"
+                        );
+                    });
+                }
+                let _ = done.send(());
+            })
+        };
+        let scatter = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                for _ in 0..ROUNDS {
+                    let _write = crate::hle::title_map::title_map().write();
+                }
+                let _ = done.send(());
+            })
+        };
+        drop(done);
+        for _ in 0..3 {
+            finished
+                .recv_timeout(Duration::from_secs(20))
+                .expect("a lock thread did not finish: deadlock");
+        }
+        mirror.join().expect("mirror thread");
+        writer.join().expect("writer thread");
+        scatter.join().expect("scatter thread");
     }
 }

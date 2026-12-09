@@ -24,6 +24,7 @@ thread_local! {
 /// A read guard that records the read depth for the current thread.
 pub(crate) struct ReadGuard<'a> {
     _guard: RwLockReadGuard<'a, ()>,
+    _order: Option<crate::hle::lock_order::Held>,
 }
 
 impl Drop for ReadGuard<'_> {
@@ -35,6 +36,7 @@ impl Drop for ReadGuard<'_> {
 /// A write guard that records the writer for the current thread.
 pub(crate) struct WriteGuard<'a> {
     _guard: RwLockWriteGuard<'a, ()>,
+    _order: Option<crate::hle::lock_order::Held>,
 }
 
 impl Drop for WriteGuard<'_> {
@@ -62,15 +64,23 @@ pub(crate) fn held_write() -> bool {
 
 impl TitleMap {
     pub(crate) fn read(&self) -> ReadGuard<'_> {
+        let order = crate::hle::lock_order::enter(crate::hle::lock_order::TITLE_MAP);
         let guard = self.lock.read().unwrap_or_else(|error| error.into_inner());
         HELD_READS.with(|depth| depth.set(depth.get().saturating_add(1)));
-        ReadGuard { _guard: guard }
+        ReadGuard {
+            _guard: guard,
+            _order: order,
+        }
     }
 
     pub(crate) fn write(&self) -> WriteGuard<'_> {
+        let order = crate::hle::lock_order::enter(crate::hle::lock_order::TITLE_MAP);
         let guard = self.lock.write().unwrap_or_else(|error| error.into_inner());
         HELD_WRITE.with(|held| held.set(true));
-        WriteGuard { _guard: guard }
+        WriteGuard {
+            _guard: guard,
+            _order: order,
+        }
     }
 
     /// Test-only: whether a writer could enter now (i.e. no read guard is held).
