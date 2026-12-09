@@ -36798,6 +36798,26 @@ extern "system" fn schedule_frame_event(
     S_OK
 }
 
+/// What the pointer the title passes to `WaitFrameEventX` points at.
+///
+/// The title keeps a per-frame ring of 144-byte contexts and passes
+/// `ring[(seq & 0xf) * 0x90 + 8]` (the token slot) for the current frame. A
+/// slot holds the frame counter, never a resource; `Resource` exists so the
+/// trace says which one it is by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameEventArg {
+    Token(u64),
+    Resource(u64),
+}
+
+fn classify_frame_event_arg(value: u64, is_wrapper: impl FnOnce(u64) -> bool) -> FrameEventArg {
+    if value != 0 && is_wrapper(value) {
+        FrameEventArg::Resource(value)
+    } else {
+        FrameEventArg::Token(value)
+    }
+}
+
 /// Device method `WaitFrameEventX`: blocks until the next tick for the kind (or
 /// the time-out). An origin wait hands out the frame token, making
 /// `lists_per_frame` and the per-frame deltas real.
@@ -36885,7 +36905,83 @@ extern "system" fn wait_frame_event(
             wait.as_micros()
         );
     }
+    if scene_plane_trace_enabled() {
+        trace_frame_event_arg(kind, timeout_ms, flags, token);
+    }
     hr
+}
+
+fn scene_plane_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RIPTIDE_SCENE_PLANE_TRACE").is_some())
+}
+
+/// The title VAs named in the accepted model, for an exact comparison.
+const SCENE_PLANE_B_TITLE: u64 = 0x0010_6212_0000;
+const SCENE_PLANE_OLD_OFFSCREEN_TITLE: u64 = 0x0000_d5cd_7000;
+
+/// The registry entry for one of our title-side resource wrappers, if `value`
+/// is exactly that wrapper. A frame counter never matches.
+fn registered_wrapper(value: u64) -> Option<*mut ResourceObject> {
+    if value == 0 {
+        return None;
+    }
+    let registry = resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    registry
+        .iter()
+        .any(|&pointer| pointer as u64 == value)
+        .then_some(value as *mut ResourceObject)
+}
+
+/// `RIPTIDE_SCENE_PLANE_TRACE=1`: the first eight `WaitFrameEventX` calls and
+/// then every sixtieth, with what the token slot holds and whether it is a
+/// resource wrapper (and if so, which title VA).
+fn trace_frame_event_arg(kind: u32, timeout_ms: u32, flags: u32, token: *mut u64) {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    if call >= 8 && !call.is_multiple_of(60) {
+        return;
+    }
+    if token.is_null() || !desc_readable(token as usize, 8) {
+        eprintln!(
+            "SCENE-PLANE-TRACE call={call} kind={kind} timeout_ms={timeout_ms} flags={flags:#x} token={token:p} unreadable"
+        );
+        return;
+    }
+    // SAFETY: `desc_readable` proved the token slot is a readable committed range.
+    let value = unsafe { token.read() };
+    let Some(wrapper) = registered_wrapper(value) else {
+        eprintln!(
+            "SCENE-PLANE-TRACE call={call} kind={kind} timeout_ms={timeout_ms} flags={flags:#x} token={token:p} value={value} arg={:?} resource=none",
+            classify_frame_event_arg(value, |_| false)
+        );
+        return;
+    };
+    let arg = FrameEventArg::Resource(value);
+    let Some(host) = host_view_resource("ScenePlaneTrace", wrapper) else {
+        eprintln!(
+            "SCENE-PLANE-TRACE call={call} kind={kind} timeout_ms={timeout_ms} flags={flags:#x} token={token:p} value={value:#x} arg={arg:?} resource=refused"
+        );
+        return;
+    };
+    let identity = resource_by_host(host as usize);
+    let title = identity.map_or(0, |(title, _, _)| title);
+    let shape = identity.map_or_else(
+        || "unregistered".to_owned(),
+        |(_, _, desc)| {
+            format!(
+                "dim={} {}x{} fmt={}",
+                desc.dimension, desc.width, desc.height, desc.format
+            )
+        },
+    );
+    eprintln!(
+        "SCENE-PLANE-TRACE call={call} kind={kind} timeout_ms={timeout_ms} flags={flags:#x} token={token:p} value={value:#x} arg={arg:?} host={host:p} title={title:#x} {shape} equals_b={} old_offscreen={}",
+        title == SCENE_PLANE_B_TITLE,
+        title == SCENE_PLANE_OLD_OFFSCREEN_TITLE,
+    );
 }
 
 /// Device method `GetFrameStatisticsX`: the console stats are not kept, so the
@@ -37307,6 +37403,24 @@ mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_counter_is_not_reported_as_a_scene_resource() {
+        // The title passes `ring[(seq & 0xf) * 0x90 + 8]` to WaitFrameEventX;
+        // that slot holds the frame counter (1 at the first frame), which is
+        // not one of our resource wrappers.
+        assert_eq!(
+            classify_frame_event_arg(1, |_| false),
+            FrameEventArg::Token(1)
+        );
+        // A value that is one of our wrappers is reported as a resource, so
+        // the trace can resolve it to a host resource and a title VA.
+        let wrapper = 0x028c_295e_4ad0u64;
+        assert_eq!(
+            classify_frame_event_arg(wrapper, |value| value == wrapper),
+            FrameEventArg::Resource(wrapper)
+        );
+    }
 
     fn stream_fixture() -> Vec<u8> {
         // The written stream's fixed subobject layout: header, five stage
