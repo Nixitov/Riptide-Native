@@ -2892,6 +2892,9 @@ mod tests {
 
     #[test]
     fn a_placement_reservation_spans_the_full_range_and_refuses_a_later_request() {
+        // The two placement tests share placement_ranges() and each clears
+        // it; the xmem test lock keeps them from clearing each other's range.
+        let _guard = setup();
         let size = PAGE * 32;
         // SAFETY: a probe allocation owned by this test.
         let probe = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS) };
@@ -2934,6 +2937,7 @@ mod tests {
 
     #[test]
     fn a_placement_reservation_names_an_existing_allocation_as_a_collision() {
+        let _guard = setup();
         let size = PAGE * 32;
         // SAFETY: a probe allocation owned by this test.
         let probe = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS) };

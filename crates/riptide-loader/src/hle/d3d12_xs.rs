@@ -22407,6 +22407,106 @@ fn maybe_scene_probe(
     }
 }
 
+/// `RIPTIDE_COMPOSITE_PROBE=1`: the first four plane draws dump the bound
+/// table's first four cells: b0[8] (the table's byte offset), the title's
+/// console bytes, the host descriptor we recorded for them, whether the mirror
+/// would treat it as already known, and the decoded T#/V# -> title VA -> host
+/// resource. The shader-visible heap is never read here; `record` is our
+/// content map (`DESC_TRANSLATIONS`), the CPU-side record of what we wrote.
+fn maybe_composite_probe(
+    this: *mut ListObject,
+    native: &crate::hle::native_bind::ListNative,
+    index: u64,
+) {
+    if index >= 4 || std::env::var_os("RIPTIDE_COMPOSITE_PROBE").is_none() {
+        return;
+    }
+    let dwords = match native.binding.dwords_for_bind() {
+        Ok(crate::hle::native_bind::BindDwords::Ready(dwords)) => dwords,
+        Ok(crate::hle::native_bind::BindDwords::Deferred) => {
+            eprintln!("COMPOSITE-PROBE n={index} b0 deferred: a declared root is not bound");
+            return;
+        }
+        Err(error) => {
+            eprintln!("COMPOSITE-PROBE n={index} b0 error {error}");
+            return;
+        }
+    };
+    let offset = u64::from(dwords.get(8).copied().unwrap_or(0));
+    // SAFETY: the list is live for the draw.
+    let record = unsafe { (*this).heap_record };
+    let stride = u64::from(record.stride.max(1));
+    eprintln!(
+        "COMPOSITE-PROBE n={index} frame={} b0_8={offset:#x} heap_start={:#x} host_start={:#x} stride={stride} cell1_title={:#x}",
+        frame_count(),
+        record.start,
+        record.host_start,
+        record.start.saturating_add(offset).saturating_add(stride),
+    );
+    for cell in 0..4u64 {
+        let title_at = record
+            .start
+            .saturating_add(offset)
+            .saturating_add(cell.saturating_mul(stride));
+        let mut words = [0u32; 8];
+        let readable = desc_readable(title_at as usize, 32);
+        if readable {
+            // SAFETY: the 32 bytes were checked readable.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    title_at as *const u8,
+                    words.as_mut_ptr().cast::<u8>(),
+                    32,
+                )
+            };
+        }
+        let recorded = translated_cell(descriptor_key(&words));
+        let known = recorded.is_some_and(|entry| host_cell_known(entry.words));
+        let image = crate::hle::rdna_desc::decode_image(words);
+        let buffer = if image.is_none() {
+            crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]])
+        } else {
+            None
+        };
+        let located = |base: u64| {
+            resource_containing_gpu(base).map(|(host, offset, gpu, size)| {
+                let title = resource_by_host(host as usize)
+                    .map(|(title, _, _)| title)
+                    .unwrap_or(0);
+                format!(
+                    "title={title:#x} host={host:p} offset={offset:#x} gpu={gpu:#x} size={size:#x}"
+                )
+            })
+        };
+        let decoded = match (image, buffer) {
+            (Some(image), _) => format!(
+                "T# base={:#x} {}x{} fmt={} type={} {}",
+                image.base,
+                image.width,
+                image.height,
+                image.format,
+                image.image_type,
+                located(image.base).unwrap_or_else(|| "unresolved".to_owned())
+            ),
+            (None, Some(buffer)) => format!(
+                "V# base={:#x} stride={} records={} fmt={} {}",
+                buffer.base,
+                buffer.stride,
+                buffer.num_records,
+                buffer.format,
+                located(buffer.base).unwrap_or_else(|| "unresolved".to_owned())
+            ),
+            (None, None) => "none".to_owned(),
+        };
+        eprintln!(
+            "COMPOSITE-PROBE n={index} cell={cell} title_at={title_at:#x} readable={readable} title_words={words:08x?} record={} known={known} {decoded}",
+            recorded
+                .map(|entry| format!("{:08x?}", entry.words))
+                .unwrap_or_else(|| "none".to_owned())
+        );
+    }
+}
+
 fn resolve_scene(
     this: *mut ListObject,
     native: &crate::hle::native_bind::ListNative,
@@ -23938,6 +24038,7 @@ extern "system" fn list_draw(
             }
         }
         let n = UI_DRAW_LOGGED.fetch_add(1, Ordering::Relaxed);
+        maybe_composite_probe(this, native, n);
         frame_graph_report_composite(this, native, target_resources[0]);
         if n < 16 {
             eprintln!(
@@ -24310,6 +24411,7 @@ extern "system" fn list_draw_indexed(
             }
         }
         let n = UI_DRAW_LOGGED.fetch_add(1, Ordering::Relaxed);
+        maybe_composite_probe(this, native, n);
         frame_graph_report_composite(this, native, target_resources[0]);
         if n < 16 {
             eprintln!(
