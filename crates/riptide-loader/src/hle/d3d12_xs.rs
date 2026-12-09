@@ -1003,6 +1003,18 @@ mod null_fill_tests {
     use super::*;
 
     #[test]
+    fn the_null_srv_is_a_texture2d_rgba8_view_with_one_mip() {
+        assert_eq!(null_srv_desc(), [28, 4, 0x1688, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn the_staging_heap_is_filled_by_doubling() {
+        assert_eq!(doubling_blocks(8), vec![(1, 1), (2, 2), (4, 4)]);
+        assert!(doubling_blocks(1).is_empty());
+        assert!(doubling_blocks(0).is_empty());
+    }
+
+    #[test]
     fn a_heap_is_filled_in_whole_blocks_and_a_remainder() {
         assert_eq!(fill_blocks(25, 10), vec![(0, 10), (10, 10), (20, 5)]);
         assert_eq!(fill_blocks(10, 10), vec![(0, 10)]);
@@ -1017,6 +1029,46 @@ mod null_fill_tests {
     fn a_zero_block_size_still_makes_progress() {
         assert_eq!(fill_blocks(3, 0), vec![(0, 1), (1, 1), (2, 1)]);
     }
+}
+
+/// Count the CORRUPTION/ERROR messages stored since the last drain. Read-only:
+/// the drain that follows prints them and advances the cursor.
+fn debug_layer_errors_since(device: *mut c_void) -> Option<u64> {
+    let queue = info_queue(device)?;
+    // SAFETY: slot 8 of ID3D12InfoQueue.
+    let count =
+        unsafe { host_method::<unsafe extern "system" fn(*mut c_void) -> u64>(queue, 8)(queue) };
+    let from = {
+        let cursor = info_cursor()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let from = cursor.get(&(device as usize)).copied().unwrap_or(0);
+        if from > count { 0 } else { from }
+    };
+    let get = unsafe {
+        host_method::<
+            unsafe extern "system" fn(*mut c_void, u64, *mut D3D12Message, *mut usize) -> i32,
+        >(queue, 5)
+    };
+    let mut errors = 0u64;
+    for index in from..count {
+        let mut len = 0usize;
+        if unsafe { get(queue, index, std::ptr::null_mut(), &mut len) } < 0 || len == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u8; len];
+        let message = buffer.as_mut_ptr() as *mut D3D12Message;
+        if unsafe { get(queue, index, message, &mut len) } < 0 {
+            continue;
+        }
+        // SAFETY: GetMessage filled the fixed header.
+        let message = unsafe { &*message };
+        if message.severity <= 1 {
+            errors += 1;
+        }
+    }
+    unsafe { host_release(queue) };
+    Some(errors)
 }
 
 #[cfg(test)]
@@ -7368,7 +7420,6 @@ impl Default for DescKey {
 #[derive(Clone, Copy, Debug)]
 struct HostDescriptor {
     device: usize,
-    handle: u64,
     kind: u32,
     words: [u32; 8],
 }
@@ -7465,11 +7516,47 @@ fn note_console_descriptor(key: DescKey, host_handle: u64, kind: u32, device: us
         key,
         HostDescriptor {
             device,
-            handle: host_handle,
             kind,
             words,
         },
     );
+}
+
+/// One cell of a non-shader-visible CBV/SRV/UAV heap, reused as the source of
+/// canonical descriptor copies. A shader-visible heap cannot be a
+/// `CopyDescriptorsSimple` source (it is CPU write-only).
+struct CanonicalStaging {
+    device: usize,
+    kind: u32,
+    /// Kept for the process; the heap COM pointer.
+    _heap: usize,
+    cell: u64,
+}
+
+static CANONICAL_STAGING: OnceLock<Mutex<Option<CanonicalStaging>>> = OnceLock::new();
+
+fn canonical_staging_cell(device: *mut c_void, kind: u32) -> Option<u64> {
+    if device.is_null() {
+        return None;
+    }
+    let mut slot = CANONICAL_STAGING
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(staging) = slot.as_ref()
+        && staging.device == device as usize
+        && staging.kind == kind
+    {
+        return Some(staging.cell);
+    }
+    let (heap, cell) = create_cpu_only_heap(device, kind, 1)?;
+    *slot = Some(CanonicalStaging {
+        device: device as usize,
+        kind,
+        _heap: heap as usize,
+        cell,
+    });
+    Some(cell)
 }
 
 /// Create the host SRV for a decoded title image descriptor at `dst`. The
@@ -7662,22 +7749,24 @@ fn translate_mirrored_cell(console: &[u32], dst: u64, kind: u32, offset: u64) ->
         }
         return false;
     };
-    // Prefer the host's own copy from the canonical slot; the title may have
-    // reused that heap cell since, so fall back to the descriptor bytes.
-    if entry.device != 0 && entry.kind == kind && desc_readable(entry.handle as usize, 32) {
-        // SAFETY: the canonical cell was checked readable for 32 bytes.
-        let current = unsafe { std::ptr::read_unaligned(entry.handle as *const [u32; 8]) };
-        if current == entry.words {
-            let device = entry.device as *mut c_void;
+    // The canonical cell lives in the title's heap, which is shader-visible and
+    // therefore not a legal copy source. Write the recorded descriptor into a
+    // one-cell CPU-only heap and copy from there; the copy also marks the
+    // destination initialized for the debug layer.
+    if entry.device != 0 && entry.kind == kind {
+        let device = entry.device as *mut c_void;
+        if let Some(staging) = canonical_staging_cell(device, kind) {
+            // SAFETY: the staging cell is one 32-byte descriptor, CPU-writable.
+            unsafe { std::ptr::write_unaligned(staging as *mut [u32; 8], entry.words) };
             let copy = unsafe {
                 host_method::<HostCopyDescriptorsSimple>(
                     device,
                     pc::device::COPY_DESCRIPTORS_SIMPLE,
                 )
             };
-            // SAFETY: a live host device, one cell, and CPU-visible descriptor
-            // heaps of the same kind.
-            unsafe { copy(device, 1, dst, entry.handle, kind) };
+            // SAFETY: a live device, one descriptor, and a non-shader-visible
+            // source heap of the same kind.
+            unsafe { copy(device, 1, dst, staging, kind) };
             crate::hle::cpu_profile::note_desc_translate_hit();
             return true;
         }
@@ -7725,7 +7814,6 @@ mod desc_translate_tests {
         note_console_descriptor(descriptor_key(&console), canonical.as_ptr() as u64, 0, 0);
         let entry = translated_cell(descriptor_key(&console)).expect("a recorded console cell");
         assert_eq!(entry.words, canonical);
-        assert_eq!(entry.handle, canonical.as_ptr() as u64);
 
         let mut dst = [0x5au32; 8];
         assert!(translate_mirrored_cell(
@@ -24997,6 +25085,15 @@ fn descriptor_host_count(requested: &DescriptorHeapDesc) -> (u32, bool) {
 /// Cells per `CopyDescriptorsSimple` block when a view heap is filled with the
 /// null descriptor: 65,536 cells is 2 MiB of 32-byte descriptors.
 const NULL_FILL_BLOCK_CELLS: u32 = 65_536;
+/// Cells of the non-shader-visible staging heap the null fill copies from.
+const NULL_FILL_STAGING_CELLS: u32 = NULL_FILL_BLOCK_CELLS;
+
+/// `D3D12_SHADER_RESOURCE_VIEW_DESC` for a null 2D RGBA8 view: Format,
+/// ViewDimension TEXTURE2D, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+/// MostDetailedMip 0, MipLevels 1, PlaneSlice 0, ResourceMinLODClamp 0.
+fn null_srv_desc() -> [u32; 7] {
+    [28, 4, 0x1688, 0, 1, 0, 0]
+}
 
 /// Split `count` cells into copy blocks of at most `block` cells.
 fn fill_blocks(count: u32, block: u32) -> Vec<(u32, u32)> {
@@ -25011,11 +25108,59 @@ fn fill_blocks(count: u32, block: u32) -> Vec<(u32, u32)> {
     out
 }
 
+/// Destinations of the doubling fill inside the staging heap: one cell is
+/// built, then copies double the filled block from cell 0 (non-overlapping).
+fn doubling_blocks(cells: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut filled = 1u32;
+    while filled < cells {
+        let n = filled.min(cells - filled);
+        out.push((filled, n));
+        filled += n;
+    }
+    out
+}
+
+/// Create a non-shader-visible descriptor heap and return its CPU start. This
+/// is the only legal `CopyDescriptorsSimple` source into a shader-visible heap:
+/// a shader-visible heap is CPU write-only.
+fn create_cpu_only_heap(device: *mut c_void, kind: u32, cells: u32) -> Option<(*mut c_void, u64)> {
+    if device.is_null() || cells == 0 {
+        return None;
+    }
+    let desc = DescriptorHeapDesc {
+        kind,
+        count: cells,
+        flags: 0,
+        nodes: 1,
+    };
+    let create = unsafe {
+        host_method::<HostCreateDescriptorHeap>(device, pc::device::CREATE_DESCRIPTOR_HEAP)
+    };
+    let mut heap: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a live device and its own heap description.
+    let hr = unsafe { create(device, &desc, &IID_ID3D12_DESCRIPTOR_HEAP, &mut heap) };
+    if hr < 0 || heap.is_null() {
+        return None;
+    }
+    let get_cpu = unsafe {
+        host_method::<HostHeapHandle>(heap, pc::heap::GET_CPU_DESCRIPTOR_HANDLE_FOR_HEAP_START)
+    };
+    let mut start = 0u64;
+    // SAFETY: the heap is live; the CPU start comes back through the out pointer.
+    unsafe { get_cpu(heap, &mut start) };
+    if start == 0 {
+        unsafe { host_release(heap) };
+        return None;
+    }
+    Some((heap, start))
+}
+
 /// Fill every cell of a freshly created shader-visible view heap with the null
 /// descriptor through the API: the debug layer then counts the whole heap as
 /// initialized, and an index the title never wrote reads defined zeros instead
-/// of an uninitialized descriptor. One null SRV is built in cell 0 and copied
-/// to the rest in large blocks.
+/// of an uninitialized descriptor. A non-shader-visible staging heap is filled
+/// by doubling, then copied into the visible heap in large blocks.
 fn fill_null_descriptors(
     device: *mut c_void,
     host_start: u64,
@@ -25027,22 +25172,44 @@ fn fill_null_descriptors(
         return;
     }
     let started = Instant::now();
+    let Some((staging, staging_start)) =
+        create_cpu_only_heap(device, kind, NULL_FILL_STAGING_CELLS)
+    else {
+        eprintln!("D3D12-DESC-NULL-FILL kind={kind} skipped (no non-shader-visible staging heap)");
+        return;
+    };
     let create =
         unsafe { host_method::<HostCreateView>(device, pc::device::CREATE_SHADER_RESOURCE_VIEW) };
-    // SAFETY: a live device; a null resource and a null description are the
-    // null descriptor.
-    unsafe { create(device, std::ptr::null_mut(), std::ptr::null(), host_start) };
+    let desc = null_srv_desc();
+    // SAFETY: a live device; a null resource with a 2D RGBA8 description is the
+    // null descriptor, and the staging cell is one CPU-writable descriptor.
+    unsafe {
+        create(
+            device,
+            std::ptr::null_mut(),
+            desc.as_ptr().cast(),
+            staging_start,
+        )
+    };
     let copy = unsafe {
         host_method::<HostCopyDescriptorsSimple>(device, pc::device::COPY_DESCRIPTORS_SIMPLE)
     };
+    for (offset, count) in doubling_blocks(NULL_FILL_STAGING_CELLS) {
+        let dst = staging_start + u64::from(offset) * u64::from(stride);
+        // SAFETY: the source is staging cell 0 and the destination is the rest
+        // of the same CPU-only heap; the ranges do not overlap.
+        unsafe { copy(device, count, dst, staging_start, kind) };
+    }
     let mut blocks = 0u32;
-    for (offset, count) in fill_blocks(host_count.saturating_sub(1), NULL_FILL_BLOCK_CELLS) {
-        let dst = host_start + u64::from(offset + 1) * u64::from(stride);
-        // SAFETY: the source is the null cell and the destination block is
-        // inside the heap we just created.
-        unsafe { copy(device, count, dst, host_start, kind) };
+    for (offset, count) in fill_blocks(host_count, NULL_FILL_BLOCK_CELLS) {
+        let dst = host_start + u64::from(offset) * u64::from(stride);
+        // SAFETY: the source is the CPU-only staging heap; the destination
+        // block is inside the visible heap we just created.
+        unsafe { copy(device, count, dst, staging_start, kind) };
         blocks += 1;
     }
+    // SAFETY: the staging heap is ours and no longer used.
+    unsafe { host_release(staging) };
     eprintln!(
         "D3D12-DESC-NULL-FILL kind={kind} cells={host_count} blocks={blocks} us={}",
         started.elapsed().as_micros()
@@ -25244,6 +25411,18 @@ extern "system" fn create_descriptor_heap(
         eprintln!(
             "D3D12-DESC-VIEW-LIMIT host_count={host_count} null_slot={null_slot} (translated view indices at or past it read the null cell)"
         );
+        if debug_layer_enabled() {
+            // Startup self-check: the fill must not have created an invalid
+            // descriptor. Count the errors before the drain prints them.
+            let errors = debug_layer_errors_since(device.host).unwrap_or(0);
+            eprintln!("D3D12-DEBUG-SELFCHECK null-fill errors={errors}");
+            if errors > 0 {
+                eprintln!(
+                    "D3D12-DEBUG-SELFCHECK FAILED null-fill errors={errors} (the fill created invalid descriptors; see the D3D12-MSG lines)"
+                );
+            }
+            drain_info_queue(device.host, "null-fill");
+        }
     }
     // A placed heap's CPU handle is the title's own 32-bit address; the host
     // heap stays the shader-visible side. This is the virtual-heap storage
