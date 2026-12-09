@@ -145,6 +145,24 @@ Remaining growth after frame 1440 (run `null-a`): 3.6 GB unmapped outside the
 pool, 3.5 GB on-demand textures, 0.8 GB committed outside the pool; 1.2 GB of
 it is title re-placements over a VA whose old host resource is never released.
 
+## Four hard freezes in the loading burst (do not run past frame ~1300)
+
+| Run | Commit | Last frame | Note |
+|---|---|---|---|
+| floor-a | 3b26e408 | 1598 | memory floor lowered to 512 MB |
+| diag-b | 30c4b0a0 | 793 | burst early in that run |
+| diag-e | 16929cce | 787 | live_bytes 7.76 -> 11.53 GB in 60 frames |
+| l0-c | b6810b27 | 1587 | VRAM held at 8.65 GB by L0 overflow; working set 14.9 -> 19.2 GB |
+
+Each: four `nvlddmkm` event 153 resets within ~10 s, the title's log ends in the
+same second as the first, Windows hangs until a hard reset. Nothing in the
+process can react, so the guards added tonight (device-removed kill,
+Breakpad-report kill, runner event-log kill, VRAM guard) only help when the
+machine stays responsive. l0-c rules out plain VRAM over-commit as the whole
+cause. Probable: a TDR during the burst cannot recover with RAM+VRAM near the
+machine's limit. Until the footprint is reduced, captures stop before frame
+~1300, and the native launcher should not be used to reach gameplay.
+
 ## Open
 
 - Loading screens render black artwork: see above for the measured cause.
