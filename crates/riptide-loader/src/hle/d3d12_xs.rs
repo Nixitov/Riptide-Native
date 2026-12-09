@@ -8047,11 +8047,22 @@ fn validate_buffer_srv(
     bytes: u64,
     resource_size: u64,
 ) -> bool {
-    if desc.format == 0 || desc.view_dimension != 1 {
+    if desc.view_dimension != 1 {
         return false;
     }
     // SAFETY: a buffer-dimension SRV's union is the buffer member.
     let buffer = unsafe { desc.data.buffer };
+    if desc.format == 0 {
+        let stride = u64::from(buffer.structure_byte_stride);
+        if stride == 0 {
+            return false;
+        }
+        let start = buffer.first_element.saturating_mul(stride);
+        let len = u64::from(buffer.num_elements).saturating_mul(stride);
+        return start
+            .checked_add(len)
+            .is_some_and(|end| end <= resource_size);
+    }
     let raw = buffer.flags & 1 != 0;
     let element = if raw {
         4u64
@@ -8090,14 +8101,24 @@ fn validate_host_view(kind: HostViewKind, desc: *const c_void, resource_width: u
         HostViewKind::Srv => {
             // SAFETY: the caller passes a complete SRV description.
             let srv = unsafe { &*(desc as *const ShaderResourceViewDesc) };
-            if srv.format == 0 {
-                return false;
-            }
             if srv.view_dimension != 1 {
-                return true; // texture bounds are clamped by the caller
+                return srv.format != 0; // texture bounds are clamped by the caller
             }
             // SAFETY: a buffer-dimension SRV's union is the buffer member.
             let buffer = unsafe { srv.data.buffer };
+            let stride = u64::from(buffer.structure_byte_stride);
+            if srv.format == 0 {
+                // UNKNOWN is legal only as a structured buffer SRV; its
+                // elements are `stride` bytes, not the format's.
+                if stride == 0 {
+                    return false;
+                }
+                let start = buffer.first_element.saturating_mul(stride);
+                let len = u64::from(buffer.num_elements).saturating_mul(stride);
+                return start
+                    .checked_add(len)
+                    .is_some_and(|end| end <= resource_width);
+            }
             let raw = buffer.flags & 1 != 0;
             let element = if raw {
                 4u64
@@ -8830,6 +8851,30 @@ mod buffer_srv_tests {
     #[test]
     fn a_misaligned_unformatted_v_hash_has_no_view() {
         assert_eq!(buffer_srv_plan(&buffer(0), 0x408, 0x1_0000), None);
+    }
+
+    #[test]
+    fn a_structured_buffer_srv_with_unknown_format_is_valid() {
+        // The title's placed views include Format UNKNOWN with a
+        // StructureByteStride (gbv-j reject: stride 0x800). That is a
+        // structured buffer SRV, not an invalid format-0 view.
+        let desc = ShaderResourceViewDesc {
+            format: 0,
+            view_dimension: 1,
+            shader4_component_mapping: 0x1688,
+            _pad: 0,
+            data: SrvData {
+                buffer: BufferSrvDesc {
+                    first_element: 0,
+                    num_elements: 1,
+                    structure_byte_stride: 0x800,
+                    flags: 0,
+                },
+            },
+        };
+        let ptr = &desc as *const _ as *const c_void;
+        assert!(validate_host_view(HostViewKind::Srv, ptr, 0x1_0000));
+        assert!(!validate_host_view(HostViewKind::Srv, ptr, 0x100));
     }
 
     #[test]
@@ -11613,9 +11658,18 @@ fn create_view_impl(
     } else {
         desc
     };
+    // SRV/UAV descriptions go through the checked wrapper too: the title's
+    // direct create was the remaining path that could remove the device.
+    let checked_kind = match host_slot {
+        pc::device::CREATE_SHADER_RESOURCE_VIEW => Some(HostViewKind::Srv),
+        pc::device::CREATE_UNORDERED_ACCESS_VIEW => Some(HostViewKind::Uav),
+        _ => None,
+    };
     let create = unsafe { host_method::<HostCreateView>(device.host, host_slot) };
-    // VIEW-CREATE-ALLOWED: title description
-    log_view_function(create as usize, host_slot, device.host);
+    if checked_kind.is_none() {
+        // VIEW-CREATE-ALLOWED: title RTV/DSV
+        log_view_function(create as usize, host_slot, device.host);
+    }
     if std::env::var_os("RIPTIDE_DEVICE_REMOVED_PROBE").is_some() {
         let raw = if desc.is_null() || !desc_readable(desc as usize, 48) {
             [0u32; 12]
@@ -11691,11 +11745,32 @@ fn create_view_impl(
             &host_words[..host_count]
         );
     }
-    bracket_call(device.host, label, || {
-        // SAFETY: a host device, a host resource, the (stand-in) description and
-        // a host descriptor handle. The host method returns void.
-        unsafe { create(device.host, host_resource, host_desc, host_handle) }
-    });
+    if let Some(kind) = checked_kind {
+        let width = if resource.is_null() {
+            0
+        } else {
+            // SAFETY: `host_view_resource` accepted the wrapper above.
+            unsafe { (*resource).host_bytes }
+        };
+        if !create_host_view_checked(
+            device.host,
+            kind,
+            host_resource,
+            host_desc,
+            host_handle,
+            width,
+            label,
+        ) {
+            write_null_view(label, record, host_handle, handle);
+            return 0;
+        }
+    } else {
+        bracket_call(device.host, label, || {
+            // SAFETY: a host device, a host resource, the (stand-in) description
+            // and a host descriptor handle. The host method returns void.
+            unsafe { create(device.host, host_resource, host_desc, host_handle) }
+        });
+    }
     if std::env::var_os("RIPTIDE_DEVICE_REMOVED_PROBE").is_some()
         && host_handle != 0
         && desc_readable(host_handle as usize, 32)
