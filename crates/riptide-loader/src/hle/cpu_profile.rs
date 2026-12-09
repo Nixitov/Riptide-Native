@@ -921,7 +921,16 @@ pub(crate) fn render(frame: u64, window: Counts) -> String {
 
 /// Print the window since the previous report, every 60 presented frames.
 pub(crate) fn report(frame: u64) {
-    if !enabled() || !frame.is_multiple_of(60) {
+    report_at(frame, frame.is_multiple_of(60));
+}
+
+/// One report regardless of the 60-frame cadence, for a capture boundary.
+pub(crate) fn report_forced(frame: u64) {
+    report_at(frame, true);
+}
+
+fn report_at(frame: u64, due: bool) {
+    if !enabled() || !due {
         return;
     }
     note_xmem_split(

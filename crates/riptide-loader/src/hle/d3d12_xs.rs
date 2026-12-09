@@ -14698,6 +14698,30 @@ fn hang_kill_enabled(setting: Option<&str>) -> bool {
     setting.is_none_or(|value| value.trim() != "0")
 }
 
+/// `RIPTIDE_STOP_AT_FRAME=<n>`: a capture boundary. `None` is off; a number is
+/// the present that ends the process after its readback.
+fn stop_at_frame(setting: Option<&str>) -> Option<u64> {
+    setting.and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+#[cfg(test)]
+mod stop_at_frame_tests {
+    use super::stop_at_frame;
+
+    #[test]
+    fn a_frame_number_is_parsed() {
+        assert_eq!(stop_at_frame(Some("1200")), Some(1200));
+        assert_eq!(stop_at_frame(Some(" 1300 ")), Some(1300));
+    }
+
+    #[test]
+    fn absent_or_invalid_settings_are_off() {
+        assert_eq!(stop_at_frame(None), None);
+        assert_eq!(stop_at_frame(Some("")), None);
+        assert_eq!(stop_at_frame(Some("frame-1200")), None);
+    }
+}
+
 /// A removed device reports the fence sentinel (`u64::MAX`) or a failed
 /// `GetDeviceRemovedReason`. Either is removal, not a slow submit.
 fn device_removed(completed: u64, reason: i32) -> bool {
@@ -17692,6 +17716,18 @@ extern "system" fn queue_present_x(
     drain_info_queue(device, "present-after");
     check_device_removed(device, "present-after");
     vram_guard_present();
+    if stop_at_frame(std::env::var("RIPTIDE_STOP_AT_FRAME").ok().as_deref()) == Some(frame) {
+        eprintln!("STOP-AT-FRAME n={frame}");
+        crate::hle::cpu_profile::report_forced(frame);
+        std::thread::sleep(Duration::from_millis(750));
+        // SAFETY: terminating our own process after the final report.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                0,
+            )
+        };
+    }
     let presents = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
     frame_spike_tick();
     let report_start = Instant::now();
