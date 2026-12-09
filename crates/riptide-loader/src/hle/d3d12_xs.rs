@@ -526,8 +526,9 @@ const IID_ID3D12_DRED: Guid = Guid {
     data4: [0xaa, 0x3c, 0x1a, 0x73, 0xc3, 0x6e, 0x88, 0x9f],
 };
 
-/// `RIPTIDE_DRED` level: 0 off, 1 auto-breadcrumbs plus page-fault recording,
-/// 2 also the Watson dump and the breadcrumb walk at a stall.
+/// `RIPTIDE_DRED` level: 0 off, 1 auto-breadcrumbs, 2 also page-fault
+/// recording (the driver keeps allocation/free history), 3 also the Watson
+/// dump and the breadcrumb walk at a stall.
 fn dred_level() -> u32 {
     static LEVEL: OnceLock<u32> = OnceLock::new();
     *LEVEL.get_or_init(|| {
@@ -586,12 +587,18 @@ fn enable_dred() {
             unsafe { call(settings, 2) };
         };
         enable(3);
-        enable(4);
         if level >= 2 {
+            enable(4);
+        }
+        if level >= 3 {
             enable(5);
         }
         unsafe { host_release(settings) };
-        eprintln!("D3D12-DRED enabled level={level} auto-breadcrumbs=forced page-fault=forced");
+        eprintln!(
+            "D3D12-DRED enabled level={level} auto-breadcrumbs=forced page-fault={} watson={}",
+            if level >= 2 { "forced" } else { "off" },
+            if level >= 3 { "forced" } else { "off" }
+        );
     });
 }
 
@@ -1923,24 +1930,34 @@ fn table_range_counts(desc: &HostRootSignatureDesc, object: usize) -> TableRange
 /// parameter's total descriptor count and the table cells whose range type is
 /// SRV (0). CBV, UAV and sampler cells are not sampled textures, so the draw
 /// diagnostic must not count them as SRVs.
+/// `D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND`: the range starts where the previous
+/// one ended, not at a literal descriptor 0xffffffff.
+const DESCRIPTOR_RANGE_OFFSET_APPEND: u32 = u32::MAX;
+
 fn srv_range_cells(ranges: &[[u32; 5]]) -> (u32, Vec<u16>) {
     let mut total = 0u32;
     let mut cells = Vec::new();
+    let mut append = 0u32;
     for &[range_type, count, _base, _space, offset] in ranges {
         total = if count == u32::MAX {
             u32::MAX
         } else {
             total.saturating_add(count)
         };
-        if range_type != 0 {
-            continue;
-        }
-        let length = if count == u32::MAX { 32 } else { count.min(32) };
-        for index in 0..length {
-            if let Ok(cell) = u16::try_from(offset.saturating_add(index)) {
-                cells.push(cell);
+        let start = if offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
+            append
+        } else {
+            offset
+        };
+        if range_type == 0 {
+            let length = if count == u32::MAX { 32 } else { count.min(32) };
+            for index in 0..length {
+                if let Ok(cell) = u16::try_from(start.saturating_add(index)) {
+                    cells.push(cell);
+                }
             }
         }
+        append = append.saturating_add(if count == u32::MAX { 32 } else { count });
     }
     (total, cells)
 }
@@ -1972,6 +1989,41 @@ mod srv_range_tests {
             srv_range_cells(&[[0, u32::MAX, 0, 0, 0]]),
             (u32::MAX, (0..32).collect())
         );
+    }
+
+    #[test]
+    fn an_append_range_offset_continues_after_the_previous_range() {
+        let ranges = [
+            [0, 2, 0, 0, u32::MAX],
+            [2, 3, 0, 0, u32::MAX],
+            [0, 1, 0, 0, u32::MAX],
+        ];
+        assert_eq!(srv_range_cells(&ranges), (6, vec![0, 1, 5]));
+    }
+
+    #[test]
+    fn the_frame_300_composite_table_resolves_its_srv_cell() {
+        // diag-d frame 300: table slot 0 offset 0x159e200, stride 32; the
+        // composite's SRV is cell 1. Its host dwords (diag-d:5453) resolve to
+        // title 0xd5cd70000, the 3840x2160 offscreen.
+        let cell_words = [
+            0xece0_0000u32,
+            0x0000_0002,
+            0x0007_0020,
+            0x3008_0b1a,
+            0x1542_0eff,
+            0x0000_086f,
+            0x0300_0000,
+            0x0000_0000,
+        ];
+        assert_eq!(
+            u64::from(cell_words[0]) | (u64::from(cell_words[1]) << 32),
+            0x0000_0002_ece0_0000
+        );
+        let (_, cells) = srv_range_cells(&[[0, 30, 0, 0, u32::MAX]]);
+        assert!(cells.contains(&1));
+        let stride = 32u64;
+        assert_eq!(0x159e200u64 + stride, 0x159e220);
     }
 }
 
@@ -11870,23 +11922,25 @@ fn dump_dred(device: *mut c_void, reason: i32) {
         eprintln!("D3D12-DRED unavailable hr={hr:#x} (RIPTIDE_DRED needs Windows 10 2004+)");
         return;
     }
-    let mut page = DredPageFaultOutput {
-        page_fault_va: 0,
-        existing: std::ptr::null(),
-        recent_freed: std::ptr::null(),
-    };
-    let get_page_fault = unsafe {
-        host_method::<unsafe extern "system" fn(*mut c_void, *mut DredPageFaultOutput)>(dred, 4)
-    };
-    // SAFETY: a live DRED interface and its own out structure.
-    unsafe { get_page_fault(dred, &mut page) };
-    eprintln!(
-        "D3D12-DRED page-fault va={:#x} existing={:#x} recent_freed={:#x}",
-        page.page_fault_va, page.existing as usize, page.recent_freed as usize
-    );
-    dump_dred_nodes("existing", page.existing);
-    dump_dred_nodes("recent-freed", page.recent_freed);
     if dred_level() >= 2 {
+        let mut page = DredPageFaultOutput {
+            page_fault_va: 0,
+            existing: std::ptr::null(),
+            recent_freed: std::ptr::null(),
+        };
+        let get_page_fault = unsafe {
+            host_method::<unsafe extern "system" fn(*mut c_void, *mut DredPageFaultOutput)>(dred, 4)
+        };
+        // SAFETY: a live DRED interface and its own out structure.
+        unsafe { get_page_fault(dred, &mut page) };
+        eprintln!(
+            "D3D12-DRED page-fault va={:#x} existing={:#x} recent_freed={:#x}",
+            page.page_fault_va, page.existing as usize, page.recent_freed as usize
+        );
+        dump_dred_nodes("existing", page.existing);
+        dump_dred_nodes("recent-freed", page.recent_freed);
+    }
+    if dred_level() >= 1 {
         let mut crumbs = DredBreadcrumbsOutput {
             head: std::ptr::null(),
         };
@@ -11924,7 +11978,7 @@ fn dump_dred(device: *mut c_void, reason: i32) {
         }
         if walked == 0 {
             eprintln!(
-                "D3D12-DRED breadcrumbs none (auto-breadcrumbs may need level 2 and a removed device)"
+                "D3D12-DRED breadcrumbs none (auto-breadcrumbs may need level 1 and a removed device)"
             );
         }
     }
