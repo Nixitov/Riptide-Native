@@ -8145,6 +8145,62 @@ fn validate_host_view(kind: HostViewKind, desc: *const c_void, resource_width: u
     }
 }
 
+/// `ID3D12Resource::GetDesc` (vtable slot 10). On MS x64 a struct return takes
+/// a hidden out-pointer: `fn(this, *mut D3D12_RESOURCE_DESC) -> *mut
+/// D3D12_RESOURCE_DESC`.
+type HostResourceGetDesc =
+    unsafe extern "system" fn(*mut c_void, *mut ResourceDesc) -> *mut ResourceDesc;
+
+static RESOURCE_WIDTH_CACHE: OnceLock<Mutex<HashMap<usize, u64>>> = OnceLock::new();
+static RESOURCE_SIZE_MISMATCH: AtomicU64 = AtomicU64::new(0);
+
+fn resource_width_cache() -> &'static Mutex<HashMap<usize, u64>> {
+    RESOURCE_WIDTH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The real `D3D12_RESOURCE_DESC.Width` of a host resource (cached by pointer).
+fn host_resource_width(resource: *mut c_void) -> Option<u64> {
+    if resource.is_null() {
+        return None;
+    }
+    let key = resource as usize;
+    if let Some(&width) = resource_width_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+    {
+        return Some(width);
+    }
+    // SAFETY: the caller passes a live host resource; the hidden out-pointer
+    // receives the 56-byte description.
+    let get = unsafe { host_method::<HostResourceGetDesc>(resource, pc::resource::GET_DESC) };
+    let mut desc = ResourceDesc::default();
+    // SAFETY: as above.
+    let returned = unsafe { get(resource, &mut desc) };
+    if returned.is_null() {
+        return None;
+    }
+    resource_width_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(key, desc.width);
+    Some(desc.width)
+}
+
+/// The real width, logging when the registry's recorded size is wrong.
+fn checked_resource_width(resource: *mut c_void, recorded: u64) -> u64 {
+    let Some(real) = host_resource_width(resource) else {
+        return recorded;
+    };
+    if real != recorded && debug_layer_enabled() {
+        let n = RESOURCE_SIZE_MISMATCH.fetch_add(1, Ordering::Relaxed);
+        if n < 16 {
+            eprintln!("RESOURCE-SIZE-MISMATCH ptr={resource:p} recorded={recorded} real={real}");
+        }
+    }
+    real
+}
+
 /// The one place a host `Create*View` is called with a view built from decoded
 /// or translated data: validate the final struct against the real host
 /// resource width, write nothing on failure, and (under the debug layer) name
@@ -8165,6 +8221,9 @@ fn create_host_view_checked(
     if !matches!(kind, HostViewKind::Cbv) && resource.is_null() {
         return false;
     }
+    // The registry's recorded size can pair a page's byte count with a small
+    // placed view's pointer (id 31): the resource itself is the authority.
+    let resource_width = checked_resource_width(resource, resource_width);
     if !validate_host_view(kind, desc, resource_width) {
         // SAFETY: the caller passes at least 12 dwords of description.
         let words = unsafe { std::slice::from_raw_parts(desc as *const u32, 12) };
@@ -8771,6 +8830,29 @@ mod buffer_srv_tests {
     #[test]
     fn a_misaligned_unformatted_v_hash_has_no_view() {
         assert_eq!(buffer_srv_plan(&buffer(0), 0x408, 0x1_0000), None);
+    }
+
+    #[test]
+    fn a_view_that_fits_the_recorded_page_but_not_the_real_resource_is_rejected() {
+        // id 31: the record said 64 KiB (the page) while GetDesc says 104 B
+        // (the placed view the host pointer really is).
+        let desc = ShaderResourceViewDesc {
+            format: 25,
+            view_dimension: 1,
+            shader4_component_mapping: 0x1688,
+            _pad: 0,
+            data: SrvData {
+                buffer: BufferSrvDesc {
+                    first_element: 2048,
+                    num_elements: 256,
+                    structure_byte_stride: 0,
+                    flags: 0,
+                },
+            },
+        };
+        let ptr = &desc as *const _ as *const c_void;
+        assert!(validate_host_view(HostViewKind::Srv, ptr, 0x1_0000));
+        assert!(!validate_host_view(HostViewKind::Srv, ptr, 104));
     }
 
     #[test]
@@ -30116,9 +30198,9 @@ fn resource_containing_gpu(address: u64) -> Option<(*mut ResourceObject, u64, u6
         }
         // The host resource's own byte size: the runtime validates a view
         // against this, not the console width (a 104-byte placed view can
-        // carry a much larger console width). The page-pool page is larger
-        // than the view it materialised, which is what a V# base names.
-        let size = object.host_bytes;
+        // carry a much larger console width). GetDesc is the authority; the
+        // record can pair a page's byte count with the small view's pointer.
+        let size = checked_resource_width(object.host, object.host_bytes);
         if size == 0 {
             continue;
         }
@@ -30157,8 +30239,8 @@ fn resource_covering_gpu(address: u64, size: u64) -> Option<(*mut ResourceObject
             continue;
         }
         // The host resource's own byte size: the runtime validates a view
-        // against this, not the console width.
-        let size = object.host_bytes;
+        // against this, not the console width. GetDesc is the authority.
+        let size = checked_resource_width(object.host, object.host_bytes);
         if size == 0 {
             continue;
         }
