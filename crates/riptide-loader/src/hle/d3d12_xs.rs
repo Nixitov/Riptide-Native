@@ -18745,12 +18745,24 @@ fn read_plane_after(present_submit: u64) {
     // SAFETY: the map returned `bytes` readable bytes.
     let pixels = unsafe { std::slice::from_raw_parts(pointer as *const u8, bytes as usize) };
     let nonzero = pixels.iter().filter(|&&byte| byte != 0).count();
+    // A red clear is (255, 0, 0, 255): counting those pixels tells the
+    // composite clear probe apart from a black write.
+    let red = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && pixel[1] < 50 && pixel[2] < 50)
+        .count();
+    let first = pixels
+        .get(0..4)
+        .map(|slice| [slice[0], slice[1], slice[2], slice[3]])
+        .unwrap_or([0; 4]);
     let unmap =
         unsafe { host_method::<HostResourceUnmap>(resource as *mut c_void, pc::resource::UNMAP) };
     // SAFETY: the same mapping.
     unsafe { unmap(resource as *mut c_void, 0, std::ptr::null()) };
     eprintln!(
-        "D3D12-PLANE-AFTER frame={} nonzero={nonzero} bytes={bytes}",
+        "D3D12-PLANE-AFTER frame={} nonzero={nonzero} red={red} first={first:?} bytes={bytes}",
         frame_count()
     );
 }
@@ -20962,6 +20974,15 @@ struct ListObject {
     target_handles: [u64; 8],
     target_resources: [usize; 8],
     target_count: u32,
+    /// The host RTV CPU handles the last bind translated to, so a probe clears
+    /// exactly the descriptor the draw has bound rather than re-deriving it.
+    target_host_handles: [u64; 8],
+    /// The viewport and scissor this list last set on the host, so a probe
+    /// reports the state this draw uses rather than another list's.
+    viewport: [f32; 6],
+    scissor: [i32; 4],
+    viewport_set: bool,
+    scissor_set: bool,
     /// The last shader-visible heap, for the live descriptor-table dump.
     heap_record: HeapRecord,
     /// The last root-view address per root parameter.
@@ -22108,7 +22129,10 @@ extern "system" fn list_reset(
             // positive on frames that never bound a target.
             (*this).target_handles = [0; 8];
             (*this).target_resources = [0; 8];
+            (*this).target_host_handles = [0; 8];
             (*this).target_count = 0;
+            (*this).viewport_set = false;
+            (*this).scissor_set = false;
             LAST_UI_TARGET.store(0, Ordering::Relaxed);
         }
         // SAFETY: checked non-null; keep the allocator the list now uses.
@@ -22727,6 +22751,7 @@ extern "system" fn list_targets(
             unsafe {
                 (*this).target_handles[index] = title;
                 (*this).target_resources[index] = resource;
+                (*this).target_host_handles[index] = host_handle;
             }
             transition_target_to_render_target(host, resource);
         }
@@ -25110,6 +25135,115 @@ fn upload_rect_ia(this: *mut ListObject, key: u64, bytes: &[u8]) -> Option<u64> 
     Some(gpu)
 }
 
+/// `RIPTIDE_COMPOSITE_CLEAR_RED=1`: clear the exact host RTV the composite
+/// draw has bound to red, in the same list right before the draw. If the
+/// plane-after copy then reads red, the bound RTV is the plane and the draw
+/// rasterises nothing; if it stays zero, the bound RTV is not the plane.
+fn composite_clear_red(this: *mut ListObject, host: *mut c_void, title_handle: u64) {
+    // SAFETY: the list is live for the draw.
+    let host_handle = unsafe { (*this).target_host_handles[0] };
+    let resource = rtv_resources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&title_handle)
+        .copied()
+        .unwrap_or(0);
+    if host_handle == 0 || resource == 0 {
+        eprintln!(
+            "COMPOSITE-CLEAR-RED skip title={title_handle:#x} host_handle={host_handle:#x} resource={resource:#x}"
+        );
+        return;
+    }
+    transition_target_to_render_target(host, resource);
+    let color = [1.0f32, 0.0, 0.0, 1.0];
+    let clear = unsafe {
+        host_method::<HostClearRenderTargetView>(host, pc::list::CLEAR_RENDER_TARGET_VIEW)
+    };
+    // SAFETY: a live list, the bound host RTV CPU handle, four floats and the
+    // whole resource (no rectangles).
+    unsafe { clear(host, host_handle, color.as_ptr(), 0, std::ptr::null()) };
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+        eprintln!(
+            "COMPOSITE-CLEAR-RED frame={} title={title_handle:#x} host_handle={host_handle:#x} resource={resource:#x}",
+            frame_count()
+        );
+    }
+}
+
+static COMPOSITE_CHECK_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// Read-only report of what the composite draw actually has: the bound RTV
+/// handle and its resource against the plane, the console/host topology, the
+/// expanded vertex count and the first rectangle's corners, the per-list
+/// viewport/scissor, and the VS input path.
+fn composite_check(
+    this: *mut ListObject,
+    native: &crate::hle::native_bind::ListNative,
+    source: &[u8],
+    expanded: &[u8],
+    stride: usize,
+) {
+    if COMPOSITE_CHECK_LOGGED.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    // SAFETY: the list is live for the draw.
+    let (title_handle, host_handle, plane, count, viewport, scissor, viewport_set, scissor_set) = unsafe {
+        (
+            (*this).target_handles[0],
+            (*this).target_host_handles[0],
+            (*this).target_resources[0],
+            (*this).target_count,
+            (*this).viewport,
+            (*this).scissor,
+            (*this).viewport_set,
+            (*this).scissor_set,
+        )
+    };
+    let rtv_resource = rtv_resources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&title_handle)
+        .copied()
+        .unwrap_or(0);
+    let console_topology = LAST_CONSOLE_TOPOLOGY.load(Ordering::Relaxed);
+    let host_topology = LAST_TOPOLOGY.load(Ordering::Relaxed);
+    let vertices_in = source.len().checked_div(stride).unwrap_or(0);
+    let vertices_out = expanded.len().checked_div(stride).unwrap_or(0);
+    let f = |bytes: &[u8], vertex: usize, component: usize| -> f32 {
+        let at = vertex * stride + component * 4;
+        bytes
+            .get(at..at + 4)
+            .map(|slice| f32::from_le_bytes(slice.try_into().expect("4 bytes")))
+            .unwrap_or(f32::NAN)
+    };
+    let vs_len = native
+        .binding
+        .pipeline
+        .vs
+        .as_ref()
+        .map(|vs| vs.dxil.len())
+        .unwrap_or(0);
+    let layout = native.binding.pipeline.input_layout.len();
+    eprintln!(
+        "COMPOSITE-CHECK frame={} targets={count} title_handle={title_handle:#x} host_handle={host_handle:#x} rtv_resource={rtv_resource:#x} plane={plane:#x} rtv_is_plane={} console_topology={console_topology} host_topology={host_topology} vertices_in={vertices_in} vertices_out={vertices_out} stride={stride} viewport={viewport:?} scissor={scissor:?} viewport_set={viewport_set} scissor_set={scissor_set} vs_len={vs_len} input_layout={layout} src=({},{},{})/({},{},{})/({},{},{}) out_v3=({},{},{})",
+        frame_count(),
+        rtv_resource == plane,
+        f(source, 0, 0),
+        f(source, 0, 1),
+        f(source, 0, 2),
+        f(source, 1, 0),
+        f(source, 1, 1),
+        f(source, 1, 2),
+        f(source, 2, 0),
+        f(source, 2, 1),
+        f(source, 2, 2),
+        f(expanded, 5, 0),
+        f(expanded, 5, 1),
+        f(expanded, 5, 2),
+    );
+}
+
 /// Draws a console rectangle list: each rectangle's three corners become two
 /// triangles, with the fourth corner made here. Returns true when the draw was
 /// issued this way.
@@ -25187,6 +25321,17 @@ fn draw_rectangles(
     if composite {
         COMPOSITE_LIST.store(this as usize, Ordering::Relaxed);
         PLANE_HOST.store(target, Ordering::Relaxed);
+        let probe = std::env::var_os("RIPTIDE_COMPOSITE_CLEAR_RED").is_some()
+            || std::env::var_os("RIPTIDE_COMPOSITE_CHECK").is_some()
+            || std::env::var_os("RIPTIDE_PLANE_AFTER_COMPOSITE").is_some();
+        if probe {
+            // SAFETY: the list is live for the draw.
+            let title_handle = unsafe { (*this).target_handles[0] };
+            if std::env::var_os("RIPTIDE_COMPOSITE_CLEAR_RED").is_some() {
+                composite_clear_red(this, host, title_handle);
+            }
+            composite_check(this, native, &bytes, &expanded, stride as usize);
+        }
     }
     // `RIPTIDE_COMPOSITE_RED=1`: the composite draw's PS is replaced by a
     // solid-red PS for this draw only, then the original PSO is restored.
@@ -27596,6 +27741,11 @@ extern "system" fn list_viewports(
         *LAST_VIEWPORT
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = viewport;
+        // SAFETY: the list is live for the call.
+        unsafe {
+            (*this).viewport = viewport;
+            (*this).viewport_set = true;
+        }
     }
     S_OK as u32 as u64
 }
@@ -27628,6 +27778,11 @@ extern "system" fn list_scissors(
         *LAST_SCISSOR
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = rect;
+        // SAFETY: the list is live for the call.
+        unsafe {
+            (*this).scissor = rect;
+            (*this).scissor_set = true;
+        }
     }
     S_OK as u32 as u64
 }
@@ -29027,6 +29182,11 @@ extern "system" fn create_command_list_x(
         target_handles: [0; 8],
         target_resources: [0; 8],
         target_count: 0,
+        target_host_handles: [0; 8],
+        viewport: [0.0; 6],
+        scissor: [0; 4],
+        viewport_set: false,
+        scissor_set: false,
         heap_record: HeapRecord::default(),
         root_views: [0; 8],
         marker_draws: AtomicU64::new(0),
@@ -40650,6 +40810,11 @@ mod tests {
             target_handles: [0; 8],
             target_resources: [0; 8],
             target_count: 0,
+            target_host_handles: [0; 8],
+            viewport: [0.0; 6],
+            scissor: [0; 4],
+            viewport_set: false,
+            scissor_set: false,
             heap_record: HeapRecord::default(),
             root_views: [0; 8],
             marker_draws: AtomicU64::new(0),
@@ -45547,6 +45712,38 @@ mod rect_tests {
         expand_rects(&src, &mut dst, 4, &[(0, 28)]);
 
         assert_eq!(&dst[20..24], &[32, 32, 44, 255]);
+    }
+
+    #[test]
+    fn the_composite_fullscreen_rect_expands_to_the_screen_rectangle() {
+        // The composite's IA buffer (logged `IA-REALITY` at 0x619df10): three
+        // corners of a fullscreen rectangle, position + NaN + uv, stride 24.
+        let mut src = Vec::new();
+        for (p, uv) in [
+            ([0.0f32, 0.0, 0.0], [0.0f32, 0.0]),
+            ([0.0, 2160.0, 0.0], [0.0, 1.0]),
+            ([3840.0, 2160.0, 0.0], [1.0, 1.0]),
+        ] {
+            push_f32(&mut src, &[p[0], p[1], p[2], f32::NAN, uv[0], uv[1]]);
+        }
+        let mut dst = vec![0u8; 6 * 24];
+        // POSITION is R32G32B32_FLOAT (6), TEXCOORD is R32G32_FLOAT (16).
+        expand_rects(&src, &mut dst, 24, &[(0, 6), (16, 16)]);
+        // The fourth corner is the missing bottom-right (3840, 0) with uv
+        // (1, 0). v1 + v2 - v0 would be (3840, 4320), off-screen.
+        assert_eq!(read_f32(&dst, 5, 0, 24), 3840.0);
+        assert_eq!(read_f32(&dst, 5, 1, 24), 0.0);
+        assert_eq!(read_f32(&dst, 5, 4, 24), 1.0);
+        assert_eq!(read_f32(&dst, 5, 5, 24), 0.0);
+        // Both triangles cover the rectangle and turn the same way.
+        let area = |a: usize, b: usize, c: usize| {
+            let x = |v: usize| read_f32(&dst, v, 0, 24);
+            let y = |v: usize| read_f32(&dst, v, 1, 24);
+            (x(b) - x(a)) * (y(c) - y(a)) - (y(b) - y(a)) * (x(c) - x(a))
+        };
+        assert_ne!(area(0, 1, 2), 0.0);
+        assert_ne!(area(3, 4, 5), 0.0);
+        assert_eq!(area(0, 1, 2).signum(), area(3, 4, 5).signum());
     }
 
     #[test]
