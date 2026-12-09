@@ -2538,13 +2538,11 @@ mod windows_impl {
         })
     }
 
-    /// Diagnostic: dump the RIP and the return addresses on every other
-    /// thread's stack. Called just before the title's stall watchdog
-    /// `__fastfail`s so the call the main loop is blocked in is named. Each
-    /// thread is suspended only long enough to copy the registers and a fixed
-    /// window of its stack; formatting happens after it resumes, so a
-    /// suspended thread never holds a heap lock this thread needs.
-    fn log_thread_stacks() {
+    /// Captures every other thread's RIP and unwound frames. Each thread is
+    /// suspended only long enough to copy the registers and a fixed window of
+    /// its stack; the frame vector is built after it resumes, so a suspended
+    /// thread never holds a heap lock this thread needs.
+    fn capture_threads() -> Vec<riptide_loader::hle::thread_watch::CapturedThread> {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Diagnostics::Debug::{
             CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry,
@@ -2557,15 +2555,28 @@ mod windows_impl {
             GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread,
             THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
         };
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtQueryInformationThread(
+                thread: *mut c_void,
+                class: u32,
+                info: *mut c_void,
+                len: u32,
+                ret: *mut u32,
+            ) -> i32;
+        }
+        // `ThreadQuerySetWin32StartAddress`.
+        const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
+        let mut threads = Vec::new();
         // SAFETY: plain queries of our own process; each thread is resumed
-        // before any allocation or logging.
+        // before any allocation.
         unsafe {
             let process = GetCurrentProcessId();
             let current = GetCurrentThreadId();
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if snapshot.is_null() || snapshot as isize == -1 {
-                eprintln!("STALL-THREAD snapshot failed");
-                return;
+                eprintln!("THREAD-STACK snapshot failed");
+                return threads;
             }
             let mut entry: THREADENTRY32 = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
@@ -2578,8 +2589,18 @@ mod windows_impl {
                             entry.th32ThreadID,
                         );
                         if !handle.is_null() {
+                            let mut start = 0usize;
+                            let mut ignored = 0u32;
+                            let _ = NtQueryInformationThread(
+                                handle,
+                                THREAD_QUERY_SET_WIN32_START_ADDRESS,
+                                &mut start as *mut usize as *mut c_void,
+                                std::mem::size_of::<usize>() as u32,
+                                &mut ignored,
+                            );
                             let mut rip = 0usize;
                             let mut rsp = 0usize;
+                            let mut identity = 0u64;
                             let mut stack = [0usize; 24];
                             let mut depth = 0usize;
                             if SuspendThread(handle) != u32::MAX {
@@ -2593,6 +2614,17 @@ mod windows_impl {
                                     // slots into the chain.
                                     let mut walk = context;
                                     let mut history: UNWIND_HISTORY_TABLE = std::mem::zeroed();
+                                    let mut identity_base = 0u64;
+                                    let identity_entry = RtlLookupFunctionEntry(
+                                        walk.Rip,
+                                        &mut identity_base,
+                                        &mut history,
+                                    );
+                                    identity = if identity_entry.is_null() {
+                                        walk.Rip & !0xfff
+                                    } else {
+                                        identity_entry as u64
+                                    };
                                     for slot in stack.iter_mut() {
                                         let pc = walk.Rip as usize;
                                         if pc < 0x1000 {
@@ -2639,43 +2671,20 @@ mod windows_impl {
                                 ResumeThread(handle);
                             }
                             CloseHandle(handle);
-                            let mut frames = Vec::new();
+                            let mut frames = Vec::with_capacity(depth);
                             for slot in stack.iter().take(depth) {
-                                if *slot < 0x1000 {
-                                    continue;
-                                }
-                                if let Some((base, name)) = module_at(*slot) {
-                                    frames.push(format!(
-                                        "{}+{:#x}",
-                                        name.rsplit('\\').next().unwrap_or(&name),
-                                        *slot - base
-                                    ));
-                                    if frames.len() >= 16 {
-                                        break;
-                                    }
+                                if *slot >= 0x1000 {
+                                    frames.push(*slot);
                                 }
                             }
-                            let where_rip = module_at(rip)
-                                .map(|(base, name)| {
-                                    format!(
-                                        "{}+{:#x}",
-                                        name.rsplit('\\').next().unwrap_or(&name),
-                                        rip - base
-                                    )
-                                })
-                                .unwrap_or_else(|| format!("{rip:#x}"));
-                            eprintln!(
-                                "STALL-THREAD {}tid={} rip={rip:#x} {where_rip} rsp={rsp:#x} stack=[{}]",
-                                if entry.th32ThreadID as usize
-                                    == LAST_BEAT_TID.load(Ordering::Relaxed)
-                                {
-                                    "[BEAT] "
-                                } else {
-                                    ""
-                                },
-                                entry.th32ThreadID,
-                                frames.join(", ")
-                            );
+                            threads.push(riptide_loader::hle::thread_watch::CapturedThread {
+                                tid: entry.th32ThreadID,
+                                start,
+                                rip,
+                                rsp,
+                                identity,
+                                frames,
+                            });
                         }
                     }
                     if Thread32Next(snapshot, &mut entry) == 0 {
@@ -2685,6 +2694,55 @@ mod windows_impl {
             }
             CloseHandle(snapshot);
         }
+        threads
+    }
+
+    /// Diagnostic: dump the RIP and the return addresses on every other
+    /// thread's stack. Called just before the title's stall watchdog
+    /// `__fastfail`s so the call the main loop is blocked in is named.
+    fn log_thread_stacks() {
+        for thread in capture_threads() {
+            let mut frames = Vec::new();
+            for &slot in &thread.frames {
+                if let Some((base, name)) = module_at(slot) {
+                    frames.push(format!(
+                        "{}+{:#x}",
+                        name.rsplit('\\').next().unwrap_or(&name),
+                        slot - base
+                    ));
+                    if frames.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+            let where_rip = module_at(thread.rip)
+                .map(|(base, name)| {
+                    format!(
+                        "{}+{:#x}",
+                        name.rsplit('\\').next().unwrap_or(&name),
+                        thread.rip - base
+                    )
+                })
+                .unwrap_or_else(|| format!("{:#x}", thread.rip));
+            eprintln!(
+                "STALL-THREAD {}tid={} rip={:#x} {where_rip} rsp={:#x} stack=[{}]",
+                if thread.tid as usize == LAST_BEAT_TID.load(Ordering::Relaxed) {
+                    "[BEAT] "
+                } else {
+                    ""
+                },
+                thread.tid,
+                thread.rip,
+                thread.rsp,
+                frames.join(", ")
+            );
+        }
+    }
+
+    /// `RIPTIDE_THREAD_WATCH=1`: every five seconds, print the title threads
+    /// whose RIP has not left one function for ten seconds, with their stacks.
+    fn spawn_thread_watch() {
+        riptide_loader::hle::thread_watch::spawn_if_enabled(capture_threads);
     }
 
     fn runner_range() -> (usize, usize) {
@@ -6007,6 +6065,7 @@ mod windows_impl {
         riptide_loader::boot::spawn_memory_guard();
         riptide_loader::boot::raise_timer_resolution();
         spawn_stack_sampler();
+        spawn_thread_watch();
         std::fs::create_dir_all(cache).with_context(|| format!("creating {}", cache.display()))?;
         let bytes = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
         let prepared = prepare(&bytes)?;
