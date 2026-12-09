@@ -928,13 +928,6 @@ mod tail_cbv_tests {
     }
 
     #[test]
-    fn a_cbv_size_is_rounded_up_to_256_bytes() {
-        assert_eq!(cbv_size(1024), 1024);
-        assert_eq!(cbv_size(100), 256);
-        assert_eq!(cbv_size(257), 512);
-    }
-
-    #[test]
     fn a_cbv_location_must_be_256_byte_aligned() {
         assert!(cbv_aligned(0x3033_cc000));
         assert!(!cbv_aligned(0x3033_cc010));
@@ -6629,11 +6622,6 @@ fn buffer_bytes(buffer: &crate::hle::rdna_desc::BufferDesc) -> u32 {
     buffer.num_records.saturating_mul(unit)
 }
 
-/// A CBV's SizeInBytes: a multiple of 256, at least 256.
-fn cbv_size(bytes: u32) -> u32 {
-    bytes.max(1).next_multiple_of(256)
-}
-
 /// Whether a buffer base can be a CBV BufferLocation (256-byte aligned).
 fn cbv_aligned(base: u64) -> bool {
     base.is_multiple_of(256)
@@ -6688,6 +6676,33 @@ fn tail_binds() -> &'static Mutex<TailBinds> {
     TAIL_BINDS.get_or_init(|| Mutex::new(TailBinds::default()))
 }
 
+/// Per heap cell, whether a bound table's root range makes it a CBV (true) or
+/// an SRV (false). Persistent: a shader can read a table a later submit bound.
+static TAIL_TABLE_CBV: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+
+fn tail_table_cbv() -> &'static Mutex<HashMap<u64, bool>> {
+    TAIL_TABLE_CBV.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Remember a bound table's cell kinds. `None` (root signature not read) keeps
+/// the old descriptor heuristic.
+fn note_tail_table_kind(offset: u64, range: u64, stride: u64, srv_cells: Option<&[u16]>) {
+    let Some(srv_cells) = srv_cells else {
+        return;
+    };
+    let mut map = tail_table_cbv()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if map.len().saturating_add(range as usize) > (1 << 16) {
+        map.clear();
+    }
+    let base = offset / stride.max(1);
+    for cell in 0..range {
+        let prefer_cbv = !srv_cells.contains(&u16::try_from(cell).unwrap_or(u16::MAX));
+        map.insert(base.saturating_add(cell), prefer_cbv);
+    }
+}
+
 /// Whether a bound range reaches past the cells the title's shadow backs. Only
 /// that region needs the pre-submit re-sync: the backed cells were copied at
 /// the bind and the title writes them through the same shadow.
@@ -6724,8 +6739,8 @@ fn sync_tail_binds() {
     }
     let started = Instant::now();
     let mut cells = 0u64;
-    for index in 0..binds.len() {
-        let bind = &binds[index];
+    let mut pages = HashSet::new();
+    for bind in &binds {
         let record = bind.record;
         if !tail_bind_in_place(record, bind.offset, bind.count) {
             continue;
@@ -6740,10 +6755,12 @@ fn sync_tail_binds() {
         );
         cells += mirrored;
         // The ring writes a whole page at a time; cells past the bound range
-        // (the shader's direct index) are translated from the same page. A page
-        // can hold several tables of different range types, so each cell uses
-        // the table that contains it.
-        sync_tail_page(record, bind.offset, &binds, bind.srv_cells.as_deref());
+        // (the shader's direct index) are translated from the same page. Read
+        // each page once per submit, however many binds share it.
+        let page = (record.start.saturating_add(bind.offset)) & !(TAIL_PAGE_BYTES - 1);
+        if pages.insert(page) {
+            sync_tail_page(record, bind.offset, bind.srv_cells.as_deref());
+        }
         let span_cells = u64::from(record.logical_count);
         let reserved = table_window_reserved_start(record);
         for cell in skipped {
@@ -6785,7 +6802,7 @@ fn tail_page_shadow() -> &'static Mutex<HashMap<u64, Vec<u8>>> {
 /// a host CBV (or SRV when the root range says SRV), a T# an SRV, and a cell
 /// that decodes as neither a null of the same kind. Only cells that changed
 /// since the previous submit are written.
-fn sync_tail_page(record: HeapRecord, offset: u64, binds: &[TailBind], srv_cells: Option<&[u16]>) {
+fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
     let stride = u64::from(record.stride.max(1));
     if stride != 32 {
         return;
@@ -6840,26 +6857,21 @@ fn sync_tail_page(record: HeapRecord, offset: u64, binds: &[TailBind], srv_cells
             continue;
         }
         let cell_byte = page.saturating_sub(record.start) + cell * stride;
-        // The table that contains this cell names its register type; a page
-        // can hold an SRV table and a CBV table at once.
-        let table = binds.iter().find(|bind| {
-            bind.record.start == record.start
-                && cell_byte >= bind.offset
-                && cell_byte
-                    < bind
-                        .offset
-                        .saturating_add(bind.count.saturating_mul(stride))
-        });
-        let prefer_cbv = match table {
-            Some(bind) => bind.srv_cells.as_ref().is_some_and(|cells| {
-                let index = (cell_byte - bind.offset) / stride;
-                !cells.contains(&u16::try_from(index).unwrap_or(u16::MAX))
-            }),
-            None => srv_cells.is_some_and(|cells| {
-                let index = cell_byte.saturating_sub(offset) / stride;
-                !cells.contains(&u16::try_from(index).unwrap_or(u16::MAX))
-            }),
-        };
+        let index = cell_byte / stride;
+        // The table that contains this cell names its register type. The map
+        // is persistent, so a table bound in an earlier submit still counts;
+        // a cell no bind ever named falls back to this bind's range type.
+        let prefer_cbv = tail_table_cbv()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&index)
+            .copied()
+            .unwrap_or_else(|| {
+                srv_cells.is_some_and(|cells| {
+                    let local = cell_byte.saturating_sub(offset) / stride;
+                    !cells.contains(&u16::try_from(local).unwrap_or(u16::MAX))
+                })
+            });
         write_tail_cell(host_page.saturating_add(cell * stride), words, prefer_cbv);
         translated += 1;
     }
@@ -6998,6 +7010,12 @@ fn mirror_bound_table(
     }
     let range = declared.clamp(4, 32);
     let srv_cells = root_srv_cells(this, label, slot);
+    note_tail_table_kind(
+        offset,
+        range,
+        u64::from(record.stride.max(1)),
+        srv_cells.as_deref(),
+    );
     if tail_bind_in_place(record, offset, range) {
         tail_binds()
             .lock()
@@ -7874,6 +7892,18 @@ fn create_decoded_image_view(dst: u64, image: &crate::hle::rdna_desc::ImageDesc)
     if host_resource.is_null() || host_desc.format == 0 {
         return false;
     }
+    // SAFETY: the registry holds live resource wrappers.
+    let host_bytes = unsafe { (*resource).host_bytes.max(1) };
+    if !validate_decoded_view(
+        DecodedView::ImageSrv,
+        host_desc.format,
+        0,
+        0,
+        host_bytes,
+        host_bytes,
+    ) {
+        return false;
+    }
     // A depth target has no sampled SRV in the stand-in format; leave it null.
     if host_desc.flags & 0x2 != 0 {
         return false;
@@ -7927,15 +7957,115 @@ fn create_decoded_image_view(dst: u64, image: &crate::hle::rdna_desc::ImageDesc)
 }
 
 /// Create the host SRV for a decoded title buffer descriptor at `dst`.
+/// Bytes per element of the DXGI formats a buffer view may use.
+fn buffer_element_bytes(format: u32) -> Option<u32> {
+    Some(match format {
+        2 => 16,          // R32G32B32A32_FLOAT
+        10 | 11 => 8,     // R16G16B16A16_FLOAT/UNORM
+        24 | 25 => 4,     // R10G10B10A2_UNORM/UINT
+        28 | 29 => 4,     // R8G8B8A8_UNORM/SRGB
+        41 => 4,          // R32_FLOAT
+        56 => 2,          // R16_UNORM
+        61 => 1,          // R8_UNORM
+        _ => return None, // BC and the remaining formats cannot be a buffer view
+    })
+}
+
+/// The kinds of decoded view we create.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodedView {
+    BufferSrv,
+    ImageSrv,
+    Cbv,
+}
+
+/// Mirror the D3D12 rules for a view built from decoded descriptor data, so an
+/// illegal call can never remove the device: a buffer SRV needs a format (never
+/// UNKNOWN), a raw view needs a 16-byte-aligned offset and 4-byte size, and a
+/// CBV needs a 256-byte-aligned location and size. All must fit the resource.
+fn validate_decoded_view(
+    kind: DecodedView,
+    format: u32,
+    flags: u32,
+    offset: u64,
+    bytes: u64,
+    resource_size: u64,
+) -> bool {
+    if bytes == 0
+        || offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > resource_size)
+    {
+        return false;
+    }
+    match kind {
+        DecodedView::BufferSrv => {
+            if format == 0 {
+                // UNKNOWN is legal only with a StructureByteStride; we never
+                // build that form, so treat it as invalid.
+                return false;
+            }
+            if flags & 1 != 0 {
+                // D3D12_BUFFER_SRV_FLAG_RAW
+                offset.is_multiple_of(16) && bytes.is_multiple_of(4)
+            } else {
+                buffer_element_bytes(format)
+                    .is_some_and(|element| offset.is_multiple_of(u64::from(element)))
+            }
+        }
+        DecodedView::ImageSrv => format != 0,
+        DecodedView::Cbv => cbv_aligned(offset) && bytes.is_multiple_of(256),
+    }
+}
+
+/// The SRV fields for a decoded V#: `(Format, Flags, FirstElement,
+/// NumElements)`, or `None` when neither a typed nor a raw view can express
+/// it. A typed view uses the V# format and element index; an unformatted or
+/// misaligned one uses a 16-byte-aligned raw view (R32_TYPELESS + RAW).
+fn buffer_srv_plan(
+    buffer: &crate::hle::rdna_desc::BufferDesc,
+    offset: u64,
+    resource_size: u64,
+) -> Option<(u32, u32, u64, u64)> {
+    let want = u64::from(buffer_bytes(buffer).max(1));
+    let bytes = want.min(resource_size.saturating_sub(offset)).max(1);
+    let typed = crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format)
+        .and_then(|dxgi| buffer_element_bytes(dxgi).map(|element| (dxgi, element)));
+    let (format, flags, first, count) = if let Some((dxgi, element)) = typed
+        && offset.is_multiple_of(u64::from(element))
+    {
+        let first = offset / u64::from(element);
+        let count = if buffer.stride == 0 {
+            bytes / u64::from(element)
+        } else {
+            u64::from(buffer.num_records)
+        };
+        (dxgi, 0u32, first, count)
+    } else if offset.is_multiple_of(16) {
+        (39u32, 1u32, offset / 4, bytes / 4)
+    } else {
+        return None;
+    };
+    validate_decoded_view(
+        DecodedView::BufferSrv,
+        format,
+        flags,
+        offset,
+        bytes,
+        resource_size,
+    )
+    .then_some((format, flags, first, count))
+}
+
 fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc) -> bool {
     let device = desc_host_device();
     if device == 0 || !desc_readable(dst as usize, 32) {
         return false;
     }
-    let Some(_dxgi) = crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format) else {
-        return false;
-    };
-    let Some((resource, offset, _gpu, _size)) = resource_containing_gpu(buffer.base) else {
+    let want = u64::from(buffer_bytes(buffer).max(1));
+    let Some((resource, offset, _gpu, resource_size)) =
+        resource_covering_gpu(buffer.base, want).or_else(|| resource_containing_gpu(buffer.base))
+    else {
         return false;
     };
     // SAFETY: the registry holds live resource wrappers.
@@ -7943,26 +8073,26 @@ fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDe
     if host_resource.is_null() {
         return false;
     }
-    let stride = buffer.stride;
-    let first = if stride == 0 {
-        offset
-    } else {
-        offset / u64::from(stride)
+    let Some((format, flags, first, count)) = buffer_srv_plan(buffer, offset, resource_size) else {
+        // Neither typed nor raw can express this V#; a null is safer than an
+        // illegal call (id 28 removed the device).
+        return false;
     };
     let mut desc = [0u32; 8];
-    desc[0] = 0; // raw buffer: DXGI_FORMAT_UNKNOWN
+    desc[0] = format;
     desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
     desc[2] = 0x1688;
     desc[3] = u32::try_from(first).unwrap_or(u32::MAX);
-    desc[4] = buffer.num_records;
-    desc[5] = stride;
+    desc[4] = u32::try_from(count).unwrap_or(u32::MAX);
+    desc[5] = 0; // StructureByteStride: raw uses the flag, typed uses elements
+    desc[6] = flags;
     let create = unsafe {
         host_method::<HostCreateView>(
             device as *mut c_void,
             pc::device::CREATE_SHADER_RESOURCE_VIEW,
         )
     };
-    // SAFETY: as above.
+    // SAFETY: the validator checked format, alignment and range.
     unsafe {
         create(
             device as *mut c_void,
@@ -7996,20 +8126,32 @@ fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc)
         .saturating_sub(offset)
         .min(u64::from(u32::MAX)) as u32;
     let bytes = buffer_bytes(buffer).min(available).max(1);
-    let (location, size) = if cbv_aligned(buffer.base) {
-        (buffer.base, cbv_size(bytes))
-    } else {
-        // SAFETY: the registry holds live resource wrappers.
-        let title = unsafe { (*resource).title_address };
-        if title == 0 {
-            return false;
-        }
-        let Some(gpu) = constant_upload(device as *mut c_void, title + offset, bytes, dst) else {
-            return false;
-        };
-        crate::hle::cpu_profile::note_tail_unaligned();
-        (gpu, constant_bytes(bytes))
+    // Always copy through the constant-upload book: its GPU VA is in a
+    // resource we created, so a V# base that lands inside a page view can
+    // never make the CBV range exceed the resource the runtime knows
+    // (id 649). One upload per decoded CBV (a few dozen a run).
+    // SAFETY: the registry holds live resource wrappers.
+    let title = unsafe { (*resource).title_address };
+    if title == 0 {
+        return false;
+    }
+    let Some(location) = constant_upload(device as *mut c_void, title + offset, bytes, dst) else {
+        return false;
     };
+    let size = constant_bytes(bytes);
+    if !cbv_aligned(buffer.base) {
+        crate::hle::cpu_profile::note_tail_unaligned();
+    }
+    if !validate_decoded_view(
+        DecodedView::Cbv,
+        0,
+        0,
+        location,
+        u64::from(size),
+        u64::from(size),
+    ) {
+        return false;
+    }
     let desc = ConstantBufferViewDesc {
         buffer_location: location,
         size_in_bytes: size,
@@ -8249,6 +8391,71 @@ fn gpu_covering(entries: &[(u64, u64)], address: u64, size: u64) -> Option<(usiz
         })
         .max_by_key(|(_, entry)| entry.0)
         .map(|(index, entry)| (index, address - entry.0))
+}
+
+#[cfg(test)]
+mod buffer_srv_tests {
+    use super::*;
+    use crate::hle::rdna_desc::BufferDesc;
+
+    fn buffer(format: u32) -> BufferDesc {
+        BufferDesc {
+            base: 0x3033_c9000,
+            stride: 0,
+            num_records: 256,
+            format,
+        }
+    }
+
+    #[test]
+    fn a_typed_v_hash_uses_its_format_and_element_index() {
+        // 22 is 32_FLOAT, DXGI 41; the offset 0x400 is element 256.
+        assert_eq!(
+            buffer_srv_plan(&buffer(22), 0x400, 0x1_0000),
+            Some((41, 0, 256, 256))
+        );
+    }
+
+    #[test]
+    fn an_unformatted_v_hash_becomes_a_raw_view_when_16_aligned() {
+        assert_eq!(
+            buffer_srv_plan(&buffer(0), 0x400, 0x1_0000),
+            Some((39, 1, 256, 256))
+        );
+    }
+
+    #[test]
+    fn a_misaligned_unformatted_v_hash_has_no_view() {
+        assert_eq!(buffer_srv_plan(&buffer(0), 0x408, 0x1_0000), None);
+    }
+
+    #[test]
+    fn the_validator_rejects_unknown_format_and_an_over_range_cbv() {
+        assert!(!validate_decoded_view(
+            DecodedView::BufferSrv,
+            0,
+            0,
+            0,
+            16,
+            0x100
+        ));
+        assert!(!validate_decoded_view(
+            DecodedView::Cbv,
+            0,
+            0,
+            0x100,
+            0x200,
+            0x1ff
+        ));
+        assert!(validate_decoded_view(
+            DecodedView::Cbv,
+            0,
+            0,
+            0x100,
+            0x200,
+            0x300
+        ));
+    }
 }
 
 #[cfg(test)]
