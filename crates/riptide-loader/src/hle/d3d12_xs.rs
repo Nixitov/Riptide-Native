@@ -1037,7 +1037,14 @@ mod null_fill_tests {
 
     #[test]
     fn the_null_srv_is_a_texture2d_rgba8_view_with_one_mip() {
-        assert_eq!(null_srv_desc(), [28, 4, 0x1688, 0, 1, 0, 0]);
+        let desc = null_srv_desc();
+        assert_eq!(desc.format, 28);
+        assert_eq!(desc.view_dimension, 4);
+        assert_eq!(desc.shader4_component_mapping, 0x1688);
+        // SAFETY: the texture member is plain dwords.
+        let texture = unsafe { desc.data.texture };
+        assert_eq!(texture[0], 0); // MostDetailedMip
+        assert_eq!(texture[1], 1); // MipLevels
     }
 
     #[test]
@@ -6949,7 +6956,14 @@ fn write_null_srv(device: *mut c_void, dst: u64) {
         unsafe { host_method::<HostCreateView>(device, pc::device::CREATE_SHADER_RESOURCE_VIEW) };
     // SAFETY: a live device, a null resource with a valid 2D description, and a
     // host descriptor cell.
-    unsafe { create(device, std::ptr::null_mut(), desc.as_ptr().cast(), dst) };
+    unsafe {
+        create(
+            device,
+            std::ptr::null_mut(),
+            &desc as *const _ as *const c_void,
+            dst,
+        )
+    };
     crate::hle::cpu_profile::note_tail_null();
 }
 
@@ -7921,21 +7935,28 @@ fn create_decoded_image_view(dst: u64, image: &crate::hle::rdna_desc::ImageDesc)
         13 => (5, true),    // TEXTURE2DARRAY
         _ => return false,  // MSAA and the remaining types are not handled
     };
-    let mut desc = [0u32; 10];
-    desc[0] = host_desc.format;
-    desc[1] = dimension;
-    desc[2] = 0x1688; // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
-    desc[3] = image.base_level;
-    desc[4] = (image.last_level + 1)
+    let mut desc = ShaderResourceViewDesc {
+        format: host_desc.format,
+        view_dimension: dimension,
+        shader4_component_mapping: 0x1688,
+        _pad: 0,
+        data: SrvData { texture: [0; 6] },
+    };
+    // SAFETY: a texture-dimension SRV's union is the texture member.
+    let texture = unsafe { &mut desc.data.texture };
+    texture[0] = image.base_level; // MostDetailedMip
+    texture[1] = (image.last_level + 1)
         .saturating_sub(image.base_level)
         .max(1)
-        .min(host_mips - image.base_level);
+        .min(host_mips - image.base_level); // MipLevels
     if array {
-        desc[5] = image.base_array;
-        desc[6] = image
+        texture[2] = image.base_array; // FirstArraySlice
+        texture[3] = image
             .depth
-            .min(u32::from(host_desc.depth_or_array_size).max(1));
+            .min(u32::from(host_desc.depth_or_array_size).max(1)); // ArraySize
+        texture[4] = 0; // PlaneSlice
     }
+    texture[5] = 0; // ResourceMinLODClamp
     let create = unsafe {
         host_method::<HostCreateView>(
             device as *mut c_void,
@@ -7948,7 +7969,7 @@ fn create_decoded_image_view(dst: u64, image: &crate::hle::rdna_desc::ImageDesc)
         create(
             device as *mut c_void,
             host_resource,
-            desc.as_ptr().cast(),
+            &desc as *const _ as *const c_void,
             dst,
         )
     };
@@ -8018,6 +8039,43 @@ fn validate_decoded_view(
     }
 }
 
+/// Validate the exact buffer SRV struct the host will read: format present,
+/// typed/raw alignment, and the declared element range inside the resource.
+fn validate_buffer_srv(
+    desc: &ShaderResourceViewDesc,
+    offset: u64,
+    bytes: u64,
+    resource_size: u64,
+) -> bool {
+    if desc.format == 0 || desc.view_dimension != 1 {
+        return false;
+    }
+    // SAFETY: a buffer-dimension SRV's union is the buffer member.
+    let buffer = unsafe { desc.data.buffer };
+    let raw = buffer.flags & 1 != 0;
+    let element = if raw {
+        4u64
+    } else {
+        match buffer_element_bytes(desc.format) {
+            Some(element) => u64::from(element),
+            None => return false,
+        }
+    };
+    let start = buffer.first_element.saturating_mul(element);
+    let len = u64::from(buffer.num_elements).saturating_mul(element);
+    start == offset
+        && len != 0
+        && bytes <= resource_size.saturating_sub(offset)
+        && start
+            .checked_add(len)
+            .is_some_and(|end| end <= resource_size)
+        && if raw {
+            offset.is_multiple_of(16)
+        } else {
+            offset.is_multiple_of(element)
+        }
+}
+
 /// The SRV fields for a decoded V#: `(Format, Flags, FirstElement,
 /// NumElements)`, or `None` when neither a typed nor a raw view can express
 /// it. A typed view uses the V# format and element index; an unformatted or
@@ -8078,14 +8136,26 @@ fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDe
         // illegal call (id 28 removed the device).
         return false;
     };
-    let mut desc = [0u32; 8];
-    desc[0] = format;
-    desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
-    desc[2] = 0x1688;
-    desc[3] = u32::try_from(first).unwrap_or(u32::MAX);
-    desc[4] = u32::try_from(count).unwrap_or(u32::MAX);
-    desc[5] = 0; // StructureByteStride: raw uses the flag, typed uses elements
-    desc[6] = flags;
+    let desc = ShaderResourceViewDesc {
+        format,
+        view_dimension: 1, // D3D12_SRV_DIMENSION_BUFFER
+        shader4_component_mapping: 0x1688,
+        _pad: 0,
+        data: SrvData {
+            buffer: BufferSrvDesc {
+                first_element: first,
+                num_elements: u32::try_from(count).unwrap_or(u32::MAX),
+                structure_byte_stride: 0,
+                flags,
+            },
+        },
+    };
+    // The validator runs on the exact struct the host will read (id 27/31 came
+    // from a desc whose union was at the wrong offset).
+    let bytes = want.min(resource_size.saturating_sub(offset)).max(1);
+    if !validate_buffer_srv(&desc, offset, bytes, resource_size) {
+        return false;
+    }
     let create = unsafe {
         host_method::<HostCreateView>(
             device as *mut c_void,
@@ -8097,7 +8167,7 @@ fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDe
         create(
             device as *mut c_void,
             host_resource,
-            desc.as_ptr().cast(),
+            &desc as *const _ as *const c_void,
             dst,
         )
     };
@@ -8142,21 +8212,22 @@ fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc)
     if !cbv_aligned(buffer.base) {
         crate::hle::cpu_profile::note_tail_unaligned();
     }
-    if !validate_decoded_view(
-        DecodedView::Cbv,
-        0,
-        0,
-        location,
-        u64::from(size),
-        u64::from(size),
-    ) {
-        return false;
-    }
     let desc = ConstantBufferViewDesc {
         buffer_location: location,
         size_in_bytes: size,
         _pad: 0,
     };
+    // Validate the exact struct the host will read.
+    if !validate_decoded_view(
+        DecodedView::Cbv,
+        0,
+        0,
+        desc.buffer_location,
+        u64::from(desc.size_in_bytes),
+        u64::from(desc.size_in_bytes),
+    ) {
+        return false;
+    }
     let create = unsafe {
         host_method::<HostCreateCbv>(
             device as *mut c_void,
@@ -8391,6 +8462,108 @@ fn gpu_covering(entries: &[(u64, u64)], address: u64, size: u64) -> Option<(usiz
         })
         .max_by_key(|(_, entry)| entry.0)
         .map(|(index, entry)| (index, address - entry.0))
+}
+
+#[cfg(test)]
+mod view_desc_layout_tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    /// `D3D12_BUFFER_UAV` and `D3D12_UNORDERED_ACCESS_VIEW_DESC`, kept here as
+    /// the audit reference (the decoded path creates no UAV).
+    #[repr(C)]
+    struct BufferUavDesc {
+        first_element: u64,
+        num_elements: u32,
+        structure_byte_stride: u32,
+        counter_offset_in_bytes: u64,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct UnorderedAccessViewDesc {
+        format: u32,
+        view_dimension: u32,
+        data: [u32; 8],
+    }
+
+    #[test]
+    fn the_buffer_srv_desc_has_the_d3d12_layout() {
+        assert_eq!(size_of::<ShaderResourceViewDesc>(), 40);
+        assert_eq!(offset_of!(ShaderResourceViewDesc, data), 16);
+        assert_eq!(size_of::<BufferSrvDesc>(), 24);
+        assert_eq!(offset_of!(BufferSrvDesc, first_element), 0);
+        assert_eq!(offset_of!(BufferSrvDesc, num_elements), 8);
+        assert_eq!(offset_of!(BufferSrvDesc, structure_byte_stride), 12);
+        assert_eq!(offset_of!(BufferSrvDesc, flags), 16);
+        let base = offset_of!(ShaderResourceViewDesc, data);
+        assert_eq!(base + offset_of!(BufferSrvDesc, first_element), 16);
+        assert_eq!(base + offset_of!(BufferSrvDesc, num_elements), 24);
+        assert_eq!(base + offset_of!(BufferSrvDesc, structure_byte_stride), 28);
+        assert_eq!(base + offset_of!(BufferSrvDesc, flags), 32);
+    }
+
+    #[test]
+    fn the_cbv_desc_has_the_d3d12_layout() {
+        assert_eq!(size_of::<ConstantBufferViewDesc>(), 16);
+        assert_eq!(offset_of!(ConstantBufferViewDesc, buffer_location), 0);
+        assert_eq!(offset_of!(ConstantBufferViewDesc, size_in_bytes), 8);
+    }
+
+    #[test]
+    fn the_uav_buffer_desc_has_the_d3d12_layout() {
+        assert_eq!(size_of::<BufferUavDesc>(), 32);
+        assert_eq!(offset_of!(BufferUavDesc, first_element), 0);
+        assert_eq!(offset_of!(BufferUavDesc, num_elements), 8);
+        assert_eq!(offset_of!(BufferUavDesc, structure_byte_stride), 12);
+        assert_eq!(offset_of!(BufferUavDesc, counter_offset_in_bytes), 16);
+        assert_eq!(offset_of!(BufferUavDesc, flags), 24);
+        assert_eq!(size_of::<UnorderedAccessViewDesc>(), 40);
+        assert_eq!(offset_of!(UnorderedAccessViewDesc, data), 8);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_layouts_match_the_windows_sdk() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BUFFER_SRV, D3D12_BUFFER_UAV, D3D12_CONSTANT_BUFFER_VIEW_DESC,
+            D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        };
+        assert_eq!(
+            size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>(),
+            size_of::<ShaderResourceViewDesc>()
+        );
+        assert_eq!(
+            offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous),
+            offset_of!(ShaderResourceViewDesc, data)
+        );
+        assert_eq!(size_of::<D3D12_BUFFER_SRV>(), size_of::<BufferSrvDesc>());
+        assert_eq!(
+            offset_of!(D3D12_BUFFER_SRV, FirstElement),
+            offset_of!(BufferSrvDesc, first_element)
+        );
+        assert_eq!(
+            offset_of!(D3D12_BUFFER_SRV, NumElements),
+            offset_of!(BufferSrvDesc, num_elements)
+        );
+        assert_eq!(
+            offset_of!(D3D12_BUFFER_SRV, StructureByteStride),
+            offset_of!(BufferSrvDesc, structure_byte_stride)
+        );
+        assert_eq!(
+            offset_of!(D3D12_BUFFER_SRV, Flags),
+            offset_of!(BufferSrvDesc, flags)
+        );
+        assert_eq!(
+            size_of::<D3D12_CONSTANT_BUFFER_VIEW_DESC>(),
+            size_of::<ConstantBufferViewDesc>()
+        );
+        assert_eq!(size_of::<D3D12_BUFFER_UAV>(), size_of::<BufferUavDesc>());
+        assert_eq!(
+            size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>(),
+            size_of::<UnorderedAccessViewDesc>()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -9877,6 +10050,49 @@ struct ConstantBufferViewDesc {
 }
 
 const _: () = assert!(std::mem::size_of::<ConstantBufferViewDesc>() == 16);
+const _: () = assert!(std::mem::offset_of!(ConstantBufferViewDesc, buffer_location) == 0);
+const _: () = assert!(std::mem::offset_of!(ConstantBufferViewDesc, size_in_bytes) == 8);
+
+/// `D3D12_BUFFER_SRV`: FirstElement is a `UINT64`, which 8-aligns the union.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BufferSrvDesc {
+    first_element: u64,
+    num_elements: u32,
+    structure_byte_stride: u32,
+    flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<BufferSrvDesc>() == 24);
+const _: () = assert!(std::mem::offset_of!(BufferSrvDesc, first_element) == 0);
+const _: () = assert!(std::mem::offset_of!(BufferSrvDesc, num_elements) == 8);
+const _: () = assert!(std::mem::offset_of!(BufferSrvDesc, structure_byte_stride) == 12);
+const _: () = assert!(std::mem::offset_of!(BufferSrvDesc, flags) == 16);
+
+/// The SRV union: the largest member (TEX2D_ARRAY_SRV) is six dwords.
+#[repr(C)]
+#[derive(Clone, Copy)]
+union SrvData {
+    buffer: BufferSrvDesc,
+    texture: [u32; 6],
+}
+
+/// `D3D12_SHADER_RESOURCE_VIEW_DESC`: Format, ViewDimension,
+/// Shader4ComponentMapping, four bytes of padding, then the 8-aligned union.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ShaderResourceViewDesc {
+    format: u32,
+    view_dimension: u32,
+    shader4_component_mapping: u32,
+    _pad: u32,
+    data: SrvData,
+}
+
+const _: () = assert!(std::mem::size_of::<ShaderResourceViewDesc>() == 40);
+const _: () = assert!(std::mem::offset_of!(ShaderResourceViewDesc, format) == 0);
+const _: () = assert!(std::mem::offset_of!(ShaderResourceViewDesc, view_dimension) == 4);
+const _: () = assert!(std::mem::offset_of!(ShaderResourceViewDesc, data) == 16);
 
 /// The host's constant-buffer size for a title size: whole 256s, at most the
 /// 64 KiB a shader can index. The host removes the device for a larger view or
@@ -25770,8 +25986,17 @@ const NULL_FILL_STAGING_CELLS: u32 = NULL_FILL_BLOCK_CELLS;
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` for a null 2D RGBA8 view: Format,
 /// ViewDimension TEXTURE2D, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
 /// MostDetailedMip 0, MipLevels 1, PlaneSlice 0, ResourceMinLODClamp 0.
-fn null_srv_desc() -> [u32; 7] {
-    [28, 4, 0x1688, 0, 1, 0, 0]
+fn null_srv_desc() -> ShaderResourceViewDesc {
+    ShaderResourceViewDesc {
+        format: 28,        // R8G8B8A8_UNORM
+        view_dimension: 4, // TEXTURE2D
+        shader4_component_mapping: 0x1688,
+        _pad: 0,
+        // MostDetailedMip 0, MipLevels 1, the rest zero.
+        data: SrvData {
+            texture: [0, 1, 0, 0, 0, 0],
+        },
+    }
 }
 
 /// Split `count` cells into copy blocks of at most `block` cells.
@@ -25866,7 +26091,7 @@ fn fill_null_descriptors(
         create(
             device,
             std::ptr::null_mut(),
-            desc.as_ptr().cast(),
+            &desc as *const _ as *const c_void,
             staging_start,
         )
     };
