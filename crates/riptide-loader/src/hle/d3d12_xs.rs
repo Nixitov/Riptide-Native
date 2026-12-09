@@ -1021,6 +1021,21 @@ mod tail_sync_tests {
         }
         assert_eq!(binds.take().len(), TAIL_BIND_CAP);
     }
+
+    #[test]
+    fn an_unchanged_tail_page_is_skipped_before_the_lock() {
+        let page = vec![1u8, 2, 3];
+        assert!(tail_page_unchanged(Some(&page), &[1, 2, 3]));
+        assert!(!tail_page_unchanged(Some(&page), &[1, 2, 4]));
+        assert!(!tail_page_unchanged(None, &[1, 2, 3]));
+    }
+
+    #[test]
+    fn a_cell_that_already_holds_the_null_words_is_not_rewritten() {
+        assert!(null_words_match(Some([0u32; 8]), [0u32; 8]));
+        assert!(!null_words_match(Some([1u32; 8]), [0u32; 8]));
+        assert!(!null_words_match(None, [0u32; 8]));
+    }
 }
 
 #[cfg(test)]
@@ -6852,6 +6867,13 @@ fn tail_page_shadow() -> &'static Mutex<HashMap<u64, Vec<u8>>> {
     TAIL_PAGE_SHADOW.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Whether the title page is byte-identical to the last translated page. The
+/// comparison is done outside the shadow lock so an unchanged page costs one
+/// copy and one compare per submit, not a lock hold across every cell.
+fn tail_page_unchanged(previous: Option<&[u8]>, current: &[u8]) -> bool {
+    previous.is_some_and(|old| old == current)
+}
+
 /// Translate the cells of the tail page that holds a bound table: a V# becomes
 /// a host CBV (or SRV when the root range says SRV), a T# an SRV, and a cell
 /// that decodes as neither a null of the same kind. Only cells that changed
@@ -6876,14 +6898,13 @@ fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
     let mut bytes = vec![0u8; len];
     // SAFETY: the title page was checked readable.
     unsafe { std::ptr::copy_nonoverlapping(page as *const u8, bytes.as_mut_ptr(), len) };
-    let mut shadow = tail_page_shadow()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let previous = shadow.get(&page).cloned();
-    if previous
-        .as_ref()
-        .is_some_and(|old| old.as_slice() == bytes.as_slice())
-    {
+    let previous = {
+        let shadow = tail_page_shadow()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        shadow.get(&page).cloned()
+    };
+    if tail_page_unchanged(previous.as_deref(), &bytes) {
         return;
     }
     let cells = tail_page_cells(len as u64, stride);
@@ -6929,11 +6950,15 @@ fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
         write_tail_cell(host_page.saturating_add(cell * stride), words, prefer_cbv);
         translated += 1;
     }
-    if shadow.len() >= TAIL_PAGE_SHADOW_CAP && !shadow.contains_key(&page) {
-        shadow.clear();
+    {
+        let mut shadow = tail_page_shadow()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if shadow.len() >= TAIL_PAGE_SHADOW_CAP && !shadow.contains_key(&page) {
+            shadow.clear();
+        }
+        shadow.insert(page, bytes);
     }
-    shadow.insert(page, bytes);
-    drop(shadow);
     if translated > 0 {
         crate::hle::cpu_profile::note_tail_dirty_page();
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -6989,7 +7014,31 @@ fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool) {
     }
 }
 
+/// The host descriptor words a null SRV writes. Cached after the first create:
+/// the description is constant (R8G8B8A8_UNORM 2D), so a cell that already
+/// holds them does not need another host create.
+static NULL_SRV_WORDS: OnceLock<[u32; 8]> = OnceLock::new();
+
+/// The current 32 bytes of a host descriptor cell, when readable.
+fn host_cell_words(dst: u64) -> Option<[u32; 8]> {
+    if !desc_readable(dst as usize, 32) {
+        return None;
+    }
+    // SAFETY: 32 bytes checked readable.
+    Some(unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) })
+}
+
+/// Whether the cell already holds the words a null view would write.
+fn null_words_match(current: Option<[u32; 8]>, null_words: [u32; 8]) -> bool {
+    current == Some(null_words)
+}
+
 fn write_null_cbv(device: *mut c_void, dst: u64) {
+    // A null CBV is the all-zero descriptor. A cell the title rewrites to the
+    // same invalid V# every frame stays null; do not pay a host create again.
+    if null_words_match(host_cell_words(dst), [0u32; 8]) {
+        return;
+    }
     let desc = ConstantBufferViewDesc {
         buffer_location: 0,
         size_in_bytes: 0,
@@ -7004,6 +7053,11 @@ fn write_null_cbv(device: *mut c_void, dst: u64) {
 }
 
 fn write_null_srv(device: *mut c_void, dst: u64) {
+    if let Some(words) = NULL_SRV_WORDS.get()
+        && null_words_match(host_cell_words(dst), *words)
+    {
+        return;
+    }
     let desc = null_srv_desc();
     let create =
         unsafe { host_method::<HostCreateView>(device, pc::device::CREATE_SHADER_RESOURCE_VIEW) };
@@ -7018,6 +7072,9 @@ fn write_null_srv(device: *mut c_void, dst: u64) {
             dst,
         )
     };
+    if let Some(words) = host_cell_words(dst) {
+        let _ = NULL_SRV_WORDS.set(words);
+    }
     crate::hle::cpu_profile::note_tail_null();
 }
 
