@@ -1042,6 +1042,48 @@ mod tail_sync_tests {
         assert!(!tail_null_skip(Some(TailCell::NullSrv), TailCell::NullCbv));
         assert!(!tail_null_skip(Some(TailCell::Other), TailCell::NullCbv));
     }
+
+    #[test]
+    fn a_range_probe_covers_the_same_cells_as_per_cell_probes() {
+        // One committed page, then an uncommitted one.
+        let regions = [(0x1000u64, 0x2000u64, true), (0x2000, 0x3000, false)];
+        let runs = readable_runs_from(&regions, 0x1000, 0x2000);
+        assert_eq!(runs, vec![(0x1000, 0x2000)]);
+        for cell in 0..(0x1000 / 32) {
+            let start = 0x1000 + cell * 32;
+            assert!(runs_cover(&runs, start, start + 32));
+        }
+        assert!(!runs_cover(&runs, 0x2000, 0x2020));
+        // A cell that crosses the boundary is not covered, as the old
+        // per-cell region check refused it.
+        assert!(!runs_cover(&runs, 0x1fe0, 0x2000 + 0x20));
+        let clipped = readable_runs_from(&regions, 0x1fe0, 0x2020);
+        assert_eq!(clipped, vec![(0x1fe0, 0x2000)]);
+    }
+
+    #[test]
+    fn an_unchanged_range_is_skipped() {
+        let hash = [7u8; 32];
+        mirror_range_remember(0x100, 4, 4, 0x55, hash, 9, 0x1000, 1_000_000, 0);
+        assert!(mirror_range_unchanged(
+            0x100, 4, 4, 0x55, hash, 9, 0x1000, 1_000_000, 0
+        ));
+        assert!(!mirror_range_unchanged(
+            0x100, 4, 4, 0x55, [8u8; 32], 9, 0x1000, 1_000_000, 0
+        ));
+        assert!(!mirror_range_unchanged(
+            0x100, 4, 4, 0x55, hash, 10, 0x1000, 1_000_000, 0
+        ));
+        assert!(!mirror_range_unchanged(
+            0x100, 4, 5, 0x55, hash, 9, 0x1000, 1_000_000, 0
+        ));
+        assert!(!mirror_range_unchanged(
+            0x100, 4, 4, 0x56, hash, 9, 0x1000, 1_000_000, 0
+        ));
+        assert!(!mirror_range_unchanged(
+            0x100, 4, 4, 0x55, hash, 9, 0x2000, 1_000_000, 0
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -6318,6 +6360,150 @@ fn mirror_table_range(
     mirror_table_range_typed(record, offset, count, declared, None)
 }
 
+/// The readable sub-runs of `[address, address+len)`: one probe per region (a
+/// page or a larger allocation), not per 32-byte cell.
+fn readable_runs(address: u64, len: u64) -> Vec<(u64, u64)> {
+    let end = address.saturating_add(len);
+    let mut regions = Vec::new();
+    let mut at = address;
+    while at < end {
+        crate::hle::xmem::ensure_committed(at, end - at);
+        let Some((base, _allocation, region, state, protect)) = query_mbi(at) else {
+            break;
+        };
+        let region_end = (base as u64).saturating_add(region as u64).min(end);
+        let readable = state == MEM_COMMIT && protect & (PAGE_GUARD | PAGE_NOACCESS) == 0;
+        regions.push((at, region_end, readable));
+        let next = region_end.max(at.saturating_add(1));
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    readable_runs_from(&regions, address, end)
+}
+
+/// The readable runs clipped from known regions (pure; the probe builds the
+/// regions).
+fn readable_runs_from(regions: &[(u64, u64, bool)], start: u64, end: u64) -> Vec<(u64, u64)> {
+    regions
+        .iter()
+        .filter_map(|&(region_start, region_end, readable)| {
+            if !readable {
+                return None;
+            }
+            let run_start = region_start.max(start);
+            let run_end = region_end.min(end);
+            (run_start < run_end).then_some((run_start, run_end))
+        })
+        .collect()
+}
+
+/// Whether `[start, end)` lies inside one readable run.
+fn runs_cover(runs: &[(u64, u64)], start: u64, end: u64) -> bool {
+    runs.iter()
+        .any(|&(run_start, run_end)| start >= run_start && end <= run_end)
+}
+
+/// The descriptor maps changed since the last mirror: a cached range is only
+/// reusable while this is unchanged.
+static DESC_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn bump_desc_generation() {
+    DESC_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy)]
+struct MirrorRange {
+    title_hash: [u8; 32],
+    generation: u64,
+    declared: u64,
+    srv_hash: u64,
+    host_start: u64,
+    host_count: u32,
+    kind: u32,
+}
+
+static MIRROR_RANGES: OnceLock<Mutex<HashMap<(u64, u64), MirrorRange>>> = OnceLock::new();
+
+fn mirror_ranges() -> &'static Mutex<HashMap<(u64, u64), MirrorRange>> {
+    MIRROR_RANGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn srv_cells_hash(srv_cells: Option<&[u16]>) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    if let Some(cells) = srv_cells {
+        for cell in cells {
+            hasher.update(&cell.to_le_bytes());
+        }
+    }
+    u64::from_le_bytes(
+        hasher.finalize().as_bytes()[..8]
+            .try_into()
+            .expect("eight bytes"),
+    )
+}
+
+/// Whether the same table range is byte-identical and no descriptor map changed.
+#[allow(clippy::too_many_arguments)]
+fn mirror_range_unchanged(
+    offset: u64,
+    count: u64,
+    declared: u64,
+    srv_hash: u64,
+    title_hash: [u8; 32],
+    generation: u64,
+    host_start: u64,
+    host_count: u32,
+    kind: u32,
+) -> bool {
+    mirror_ranges()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&(offset, count))
+        .is_some_and(|range| {
+            range.title_hash == title_hash
+                && range.generation == generation
+                && range.declared == declared
+                && range.srv_hash == srv_hash
+                && range.host_start == host_start
+                && range.host_count == host_count
+                && range.kind == kind
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mirror_range_remember(
+    offset: u64,
+    count: u64,
+    declared: u64,
+    srv_hash: u64,
+    title_hash: [u8; 32],
+    generation: u64,
+    host_start: u64,
+    host_count: u32,
+    kind: u32,
+) {
+    let mut ranges = mirror_ranges()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if ranges.len() >= (1 << 12) {
+        ranges.clear();
+    }
+    ranges.insert(
+        (offset, count),
+        MirrorRange {
+            title_hash,
+            generation,
+            declared,
+            srv_hash,
+            host_start,
+            host_count,
+            kind,
+        },
+    );
+}
+
 /// [`mirror_table_range`], with the table's SRV cells: a V# in a cell that is
 /// not an SRV is read as a constant buffer by the shader, so it becomes a host
 /// CBV instead of an SRV. `None` keeps the old buffer-as-SRV behavior.
@@ -6348,6 +6534,38 @@ fn mirror_table_range_typed(
     // logical tail is descriptor memory; readability is checked per page so an
     // uncommitted tail cell is refused by name rather than dereferenced.
     let reserved = table_window_reserved_start(record);
+    let title_start = record.start.saturating_add(offset);
+    let host_start = record.host_start.saturating_add(offset);
+    let range_len = count.saturating_mul(stride);
+    let probe_start = Instant::now();
+    let title_runs = readable_runs(title_start, range_len);
+    let host_runs = readable_runs(host_start, range_len);
+    crate::hle::cpu_profile::note_tail_probe(micros(probe_start.elapsed()));
+    let mut title_bytes = vec![0u8; range_len as usize];
+    for &(start, end) in &title_runs {
+        let at = (start - title_start) as usize;
+        let len = (end - start) as usize;
+        // SAFETY: the run was probed committed and readable.
+        unsafe {
+            std::ptr::copy_nonoverlapping(start as *const u8, title_bytes[at..].as_mut_ptr(), len)
+        };
+    }
+    let title_hash = *blake3::hash(&title_bytes).as_bytes();
+    let srv_hash = srv_cells_hash(srv_cells);
+    let generation = DESC_GENERATION.load(Ordering::Relaxed);
+    if mirror_range_unchanged(
+        offset,
+        count,
+        declared,
+        srv_hash,
+        title_hash,
+        generation,
+        record.host_start,
+        record.host_count,
+        record.kind,
+    ) {
+        return (0, skipped);
+    }
     for cell in 0..count {
         let cell_offset = offset.saturating_add(cell.saturating_mul(stride));
         // The reserved tail window is the host's, not a mirror target: a
@@ -6365,41 +6583,30 @@ fn mirror_table_range_typed(
         }
         let from = record.start.saturating_add(cell_offset);
         let to = record.host_start.saturating_add(cell_offset);
-        let probe_start = Instant::now();
-        let source_committed =
-            query_mbi(from).is_some_and(|(base, _allocation, region, state, protect)| {
-                let at = from as usize;
-                state == MEM_COMMIT
-                    && protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
-                    && at >= base
-                    && at.saturating_add(stride as usize) <= base.saturating_add(region)
-            });
-        let readable = cell_offset.saturating_add(stride) <= span
-            && source_committed
-            && desc_readable(from as usize, stride as usize)
-            && desc_readable(to as usize, stride as usize);
-        crate::hle::cpu_profile::note_tail_probe(micros(probe_start.elapsed()));
-        if !readable {
+        if cell_offset.saturating_add(stride) > span
+            || !runs_cover(&title_runs, from, from + stride)
+            || !runs_cover(&host_runs, to, to + stride)
+        {
             skipped.push(cell);
             continue;
         }
-        // SAFETY: both ranges were checked committed and distinct; the title
+        // SAFETY: both ranges were probed readable and distinct; the title
         // cell is kept.
         unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, stride as usize) };
         // The title can write a console descriptor into its table itself (a
         // memcpy between heap locations). Replace it with the host descriptor
         // the same console bytes produced at creation. A cell that is already
         // one of our host SRVs is left alone: `srv_descriptors` knows it.
-        let console_len = if desc_readable(from as usize, DESC_KEY_BYTES) {
+        let console_len = if runs_cover(&title_runs, from, from + DESC_KEY_BYTES as u64) {
             DESC_KEY_BYTES
         } else {
             stride as usize
         };
-        if desc_readable(to as usize, 32) {
-            // SAFETY: the destination cell was checked readable.
+        if runs_cover(&host_runs, to, to + 32) {
+            // SAFETY: the destination cell is within a probed readable run.
             let host_words = unsafe { std::ptr::read_unaligned(to as *const [u32; 8]) };
-            let title_words = if desc_readable(from as usize, 32) {
-                // SAFETY: the title cell was checked readable for 32 bytes.
+            let title_words = if runs_cover(&title_runs, from, from + 32) {
+                // SAFETY: the title cell is within a probed readable run.
                 unsafe { std::ptr::read_unaligned(from as *const [u32; 8]) }
             } else {
                 [0u32; 8]
@@ -6539,6 +6746,17 @@ fn mirror_table_range_typed(
         );
     }
     adopt_mirrored_cells(&mirrored_cells);
+    mirror_range_remember(
+        offset,
+        count,
+        declared,
+        srv_hash,
+        title_hash,
+        generation,
+        record.host_start,
+        record.host_count,
+        record.kind,
+    );
     (mirrored, skipped)
 }
 
@@ -7153,7 +7371,7 @@ fn tail_cell_state(cell: u64) -> Option<TailCell> {
         return None;
     }
     let delta = cell - cells.base;
-    if delta % 32 != 0 {
+    if !delta.is_multiple_of(32) {
         return None;
     }
     let index = (delta / 32) as usize;
@@ -7171,7 +7389,7 @@ fn note_tail_cell_state(cell: u64, state: TailCell) {
         return;
     }
     let delta = cell - cells.base;
-    if delta % 32 != 0 {
+    if !delta.is_multiple_of(32) {
         return;
     }
     let index = (delta / 32) as usize;
@@ -7898,6 +8116,7 @@ fn retire_host_words(words: &[[u32; 8]]) {
     for word in words {
         known.remove(word);
     }
+    bump_desc_generation();
 }
 
 /// Note the title bytes of one bound table cell; true when they changed.
@@ -7997,6 +8216,7 @@ fn register_srv_descriptor(resource: *mut ResourceObject, host: *mut c_void, hos
     // memory goes away. A live descriptor also revives its words.
     note_named_cell(host_handle, words, host as usize);
     revive_host_words(words);
+    bump_desc_generation();
 }
 
 /// The full console descriptor cell as the title stores it (64 bytes for the
@@ -8066,6 +8286,7 @@ fn note_host_cell(words: [u32; 8]) {
         cells.clear();
     }
     cells.insert(words);
+    bump_desc_generation();
 }
 
 /// The host device used to create a translated view from a decoded descriptor.
@@ -8114,6 +8335,8 @@ fn note_console_descriptor(key: DescKey, host_handle: u64, kind: u32, device: us
             words,
         },
     );
+    drop(map);
+    bump_desc_generation();
 }
 
 /// One cell of a non-shader-visible CBV/SRV/UAV heap, reused as the source of
