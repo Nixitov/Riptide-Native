@@ -67,6 +67,11 @@ pub(crate) struct Counts {
     pub(crate) heap_index_max: u64,
     pub(crate) tail_sync_us: u64,
     pub(crate) tail_sync_cells: u64,
+    pub(crate) tail_dirty_pages: u64,
+    pub(crate) tail_cbv: u64,
+    pub(crate) tail_srv: u64,
+    pub(crate) tail_null: u64,
+    pub(crate) tail_unaligned: u64,
     pub(crate) shadow_bytes: u64,
     pub(crate) shadow_count: u64,
     pub(crate) parked_uploads: u64,
@@ -114,6 +119,11 @@ impl Counts {
         heap_index_max: 0,
         tail_sync_us: 0,
         tail_sync_cells: 0,
+        tail_dirty_pages: 0,
+        tail_cbv: 0,
+        tail_srv: 0,
+        tail_null: 0,
+        tail_unaligned: 0,
         shadow_bytes: 0,
         shadow_count: 0,
         parked_uploads: 0,
@@ -179,6 +189,13 @@ impl Counts {
             heap_index_max: self.heap_index_max,
             tail_sync_us: self.tail_sync_us.saturating_sub(earlier.tail_sync_us),
             tail_sync_cells: self.tail_sync_cells.saturating_sub(earlier.tail_sync_cells),
+            tail_dirty_pages: self
+                .tail_dirty_pages
+                .saturating_sub(earlier.tail_dirty_pages),
+            tail_cbv: self.tail_cbv.saturating_sub(earlier.tail_cbv),
+            tail_srv: self.tail_srv.saturating_sub(earlier.tail_srv),
+            tail_null: self.tail_null.saturating_sub(earlier.tail_null),
+            tail_unaligned: self.tail_unaligned.saturating_sub(earlier.tail_unaligned),
             shadow_bytes: self.shadow_bytes,
             shadow_count: self.shadow_count,
             parked_uploads: self.parked_uploads,
@@ -285,6 +302,20 @@ counter!(
 counter!(
     TAIL_SYNC_CELLS,
     "Tail table cells re-checked before a submit."
+);
+counter!(
+    TAIL_DIRTY_PAGES,
+    "Tail pages whose title bytes changed before a submit."
+);
+counter!(TAIL_CBV, "Tail cells translated to a host CBV.");
+counter!(TAIL_SRV, "Tail cells translated to a host SRV.");
+counter!(
+    TAIL_NULL,
+    "Tail cells that decoded to neither and got a null."
+);
+counter!(
+    TAIL_UNALIGNED,
+    "Tail CBVs whose base was not 256-byte aligned (uploaded)."
 );
 counter!(SHADOW_BYTES, "Bytes of mapped-shadow host buffers alive.");
 counter!(SHADOW_COUNT, "Mapped-shadow host buffers alive.");
@@ -517,6 +548,26 @@ pub(crate) fn note_tail_sync(us: u64, cells: u64) {
     TAIL_SYNC_CELLS.fetch_add(cells, Ordering::Relaxed);
 }
 
+pub(crate) fn note_tail_dirty_page() {
+    TAIL_DIRTY_PAGES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_cbv() {
+    TAIL_CBV.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_srv() {
+    TAIL_SRV.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_null() {
+    TAIL_NULL.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tail_unaligned() {
+    TAIL_UNALIGNED.fetch_add(1, Ordering::Relaxed);
+}
+
 /// A mapped-shadow host buffer was allocated / dropped.
 pub(crate) fn note_shadow_alloc(bytes: u64) {
     SHADOW_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -598,6 +649,11 @@ pub(crate) fn snapshot() -> Counts {
         heap_index_max: HEAP_INDEX_MAX.load(Ordering::Relaxed),
         tail_sync_us: TAIL_SYNC_US.load(Ordering::Relaxed),
         tail_sync_cells: TAIL_SYNC_CELLS.load(Ordering::Relaxed),
+        tail_dirty_pages: TAIL_DIRTY_PAGES.load(Ordering::Relaxed),
+        tail_cbv: TAIL_CBV.load(Ordering::Relaxed),
+        tail_srv: TAIL_SRV.load(Ordering::Relaxed),
+        tail_null: TAIL_NULL.load(Ordering::Relaxed),
+        tail_unaligned: TAIL_UNALIGNED.load(Ordering::Relaxed),
         shadow_bytes: SHADOW_BYTES.load(Ordering::Relaxed),
         shadow_count: SHADOW_COUNT.load(Ordering::Relaxed),
         parked_uploads: PARKED_UPLOADS.load(Ordering::Relaxed),
@@ -613,7 +669,7 @@ pub(crate) fn snapshot() -> Counts {
 /// The one `CPU-PROFILE` line, integers only, microseconds from nanoseconds.
 pub(crate) fn render(frame: u64, window: Counts) -> String {
     format!(
-        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} vram_usage={} vram_budget={} desc_translate_hit={} desc_translate_miss={} desc_decode_image={} desc_decode_buffer={} desc_decode_no_resource={} desc_decode_reject={} desc_cell_refresh={} retire_cells_nulled={} heap_index_max={} tail_sync_us={} tail_sync_cells={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
+        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} vram_usage={} vram_budget={} desc_translate_hit={} desc_translate_miss={} desc_decode_image={} desc_decode_buffer={} desc_decode_no_resource={} desc_decode_reject={} desc_cell_refresh={} retire_cells_nulled={} heap_index_max={} tail_sync_us={} tail_sync_cells={} tail_dirty_pages={} tail_cbv={} tail_srv={} tail_null={} tail_unaligned={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
         window.vq_calls,
         window.vq_ns / 1_000,
         window.refresh_ns / 1_000,
@@ -647,6 +703,11 @@ pub(crate) fn render(frame: u64, window: Counts) -> String {
         window.heap_index_max,
         window.tail_sync_us,
         window.tail_sync_cells,
+        window.tail_dirty_pages,
+        window.tail_cbv,
+        window.tail_srv,
+        window.tail_null,
+        window.tail_unaligned,
         window.shadow_bytes,
         window.shadow_count,
         window.parked_uploads,
@@ -715,6 +776,11 @@ mod tests {
             heap_index_max: 0,
             tail_sync_us: 0,
             tail_sync_cells: 0,
+            tail_dirty_pages: 0,
+            tail_cbv: 0,
+            tail_srv: 0,
+            tail_null: 0,
+            tail_unaligned: 0,
             shadow_bytes: 0,
             shadow_count: 0,
             parked_uploads: 0,
@@ -783,6 +849,11 @@ mod tests {
             heap_index_max: 995_235,
             tail_sync_us: 7,
             tail_sync_cells: 12,
+            tail_dirty_pages: 1,
+            tail_cbv: 2,
+            tail_srv: 3,
+            tail_null: 4,
+            tail_unaligned: 5,
             shadow_bytes: 8192,
             shadow_count: 3,
             parked_uploads: 4,
@@ -795,7 +866,7 @@ mod tests {
         };
         assert_eq!(
             render(120, window),
-            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 vram_usage=7000000000 vram_budget=12000000000 desc_translate_hit=5 desc_translate_miss=7 desc_decode_image=2 desc_decode_buffer=3 desc_decode_no_resource=4 desc_decode_reject=6 desc_cell_refresh=9 retire_cells_nulled=1 heap_index_max=995235 tail_sync_us=7 tail_sync_cells=12 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
+            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 vram_usage=7000000000 vram_budget=12000000000 desc_translate_hit=5 desc_translate_miss=7 desc_decode_image=2 desc_decode_buffer=3 desc_decode_no_resource=4 desc_decode_reject=6 desc_cell_refresh=9 retire_cells_nulled=1 heap_index_max=995235 tail_sync_us=7 tail_sync_cells=12 tail_dirty_pages=1 tail_cbv=2 tail_srv=3 tail_null=4 tail_unaligned=5 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
         );
     }
 
@@ -803,7 +874,7 @@ mod tests {
     fn a_render_of_zero_counters_still_names_the_frame() {
         assert_eq!(
             render(60, Counts::ZERO),
-            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 vram_usage=0 vram_budget=0 desc_translate_hit=0 desc_translate_miss=0 desc_decode_image=0 desc_decode_buffer=0 desc_decode_no_resource=0 desc_decode_reject=0 desc_cell_refresh=0 retire_cells_nulled=0 heap_index_max=0 tail_sync_us=0 tail_sync_cells=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
+            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 vram_usage=0 vram_budget=0 desc_translate_hit=0 desc_translate_miss=0 desc_decode_image=0 desc_decode_buffer=0 desc_decode_no_resource=0 desc_decode_reject=0 desc_cell_refresh=0 retire_cells_nulled=0 heap_index_max=0 tail_sync_us=0 tail_sync_cells=0 tail_dirty_pages=0 tail_cbv=0 tail_srv=0 tail_null=0 tail_unaligned=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
         );
     }
 }

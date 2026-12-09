@@ -908,6 +908,45 @@ mod heap_index_tests {
 }
 
 #[cfg(test)]
+mod tail_cbv_tests {
+    use super::*;
+    use crate::hle::rdna_desc::BufferDesc;
+
+    fn buffer(stride: u32, num_records: u32) -> BufferDesc {
+        BufferDesc {
+            base: 0x3033_cc000,
+            stride,
+            num_records,
+            format: 0,
+        }
+    }
+
+    #[test]
+    fn a_stride_zero_buffer_counts_dwords_and_a_strided_one_counts_elements() {
+        assert_eq!(buffer_bytes(&buffer(0, 256)), 1024);
+        assert_eq!(buffer_bytes(&buffer(16, 256)), 4096);
+    }
+
+    #[test]
+    fn a_cbv_size_is_rounded_up_to_256_bytes() {
+        assert_eq!(cbv_size(1024), 1024);
+        assert_eq!(cbv_size(100), 256);
+        assert_eq!(cbv_size(257), 512);
+    }
+
+    #[test]
+    fn a_cbv_location_must_be_256_byte_aligned() {
+        assert!(cbv_aligned(0x3033_cc000));
+        assert!(!cbv_aligned(0x3033_cc010));
+    }
+
+    #[test]
+    fn a_tail_page_holds_2048_cells_of_32_bytes() {
+        assert_eq!(tail_page_cells(0x10000, 32), 2048);
+    }
+}
+
+#[cfg(test)]
 mod tail_sync_tests {
     use super::*;
 
@@ -925,6 +964,7 @@ mod tail_sync_tests {
             offset,
             count: 4,
             declared: 1,
+            srv_cells: None,
         }
     }
 
@@ -6200,11 +6240,25 @@ static DESC_TABLE_CELLS_LOGGED: AtomicU64 = AtomicU64::new(0);
 /// holds host-form words (run 75/76: its first qword is the host resource's
 /// GPU VA), so the cell is copied verbatim; the title cell is kept. This is
 /// not a per-draw copy and does not back the logical shadow.
+#[cfg(test)]
 fn mirror_table_range(
     record: HeapRecord,
     offset: u64,
     count: u64,
     declared: u64,
+) -> (u64, Vec<u64>) {
+    mirror_table_range_typed(record, offset, count, declared, None)
+}
+
+/// [`mirror_table_range`], with the table's SRV cells: a V# in a cell that is
+/// not an SRV is read as a constant buffer by the shader, so it becomes a host
+/// CBV instead of an SRV. `None` keeps the old buffer-as-SRV behavior.
+fn mirror_table_range_typed(
+    record: HeapRecord,
+    offset: u64,
+    count: u64,
+    declared: u64,
+    srv_cells: Option<&[u16]>,
 ) -> (u64, Vec<u64>) {
     // The check (desc_readable) and the copies below must see the same page
     // state; a title free on another thread waits for this guard.
@@ -6317,6 +6371,11 @@ fn mirror_table_range(
                     let mut handled = true;
                     if record.kind == 0 {
                         handled = false;
+                        // A cell whose root range is not SRV is read as a
+                        // constant buffer: a V# there becomes a host CBV.
+                        let prefer_cbv = srv_cells.is_some_and(|cells| {
+                            !cells.contains(&u16::try_from(cell).unwrap_or(u16::MAX))
+                        });
                         let mut cell = [0u32; 8];
                         for (slot, word) in cell.iter_mut().zip(console.iter().take(8)) {
                             *slot = *word;
@@ -6351,7 +6410,13 @@ fn mirror_table_range(
                                 "kind=buffer base={:#x} stride={} records={} fmt={} gpu_resource={located:?}",
                                 buffer.base, buffer.stride, buffer.num_records, buffer.format
                             ));
-                            if crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format).is_some()
+                            if prefer_cbv {
+                                handled = create_decoded_cbv_view(to, &buffer);
+                                if !handled {
+                                    crate::hle::cpu_profile::note_desc_decode_no_resource();
+                                }
+                            } else if crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format)
+                                .is_some()
                             {
                                 handled = create_decoded_buffer_view(to, &buffer);
                                 if !handled {
@@ -6532,6 +6597,24 @@ fn root_range_count(this: *mut ListObject, slot: usize, label: &'static str) -> 
     }
 }
 
+/// The table cells whose root range type is SRV for `slot` (`None`: the root
+/// signature was not read, so a V# keeps the old buffer-as-SRV behavior).
+fn root_srv_cells(this: *mut ListObject, label: &str, slot: usize) -> Option<Vec<u16>> {
+    // SAFETY: the caller checked the list is non-null and live.
+    let root = unsafe {
+        if label == "compute table" {
+            (*this).title_compute_root
+        } else {
+            (*this).title_graphics_root
+        }
+    };
+    root_table_ranges()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&(root as usize))
+        .and_then(|info| info.srv_cells.get(slot).cloned())
+}
+
 /// The last heap cell a bound table names: its base cell plus the mirrored
 /// range. The title's logical heap is larger than the host cap, so this is the
 /// highest index a translated shader can be asked to read through a root table.
@@ -6539,14 +6622,39 @@ fn bound_table_last_index(offset: u64, range: u64, stride: u64) -> u64 {
     offset / stride.max(1) + range.saturating_sub(1)
 }
 
+/// The byte size a V# names: `num_records` units of `stride`, or of four bytes
+/// when the stride is zero (a constant buffer's records are dwords).
+fn buffer_bytes(buffer: &crate::hle::rdna_desc::BufferDesc) -> u32 {
+    let unit = if buffer.stride == 0 { 4 } else { buffer.stride };
+    buffer.num_records.saturating_mul(unit)
+}
+
+/// A CBV's SizeInBytes: a multiple of 256, at least 256.
+fn cbv_size(bytes: u32) -> u32 {
+    bytes.max(1).next_multiple_of(256)
+}
+
+/// Whether a buffer base can be a CBV BufferLocation (256-byte aligned).
+fn cbv_aligned(base: u64) -> bool {
+    base.is_multiple_of(256)
+}
+
+/// The number of descriptor cells in one tail page.
+fn tail_page_cells(page_bytes: u64, stride: u64) -> u64 {
+    page_bytes / stride.max(1)
+}
+
 /// One tail table bind remembered until the next submit: the title may write
 /// the cells after the bind and before the GPU reads them.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct TailBind {
     record: HeapRecord,
     offset: u64,
     count: u64,
     declared: u64,
+    /// The table's SRV cells (None: the root signature was not read). A cell
+    /// not listed is a CBV/UAV cell and a V# there becomes a host CBV.
+    srv_cells: Option<Vec<u16>>,
 }
 
 const TAIL_BIND_CAP: usize = 64;
@@ -6622,9 +6730,17 @@ fn sync_tail_binds() {
             continue;
         }
         let stride = u64::from(record.stride.max(1));
-        let (mirrored, skipped) =
-            mirror_table_range(record, bind.offset, bind.count, bind.declared);
+        let (mirrored, skipped) = mirror_table_range_typed(
+            record,
+            bind.offset,
+            bind.count,
+            bind.declared,
+            bind.srv_cells.as_deref(),
+        );
         cells += mirrored;
+        // The ring writes a whole page at a time; cells past the bound range
+        // (the shader's direct index) are translated from the same page.
+        sync_tail_page(record, bind.offset, bind.srv_cells.as_deref());
         let span_cells = u64::from(record.logical_count);
         let reserved = table_window_reserved_start(record);
         for cell in skipped {
@@ -6649,6 +6765,158 @@ fn sync_tail_binds() {
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
         eprintln!("D3D12-DESC-TAIL-SYNC cells={cells} us={us}");
     }
+}
+
+/// The last bytes of each tail page we translated, so an unchanged page costs
+/// one compare and only its changed cells are re-decoded.
+const TAIL_PAGE_BYTES: u64 = 0x10000;
+const TAIL_PAGE_SHADOW_CAP: usize = 64;
+
+static TAIL_PAGE_SHADOW: OnceLock<Mutex<HashMap<u64, Vec<u8>>>> = OnceLock::new();
+
+fn tail_page_shadow() -> &'static Mutex<HashMap<u64, Vec<u8>>> {
+    TAIL_PAGE_SHADOW.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Translate the cells of the tail page that holds a bound table: a V# becomes
+/// a host CBV (or SRV when the root range says SRV), a T# an SRV, and a cell
+/// that decodes as neither a null of the same kind. Only cells that changed
+/// since the previous submit are written.
+fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
+    let stride = u64::from(record.stride.max(1));
+    if stride != 32 {
+        return;
+    }
+    let title = record.start.saturating_add(offset);
+    let page = title & !(TAIL_PAGE_BYTES - 1);
+    let logical_end = record
+        .start
+        .saturating_add(u64::from(record.logical_count).saturating_mul(stride));
+    if page >= logical_end {
+        return;
+    }
+    let len = TAIL_PAGE_BYTES.min(logical_end - page) as usize;
+    if !desc_readable(page as usize, len) {
+        return;
+    }
+    let mut bytes = vec![0u8; len];
+    // SAFETY: the title page was checked readable.
+    unsafe { std::ptr::copy_nonoverlapping(page as *const u8, bytes.as_mut_ptr(), len) };
+    let mut shadow = tail_page_shadow()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let previous = shadow.get(&page).cloned();
+    if previous
+        .as_ref()
+        .is_some_and(|old| old.as_slice() == bytes.as_slice())
+    {
+        return;
+    }
+    let cells = tail_page_cells(len as u64, stride);
+    let base_cell = page.saturating_sub(record.start) / stride;
+    let host_page = record.host_start.saturating_add(page - record.start);
+    let host_cells = u64::from(record.host_count).saturating_sub(base_cell);
+    let mut translated = 0u64;
+    for cell in 0..cells.min(host_cells) {
+        let at = (cell * stride) as usize;
+        if at + 32 > len {
+            break;
+        }
+        let mut words = [0u32; 8];
+        for (index, word) in words.iter_mut().enumerate() {
+            let start = at + index * 4;
+            *word = u32::from_le_bytes(bytes[start..start + 4].try_into().expect("four bytes"));
+        }
+        if words.iter().all(|&word| word == 0) {
+            continue;
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|old| old[at..at + 32] == bytes[at..at + 32])
+        {
+            continue;
+        }
+        let prefer_cbv = srv_cells
+            .is_some_and(|cells| !cells.contains(&u16::try_from(cell).unwrap_or(u16::MAX)));
+        write_tail_cell(host_page.saturating_add(cell * stride), words, prefer_cbv);
+        translated += 1;
+    }
+    if shadow.len() >= TAIL_PAGE_SHADOW_CAP && !shadow.contains_key(&page) {
+        shadow.clear();
+    }
+    shadow.insert(page, bytes);
+    drop(shadow);
+    if translated > 0 {
+        crate::hle::cpu_profile::note_tail_dirty_page();
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+            eprintln!("D3D12-DESC-TAIL-PAGE page={page:#x} cells={translated}");
+        }
+    }
+}
+
+/// Translate one title-written tail cell into the host cell: a V# is a CBV
+/// when the root range is not SRV, a T# an SRV, and a rejected cell a null of
+/// the same kind.
+fn write_tail_cell(host_cell: u64, words: [u32; 8], prefer_cbv: bool) {
+    let device = desc_host_device() as *mut c_void;
+    if device.is_null() || !desc_readable(host_cell as usize, 32) {
+        return;
+    }
+    if let Some(buffer) =
+        crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]])
+    {
+        if prefer_cbv {
+            if create_decoded_cbv_view(host_cell, &buffer) {
+                return;
+            }
+        } else if crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format).is_some()
+            && create_decoded_buffer_view(host_cell, &buffer)
+        {
+            crate::hle::cpu_profile::note_tail_srv();
+            return;
+        }
+        write_null_cbv(device, host_cell);
+        return;
+    }
+    if let Some(image) = crate::hle::rdna_desc::decode_image(words) {
+        if crate::hle::rdna_desc::gfx10_format_to_dxgi(image.format).is_some()
+            && create_decoded_image_view(host_cell, &image)
+        {
+            crate::hle::cpu_profile::note_tail_srv();
+            return;
+        }
+        write_null_srv(device, host_cell);
+        return;
+    }
+    if prefer_cbv {
+        write_null_cbv(device, host_cell);
+    } else {
+        write_null_srv(device, host_cell);
+    }
+}
+
+fn write_null_cbv(device: *mut c_void, dst: u64) {
+    let desc = ConstantBufferViewDesc {
+        buffer_location: 0,
+        size_in_bytes: 0,
+        _pad: 0,
+    };
+    let create =
+        unsafe { host_method::<HostCreateCbv>(device, pc::device::CREATE_CONSTANT_BUFFER_VIEW) };
+    // SAFETY: a live device, one CBV description and a host descriptor cell.
+    unsafe { create(device, &desc as *const _ as *const c_void, dst) };
+    crate::hle::cpu_profile::note_tail_null();
+}
+
+fn write_null_srv(device: *mut c_void, dst: u64) {
+    let desc = null_srv_desc();
+    let create =
+        unsafe { host_method::<HostCreateView>(device, pc::device::CREATE_SHADER_RESOURCE_VIEW) };
+    // SAFETY: a live device, a null resource with a valid 2D description, and a
+    // host descriptor cell.
+    unsafe { create(device, std::ptr::null_mut(), desc.as_ptr().cast(), dst) };
+    crate::hle::cpu_profile::note_tail_null();
 }
 
 fn mirror_bound_table(
@@ -6707,6 +6975,7 @@ fn mirror_bound_table(
         );
     }
     let range = declared.clamp(4, 32);
+    let srv_cells = root_srv_cells(this, label, slot);
     if tail_bind_in_place(record, offset, range) {
         tail_binds()
             .lock()
@@ -6716,6 +6985,7 @@ fn mirror_bound_table(
                 offset,
                 count: range,
                 declared,
+                srv_cells: srv_cells.clone(),
             });
     }
     {
@@ -6874,7 +7144,7 @@ fn mirror_bound_table(
     let (mirrored, skipped) = if cached {
         (0, Vec::new())
     } else {
-        mirror_table_range(record, offset, range, declared)
+        mirror_table_range_typed(record, offset, range, declared, srv_cells.as_deref())
     };
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if traced_line(bind_trace_enabled(), &LOGGED) {
@@ -7680,6 +7950,65 @@ fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDe
         )
     };
     register_decoded_cell(dst, resource);
+    true
+}
+
+/// Create the host CBV for a decoded V# that the shader reads as a constant
+/// buffer at `dst`. An aligned base is the host resource's GPU VA directly; an
+/// unaligned base copies the bytes into the constant-upload book and uses that
+/// 256-aligned slice.
+fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc) -> bool {
+    let device = desc_host_device();
+    if device == 0 || !desc_readable(dst as usize, 32) {
+        return false;
+    }
+    let Some((resource, offset, _gpu, resource_size)) = resource_containing_gpu(buffer.base) else {
+        return false;
+    };
+    let available = resource_size
+        .saturating_sub(offset)
+        .min(u64::from(u32::MAX)) as u32;
+    let bytes = buffer_bytes(buffer).min(available).max(1);
+    let (location, size) = if cbv_aligned(buffer.base) {
+        (buffer.base, cbv_size(bytes))
+    } else {
+        // SAFETY: the registry holds live resource wrappers.
+        let title = unsafe { (*resource).title_address };
+        if title == 0 {
+            return false;
+        }
+        let Some(gpu) = constant_upload(device as *mut c_void, title + offset, bytes, dst) else {
+            return false;
+        };
+        crate::hle::cpu_profile::note_tail_unaligned();
+        (gpu, constant_bytes(bytes))
+    };
+    let desc = ConstantBufferViewDesc {
+        buffer_location: location,
+        size_in_bytes: size,
+        _pad: 0,
+    };
+    let create = unsafe {
+        host_method::<HostCreateCbv>(
+            device as *mut c_void,
+            pc::device::CREATE_CONSTANT_BUFFER_VIEW,
+        )
+    };
+    // SAFETY: a live device, one CBV description and a host descriptor cell.
+    unsafe {
+        create(
+            device as *mut c_void,
+            &desc as *const _ as *const c_void,
+            dst,
+        )
+    };
+    // SAFETY: the destination cell was checked readable for 32 bytes.
+    let words = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
+    note_host_cell(words);
+    // SAFETY: the registry holds live resource wrappers.
+    let host = unsafe { (*resource).host };
+    note_named_cell(dst, words, host as usize);
+    crate::hle::cpu_profile::note_tail_cbv();
     true
 }
 
@@ -11169,6 +11498,10 @@ type HostCopyDescriptors = unsafe extern "system" fn(
 /// copies its shader-visible tables with ranges; each range start maps through
 /// `descriptor_copy_handle`, so a copy into the host heap's tail lands there.
 #[allow(clippy::too_many_arguments)] // the host method's own seven arguments
+/// Descriptor copies done on the CPU because the source heap is shader-visible
+/// (which the debug layer forbids as a CopyDescriptors source).
+static DESC_CPU_COPY: AtomicU64 = AtomicU64::new(0);
+
 extern "system" fn copy_descriptors(
     this: *mut DeviceObject,
     dst_ranges: usize,
@@ -11250,22 +11583,68 @@ extern "system" fn copy_descriptors(
         src_host.push(host_start);
         src_records.push(record);
     }
-    let call = unsafe { host_method::<HostCopyDescriptors>(host, pc::device::COPY_DESCRIPTORS) };
-    bracket_call(host, "Device.CopyDescriptors", || {
-        // SAFETY: the host device, the mapped start arrays and the sizes arrays.
-        unsafe {
-            call(
-                host,
-                dst_ranges,
-                dst_host.as_ptr(),
-                dst_sizes.as_ptr(),
-                src_ranges,
-                src_host.as_ptr(),
-                src_sizes.as_ptr(),
-                kind as u32,
-            )
+    let src_shader_visible = src_records
+        .iter()
+        .any(|record| record.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0);
+    if src_shader_visible {
+        // A shader-visible heap is CPU write-only and cannot be a
+        // CopyDescriptors source (debug layer #654): copy the host bytes.
+        for range in 0..dst_host.len() {
+            let (Some(dst_record), Some(src_record), Some(&src_host_range)) = (
+                dst_records.get(range),
+                src_records.get(range),
+                src_host.get(range),
+            ) else {
+                continue;
+            };
+            let dst_stride = u64::from(dst_record.stride.max(1));
+            let src_stride = u64::from(src_record.stride.max(1));
+            let index = dst_starts[range].saturating_sub(dst_record.start) / dst_stride;
+            let count = if dst_sizes[range] == u32::MAX {
+                u64::from(dst_record.logical_count).saturating_sub(index)
+            } else {
+                u64::from(dst_sizes[range])
+            };
+            let bytes = count.saturating_mul(src_stride);
+            if bytes != 0
+                && desc_readable(src_host_range as usize, bytes as usize)
+                && desc_readable(dst_host[range] as usize, bytes as usize)
+            {
+                // SAFETY: both descriptor ranges were checked readable.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_host_range as *const u8,
+                        dst_host[range] as *mut u8,
+                        bytes as usize,
+                    )
+                };
+            }
         }
-    });
+        let total = DESC_CPU_COPY.fetch_add(1, Ordering::Relaxed) + 1;
+        if total <= 8 {
+            eprintln!(
+                "D3D12-VIEW CopyDescriptors cpu-copy ranges={dst_ranges} (shader-visible source)"
+            );
+        }
+    } else {
+        let call =
+            unsafe { host_method::<HostCopyDescriptors>(host, pc::device::COPY_DESCRIPTORS) };
+        bracket_call(host, "Device.CopyDescriptors", || {
+            // SAFETY: the host device, the mapped start arrays and the sizes arrays.
+            unsafe {
+                call(
+                    host,
+                    dst_ranges,
+                    dst_host.as_ptr(),
+                    dst_sizes.as_ptr(),
+                    src_ranges,
+                    src_host.as_ptr(),
+                    src_sizes.as_ptr(),
+                    kind as u32,
+                )
+            }
+        });
+    }
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
         eprintln!(
@@ -11371,14 +11750,39 @@ extern "system" fn copy_descriptors_simple(
     else {
         return E_INVALIDARG as u32 as u64;
     };
-    let call = unsafe {
-        host_method::<HostCopyDescriptorsSimple>(host, pc::device::COPY_DESCRIPTORS_SIMPLE)
-    };
-    bracket_call(host, "Device.CopyDescriptorsSimple", || {
-        // SAFETY: the host device and the mapped CPU handles; the host copies
-        // the `count` descriptors of `kind`.
-        unsafe { call(host, count, dst_host, src_host, kind as u32) }
-    });
+    if src_record.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0 {
+        // A shader-visible heap is CPU write-only and cannot be a
+        // CopyDescriptors source (debug layer #654): copy the host bytes.
+        let bytes = u64::from(count).saturating_mul(u64::from(src_record.stride.max(1)));
+        if bytes != 0
+            && desc_readable(src_host as usize, bytes as usize)
+            && desc_readable(dst_host as usize, bytes as usize)
+        {
+            // SAFETY: both descriptor ranges were checked readable.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src_host as *const u8,
+                    dst_host as *mut u8,
+                    bytes as usize,
+                )
+            };
+        }
+        let total = DESC_CPU_COPY.fetch_add(1, Ordering::Relaxed) + 1;
+        if total <= 8 {
+            eprintln!(
+                "D3D12-VIEW CopyDescriptorsSimple cpu-copy count={count} (shader-visible source)"
+            );
+        }
+    } else {
+        let call = unsafe {
+            host_method::<HostCopyDescriptorsSimple>(host, pc::device::COPY_DESCRIPTORS_SIMPLE)
+        };
+        bracket_call(host, "Device.CopyDescriptorsSimple", || {
+            // SAFETY: the host device and the mapped CPU handles; the host copies
+            // the `count` descriptors of `kind`.
+            unsafe { call(host, count, dst_host, src_host, kind as u32) }
+        });
+    }
     // The destination cells now name the source cells' uploads (or none).
     let copy_stride = u64::from(dst_record.stride.max(1));
     let src_stride = u64::from(src_record.stride.max(1));
@@ -25402,6 +25806,7 @@ extern "system" fn create_descriptor_heap(
         // written must still be a valid null descriptor, not uninitialized
         // memory (GPU-based validation flags such a read, and a driver may not
         // define it).
+        let errors_before = debug_layer_errors_since(device.host).unwrap_or(0);
         fill_null_descriptors(device.host, host_start, host_count, stride, requested.kind);
         // The title's logical heap is larger than the host cap. Clamp a view
         // index at or past the host heap to the last cell, which stays null:
@@ -25413,8 +25818,10 @@ extern "system" fn create_descriptor_heap(
         );
         if debug_layer_enabled() {
             // Startup self-check: the fill must not have created an invalid
-            // descriptor. Count the errors before the drain prints them.
-            let errors = debug_layer_errors_since(device.host).unwrap_or(0);
+            // descriptor. Count only the errors it added.
+            let errors = debug_layer_errors_since(device.host)
+                .unwrap_or(0)
+                .saturating_sub(errors_before);
             eprintln!("D3D12-DEBUG-SELFCHECK null-fill errors={errors}");
             if errors > 0 {
                 eprintln!(
