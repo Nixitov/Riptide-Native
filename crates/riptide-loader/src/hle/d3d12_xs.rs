@@ -497,11 +497,30 @@ fn debug_layer_enabled() -> bool {
     })
 }
 
+/// `RIPTIDE_D3D12_GBV=1` needs the debug layer; a bad descriptor then shows as
+/// an info-queue message at GPU time instead of a hang.
+fn gpu_based_validation_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        debug_layer_enabled()
+            && std::env::var_os("RIPTIDE_D3D12_GBV")
+                .and_then(|value| value.to_str().map(str::to_owned))
+                .is_some_and(|value| value == "1")
+    })
+}
+
 const IID_ID3D12_DEBUG: Guid = Guid {
     data1: 0x3444_88b7,
     data2: 0x6846,
     data3: 0x474b,
     data4: [0xb9, 0x89, 0xf0, 0x27, 0x44, 0x82, 0x45, 0xe0],
+};
+/// `ID3D12Debug1`: adds GPU-based validation to `ID3D12Debug`.
+const IID_ID3D12_DEBUG1: Guid = Guid {
+    data1: 0xaffa_a4ca,
+    data2: 0x63fe,
+    data3: 0x4d8e,
+    data4: [0xb8, 0xad, 0x15, 0x90, 0x00, 0xaf, 0x43, 0x04],
 };
 const IID_ID3D12_INFO_QUEUE: Guid = Guid {
     data1: 0x0742_a90b,
@@ -669,9 +688,110 @@ fn enable_debug_layer() {
         // SAFETY: ID3D12Debug::EnableDebugLayer is slot 3.
         let enable = unsafe { host_method::<unsafe extern "system" fn(*mut c_void)>(debug, 3) };
         unsafe { enable(debug) };
+        if gpu_based_validation_enabled() {
+            // ID3D12Debug1::SetEnableGPUBasedValidation is slot 4; slot 5 is
+            // SetEnableSynchronizedCommandQueueValidation (d3d12sdklayers.h).
+            let mut debug1: *mut c_void = std::ptr::null_mut();
+            // SAFETY: IUnknown::QueryInterface is slot 0 on the live ID3D12Debug.
+            let query = unsafe {
+                host_method::<
+                    unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+                >(debug, 0)
+            };
+            let hr = unsafe { query(debug, &IID_ID3D12_DEBUG1, &mut debug1) };
+            if hr >= 0 && !debug1.is_null() {
+                // SAFETY: slot 4 is SetEnableGPUBasedValidation(BOOL).
+                let set = unsafe {
+                    host_method::<unsafe extern "system" fn(*mut c_void, i32) -> i32>(debug1, 4)
+                };
+                let set_hr = unsafe { set(debug1, 1) };
+                unsafe { host_release(debug1) };
+                eprintln!("D3D12-GBV enabled hr={set_hr:#x}");
+            } else {
+                eprintln!("D3D12-GBV unavailable hr={hr:#x} (ID3D12Debug1 missing)");
+            }
+        }
         unsafe { host_release(debug) };
         eprintln!("D3D12-DEBUG layer enabled");
     });
+}
+
+/// Distinct debug-layer messages already printed, keyed by message id and the
+/// first 120 characters of the text. A storm of the same validation error must
+/// not flood stderr, and the distinct-line cap bounds a pathological run.
+const INFO_MESSAGE_CAP: usize = 2000;
+const INFO_MESSAGE_KEY_CHARS: usize = 120;
+
+#[derive(Default)]
+struct MessageTally {
+    seen: HashMap<(i32, String), u64>,
+    suppressed: u64,
+}
+
+impl MessageTally {
+    /// `Some(count)` when this occurrence should be printed (first sight, then
+    /// powers of two), `None` when it is deduped or past the distinct cap.
+    fn observe(&mut self, id: i32, text: &str) -> Option<u64> {
+        let key = (
+            id,
+            text.chars()
+                .take(INFO_MESSAGE_KEY_CHARS)
+                .collect::<String>(),
+        );
+        if let Some(count) = self.seen.get_mut(&key) {
+            *count += 1;
+            return count.is_power_of_two().then_some(*count);
+        }
+        if self.seen.len() >= INFO_MESSAGE_CAP {
+            self.suppressed += 1;
+            return None;
+        }
+        self.seen.insert(key, 1);
+        Some(1)
+    }
+
+    fn suppressed(&self) -> u64 {
+        self.suppressed
+    }
+}
+
+static INFO_TALLY: OnceLock<Mutex<MessageTally>> = OnceLock::new();
+/// The stored-message index already printed, per host device.
+static INFO_CURSOR: OnceLock<Mutex<HashMap<usize, u64>>> = OnceLock::new();
+static INFO_BREAK_OFF: AtomicBool = AtomicBool::new(false);
+
+fn info_tally() -> &'static Mutex<MessageTally> {
+    INFO_TALLY.get_or_init(|| Mutex::new(MessageTally::default()))
+}
+
+fn info_cursor() -> &'static Mutex<HashMap<usize, u64>> {
+    INFO_CURSOR.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn info_severity_name(severity: u32) -> &'static str {
+    match severity {
+        0 => "CORRUPTION",
+        1 => "ERROR",
+        2 => "WARNING",
+        3 => "INFO",
+        _ => "MESSAGE",
+    }
+}
+
+/// `ID3D12InfoQueue::SetBreakOnSeverity` is vtable slot 31. The layer defaults
+/// off, but a host profile may turn it on; never break into the debugger.
+fn disable_break_on_severity(queue: *mut c_void) {
+    if INFO_BREAK_OFF.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: slot 31 is SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY, BOOL).
+    let set = unsafe {
+        host_method::<unsafe extern "system" fn(*mut c_void, u32, i32) -> i32>(queue, 31)
+    };
+    for severity in 0..4 {
+        // SAFETY: a live info queue and one severity/BOOL pair.
+        unsafe { set(queue, severity, 0) };
+    }
 }
 
 fn info_queue(device: *mut c_void) -> Option<*mut c_void> {
@@ -686,68 +806,131 @@ fn info_queue(device: *mut c_void) -> Option<*mut c_void> {
     };
     let mut queue: *mut c_void = std::ptr::null_mut();
     let hr = unsafe { query(device, &IID_ID3D12_INFO_QUEUE, &mut queue) };
-    (hr >= 0 && !queue.is_null()).then_some(queue)
+    if hr < 0 || queue.is_null() {
+        return None;
+    }
+    disable_break_on_severity(queue);
+    Some(queue)
 }
 
-/// `ID3D12InfoQueue::GetNumStoredMessages` (vtable slot 8).
-fn info_queue_count(device: *mut c_void) -> u64 {
+/// Drain every stored debug-layer message not yet printed: after each
+/// `ExecuteCommandLists`, at each present, and before a removal is reported.
+/// `GetNumStoredMessages` is slot 8, `GetMessage` slot 5; a null message
+/// returns the byte length.
+fn drain_info_queue(device: *mut c_void, label: &'static str) {
+    if !debug_layer_enabled() || device.is_null() {
+        return;
+    }
     let Some(queue) = info_queue(device) else {
-        return 0;
-    };
-    // SAFETY: slot 8 is GetNumStoredMessages.
-    let count =
-        unsafe { host_method::<unsafe extern "system" fn(*mut c_void) -> u64>(queue, 8)(queue) };
-    unsafe { host_release(queue) };
-    count
-}
-
-/// Prints the messages the debug layer stored since `from`. `GetMessage` is
-/// vtable slot 5; a null message returns the byte length.
-fn dump_info_queue(device: *mut c_void, from: u64) {
-    let Some(queue) = info_queue(device) else {
-        eprintln!("D3D12-INFOQUEUE unavailable (debug layer not active)");
         return;
     };
-    // SAFETY: slots 8 (count) and 5 (GetMessage) of ID3D12InfoQueue.
+    // SAFETY: slot 8 of ID3D12InfoQueue.
     let count =
         unsafe { host_method::<unsafe extern "system" fn(*mut c_void) -> u64>(queue, 8)(queue) };
+    let from = {
+        let mut cursor = info_cursor()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let from = cursor.get(&(device as usize)).copied().unwrap_or(0);
+        let from = if from > count { 0 } else { from };
+        cursor.insert(device as usize, count);
+        from
+    };
+    if count <= from {
+        unsafe { host_release(queue) };
+        return;
+    }
     let get = unsafe {
         host_method::<
             unsafe extern "system" fn(*mut c_void, u64, *mut D3D12Message, *mut usize) -> i32,
         >(queue, 5)
     };
-    eprintln!("D3D12-INFOQUEUE messages={count} from={from}");
-    for index in from..count {
-        let mut len = 0usize;
-        let hr = unsafe { get(queue, index, std::ptr::null_mut(), &mut len) };
-        if hr < 0 || len == 0 {
-            continue;
+    let mut printed = 0u64;
+    {
+        let mut tally = info_tally()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let suppressed_before = tally.suppressed();
+        for index in from..count {
+            let mut len = 0usize;
+            let hr = unsafe { get(queue, index, std::ptr::null_mut(), &mut len) };
+            if hr < 0 || len == 0 {
+                continue;
+            }
+            let mut buffer = vec![0u8; len];
+            let message = buffer.as_mut_ptr() as *mut D3D12Message;
+            if unsafe { get(queue, index, message, &mut len) } < 0 {
+                continue;
+            }
+            // SAFETY: GetMessage filled the fixed header and points into the buffer.
+            let message = unsafe { &*message };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(message.description, message.description_len) };
+            let text = String::from_utf8_lossy(bytes);
+            let text = text.trim_end_matches('\0').trim();
+            if let Some(count) = tally.observe(message.id, text) {
+                printed += 1;
+                eprintln!(
+                    "D3D12-MSG sev={} id={} count={count} text={text}",
+                    info_severity_name(message.severity),
+                    message.id
+                );
+            }
         }
-        let mut buffer = vec![0u8; len];
-        let message = buffer.as_mut_ptr() as *mut D3D12Message;
-        if unsafe { get(queue, index, message, &mut len) } < 0 {
-            continue;
+        if tally.suppressed() > suppressed_before {
+            eprintln!(
+                "D3D12-MSG cap distinct={INFO_MESSAGE_CAP} suppressed={} (further distinct messages are counted, not printed)",
+                tally.suppressed()
+            );
         }
-        // SAFETY: GetMessage filled the fixed header and points into the buffer.
-        let message = unsafe { &*message };
-        let bytes =
-            unsafe { std::slice::from_raw_parts(message.description, message.description_len) };
-        let text = String::from_utf8_lossy(bytes);
-        let severity = match message.severity {
-            0 => "CORRUPTION",
-            1 => "ERROR",
-            2 => "WARNING",
-            3 => "INFO",
-            _ => "MESSAGE",
-        };
-        eprintln!(
-            "D3D12-INFOQUEUE severity={severity} id={} category={} {}",
-            message.id,
-            message.category,
-            text.trim_end_matches('\0')
-        );
     }
     unsafe { host_release(queue) };
+    if printed > 0 {
+        eprintln!("D3D12-MSG drain={label} from={from} to={count} printed={printed}");
+    }
+}
+
+#[cfg(test)]
+mod info_message_tests {
+    use super::*;
+
+    #[test]
+    fn an_identical_message_is_counted_not_reprinted() {
+        let mut tally = MessageTally::default();
+        assert_eq!(tally.observe(42, "bad descriptor"), Some(1));
+        assert_eq!(tally.observe(42, "bad descriptor"), Some(2));
+        assert_eq!(tally.observe(42, "bad descriptor"), None);
+        assert_eq!(tally.observe(42, "bad descriptor"), Some(4));
+    }
+
+    #[test]
+    fn a_different_id_or_text_is_a_new_message() {
+        let mut tally = MessageTally::default();
+        tally.observe(42, "same text");
+        assert_eq!(tally.observe(43, "same text"), Some(1));
+        assert_eq!(tally.observe(42, "other text"), Some(1));
+        // The id and text are the key; severity is not part of it.
+        assert_eq!(tally.observe(42, "same text"), Some(2));
+    }
+
+    #[test]
+    fn only_the_first_120_characters_key_the_message() {
+        let mut tally = MessageTally::default();
+        let prefix = "x".repeat(120);
+        assert_eq!(tally.observe(7, &format!("{prefix}a")), Some(1));
+        assert_eq!(tally.observe(7, &format!("{prefix}b")), Some(2));
+    }
+
+    #[test]
+    fn distinct_messages_stop_at_the_cap_and_are_counted() {
+        let mut tally = MessageTally::default();
+        for index in 0..INFO_MESSAGE_CAP {
+            assert_eq!(tally.observe(index as i32, "x"), Some(1));
+        }
+        assert_eq!(tally.observe(-1, "one too many"), None);
+        assert_eq!(tally.observe(-2, "another"), None);
+        assert_eq!(tally.suppressed(), 2);
+    }
 }
 
 // ---- the console device table ---------------------------------------------
@@ -2929,19 +3112,11 @@ impl PipelineDevice for HostPipelineDevice {
             )
         };
         let mut object = std::ptr::null_mut();
-        let debug = debug_layer_enabled();
-        let first_message = if debug {
-            info_queue_count(self.host)
-        } else {
-            0
-        };
         // SAFETY: the host device is live, the description points at live
         // arrays and the shader bytes live through the call.
         let hr = unsafe { call(self.host, &host_desc, self.iid, &mut object) };
         if hr < 0 {
-            if debug {
-                dump_info_queue(self.host, first_message);
-            }
+            drain_info_queue(self.host, "CreateGraphicsPipelineState");
             Err(PipelineCreateError(hr))
         } else {
             Ok(object)
@@ -2972,18 +3147,10 @@ impl PipelineDevice for HostPipelineDevice {
             )
         };
         let mut object = std::ptr::null_mut();
-        let debug = debug_layer_enabled();
-        let first_message = if debug {
-            info_queue_count(self.host)
-        } else {
-            0
-        };
         // SAFETY: the host device is live and the description maps one-to-one.
         let hr = unsafe { call(self.host, &host_desc, self.iid, &mut object) };
         if hr < 0 {
-            if debug {
-                dump_info_queue(self.host, first_message);
-            }
+            drain_info_queue(self.host, "CreateComputePipelineState");
             Err(PipelineCreateError(hr))
         } else {
             Ok(object)
@@ -12344,6 +12511,12 @@ fn kill_on_device_removed(device: *mut c_void, reason: i32, source: &'static str
     if DEVICE_REMOVED_KILLED.swap(true, Ordering::SeqCst) {
         return;
     }
+    // Under GPU-based validation a bad descriptor is stored as a message, not a
+    // hang: print it before the removal line and exit.
+    drain_info_queue(device, "device-removed");
+    if gpu_based_validation_enabled() {
+        eprintln!("D3D12-GBV device removed: the D3D12-MSG lines above name the bad access");
+    }
     eprintln!(
         "DEVICE-REMOVED reason={reason:#010x} ({}) frame={} presents={} source={source} (RIPTIDE_DEVICE_REMOVED_KILL=0 keeps the process alive)",
         device_removed_reason_name(reason),
@@ -13208,6 +13381,9 @@ fn execute_lists(
         // SAFETY: the host queue and the host lists are live; the lists are closed.
         unsafe { execute(host, count, host_lists.as_ptr()) }
     });
+    // Validation messages from this submit reach stderr before a removal kills
+    // the process.
+    drain_info_queue(device, "ExecuteCommandLists");
     reason_now("after_execute");
     if let Err(reason) = wait_for_submit(this, host, &submitted) {
         eprintln!("D3D12-QUEUE submit {label} {reason} -> E_FAIL");
@@ -14768,6 +14944,7 @@ extern "system" fn queue_present_x(
     }
     probe_device_removed(device, "Queue.PresentX");
     start_device_removed_watch(device);
+    drain_info_queue(device, "present");
     check_device_removed(device, "present");
     fence_oracle("Queue");
     dump_present_planes(count, planes);
@@ -14932,6 +15109,7 @@ extern "system" fn queue_present_x(
             }
         }
     });
+    drain_info_queue(device, "present-after");
     check_device_removed(device, "present-after");
     vram_guard_present();
     let presents = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
