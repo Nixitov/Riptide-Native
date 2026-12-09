@@ -7811,15 +7811,19 @@ fn mirror_bound_table(
                         .unwrap_or_else(|error| error.into_inner());
                     if let Some(upload) = uploads.upload_by_gpu(gpu) {
                         let mut matrix = [0f32; 16];
+                        let mut raw = [0f32; 16];
                         if upload.host_bytes >= 416 {
                             // SAFETY: the persistent mapping covers host_bytes.
                             let cpu = upload.cpu as *const f32;
                             for (index, value) in matrix.iter_mut().enumerate() {
                                 *value = unsafe { cpu.add(88 + index).read_volatile() };
                             }
+                            for (index, value) in raw.iter_mut().enumerate() {
+                                *value = unsafe { cpu.add(index).read_volatile() };
+                            }
                         }
                         eprintln!(
-                            "CBV-DATA gpu={gpu:#x} title={:#x} size={} host_bytes={} m352={matrix:?}",
+                            "CBV-DATA gpu={gpu:#x} title={:#x} size={} host_bytes={} m0={raw:?} m352={matrix:?}",
                             upload.title, upload.size, upload.host_bytes
                         );
                     } else {
@@ -24979,10 +24983,49 @@ fn rect_f32_to_half(v: f32) -> u16 {
     sign | ((e as u16) << 10) | (man >> 13) as u16
 }
 
+/// The screen-space position element and the viewport it is measured in.
+/// Console rectangle lists (`VGT_PRIMITIVE_TYPE` RECTLIST) carry vertex
+/// positions already in pixels; the console programs `PA_CL_VTE_CNTL` with the
+/// viewport scale/offset disabled (`VTX_XY_FMT`), so the fixed-function stage
+/// uses them as they are. D3D12 always applies the viewport transform, so the
+/// pixel coordinates must be brought back to clip space here, where the
+/// rectangle is already rewritten.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScreenSpace {
+    /// Byte offset of the position element in one vertex.
+    pub offset: u32,
+    /// `[left, top, width, height, min_depth, max_depth]` as `RSSetViewports`
+    /// recorded it.
+    pub viewport: [f32; 6],
+}
+
+impl ScreenSpace {
+    /// Pixel position to clip-space position, the inverse of the D3D12
+    /// viewport transform: `x = (x_ndc + 1) * W / 2 + left`,
+    /// `y = (1 - y_ndc) * H / 2 + top`. Keeps z and w; the rect-list vertex
+    /// shader supplies both.
+    pub fn to_clip(self, x: f32, y: f32) -> (f32, f32) {
+        let [left, top, width, height, ..] = self.viewport;
+        if !(width > 0.0 && height > 0.0) {
+            return (x, y);
+        }
+        let x_ndc = x * (2.0 / width) - 1.0 - 2.0 * left / width;
+        let y_ndc = 1.0 - y * (2.0 / height) + 2.0 * top / height;
+        (x_ndc, y_ndc)
+    }
+}
+
 /// Expands each console rectangle (three corners, the fourth `v0 + v2 - v1`)
 /// into six vertices `(v0, v1, v2)` and `(v0, v2, v3)`, so both triangles turn
-/// the same way. `elements` are `(byte offset, format)`.
-pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: &[(u32, u32)]) {
+/// the same way. `elements` are `(byte offset, format)`. When `screen` is set,
+/// the position element is written in clip space instead of pixels.
+pub(crate) fn expand_rects(
+    src: &[u8],
+    dst: &mut [u8],
+    stride: usize,
+    elements: &[(u32, u32)],
+    screen: Option<ScreenSpace>,
+) {
     if stride == 0 {
         return;
     }
@@ -25012,6 +25055,25 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
                 let get = |i: usize| kind.read(&v(i)[at..], c);
                 let value = get(0) + get(2) - get(1);
                 kind.write(&mut fourth[at..], c, value);
+            }
+        }
+        if let Some(screen) = screen {
+            let at = screen.offset as usize;
+            for vertex in 0..6 {
+                let base = vertex * stride + at;
+                let Some(x) = out.get(base..base + 4) else {
+                    break;
+                };
+                let x = f32::from_le_bytes(x.try_into().expect("4 bytes"));
+                let y = out
+                    .get(base + 4..base + 8)
+                    .map(|slice| f32::from_le_bytes(slice.try_into().expect("4 bytes")))
+                    .unwrap_or(0.0);
+                let (x, y) = screen.to_clip(x, y);
+                out[base..base + 4].copy_from_slice(&x.to_le_bytes());
+                if let Some(dst) = out.get_mut(base + 4..base + 8) {
+                    dst.copy_from_slice(&y.to_le_bytes());
+                }
             }
         }
     }
@@ -25295,7 +25357,58 @@ fn draw_rectangles(
     };
     let rects = vertices / 3;
     let mut expanded = vec![0u8; rects * 6 * stride as usize];
-    expand_rects(&bytes, &mut expanded, stride as usize, &formats);
+    // The console rect-list path has the viewport transform disabled: the
+    // vertex shader's SV_Position is already in pixels. D3D12 always applies
+    // the transform, so bring the position back to clip space here, in the
+    // same rewrite that makes the six vertices.
+    let (viewport, viewport_set) = unsafe { ((*this).viewport, (*this).viewport_set) };
+    // `RIPTIDE_RECT_SCREEN_SPACE=1` applies the inverse viewport transform to
+    // the rect-list vertices, for the case where the bound vertex shader
+    // passes SV_Position through in pixels (the console's rect-list VTE
+    // state). It is opt-in for one run because the composite's translated VS
+    // also reads a screen-to-clip matrix (`CBV-DATA ... m352`), which the
+    // `m0` probe now reports: if that matrix is identity the VS already
+    // transforms and this must stay off.
+    let screen = if viewport_set && std::env::var_os("RIPTIDE_RECT_SCREEN_SPACE").is_some() {
+        let position = native
+            .binding
+            .pipeline
+            .input_layout
+            .iter()
+            .find(|(name, _, _, _)| name.eq_ignore_ascii_case("POSITION"))
+            .map(|(_, _, _, offset)| *offset)
+            .or_else(|| {
+                formats
+                    .iter()
+                    .find(|(_, format)| matches!(format, 6 | 2))
+                    .map(|(offset, _)| *offset)
+            });
+        position.map(|offset| ScreenSpace { offset, viewport })
+    } else {
+        None
+    };
+    expand_rects(&bytes, &mut expanded, stride as usize, &formats, screen);
+    static SCREEN_LOGGED: AtomicU64 = AtomicU64::new(0);
+    if let Some(screen) = screen
+        && SCREEN_LOGGED.fetch_add(1, Ordering::Relaxed) < 4
+    {
+        let f = |vertex: usize, component: usize| {
+            let at = vertex * stride as usize + screen.offset as usize + component * 4;
+            expanded
+                .get(at..at + 4)
+                .map(|slice| f32::from_le_bytes(slice.try_into().expect("4 bytes")))
+                .unwrap_or(f32::NAN)
+        };
+        eprintln!(
+            "RECT-SCREEN frame={} offset={} viewport={viewport:?} v0=({},{}) v3=({},{})",
+            frame_count(),
+            screen.offset,
+            f(0, 0),
+            f(0, 1),
+            f(5, 0),
+            f(5, 1)
+        );
+    }
     let key = 0x8000_0000_0000_0000
         | (fnv1a(&address.to_le_bytes()) ^ (u64::from(stride) << 32) ^ vertices as u64);
     let Some(gpu) = upload_rect_ia(this, key, &expanded) else {
@@ -45658,7 +45771,7 @@ mod rect_tests {
         push_f32(&mut src, &[3840.0, 2160.0, 0.0]);
         let mut dst = vec![0u8; 6 * 12];
 
-        expand_rects(&src, &mut dst, 12, &[(0, 6)]);
+        expand_rects(&src, &mut dst, 12, &[(0, 6)], None);
 
         assert_eq!(read_f32(&dst, 0, 0, 12), 0.0);
         assert_eq!(read_f32(&dst, 1, 1, 12), 2160.0);
@@ -45679,7 +45792,7 @@ mod rect_tests {
         push_f32(&mut src, &[1.0, 1.0]);
         let mut dst = vec![0u8; 6 * 8];
 
-        expand_rects(&src, &mut dst, 8, &[(0, 16)]);
+        expand_rects(&src, &mut dst, 8, &[(0, 16)], None);
 
         assert_eq!(read_f32(&dst, 5, 0, 8), 1.0);
         assert_eq!(read_f32(&dst, 5, 1, 8), 0.0);
@@ -45695,7 +45808,7 @@ mod rect_tests {
         }
         let mut dst = vec![0u8; 12 * 12];
 
-        expand_rects(&src, &mut dst, 12, &[(0, 6)]);
+        expand_rects(&src, &mut dst, 12, &[(0, 6)], None);
 
         assert_eq!(read_f32(&dst, 5, 0, 12), 10.0);
         assert_eq!(read_f32(&dst, 11, 0, 12), 110.0);
@@ -45709,7 +45822,7 @@ mod rect_tests {
         }
         let mut dst = vec![0u8; 6 * 4];
 
-        expand_rects(&src, &mut dst, 4, &[(0, 28)]);
+        expand_rects(&src, &mut dst, 4, &[(0, 28)], None);
 
         assert_eq!(&dst[20..24], &[32, 32, 44, 255]);
     }
@@ -45728,7 +45841,7 @@ mod rect_tests {
         }
         let mut dst = vec![0u8; 6 * 24];
         // POSITION is R32G32B32_FLOAT (6), TEXCOORD is R32G32_FLOAT (16).
-        expand_rects(&src, &mut dst, 24, &[(0, 6), (16, 16)]);
+        expand_rects(&src, &mut dst, 24, &[(0, 6), (16, 16)], None);
         // The fourth corner is the missing bottom-right (3840, 0) with uv
         // (1, 0). v1 + v2 - v0 would be (3840, 4320), off-screen.
         assert_eq!(read_f32(&dst, 5, 0, 24), 3840.0);
@@ -45744,6 +45857,71 @@ mod rect_tests {
         assert_ne!(area(0, 1, 2), 0.0);
         assert_ne!(area(3, 4, 5), 0.0);
         assert_eq!(area(0, 1, 2).signum(), area(3, 4, 5).signum());
+    }
+
+    #[test]
+    fn a_screen_space_position_maps_to_clip_space() {
+        // The console rect-list viewport transform is off; the host applies
+        // it, so the pixel corners must become NDC.
+        let close =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4;
+        let screen = ScreenSpace {
+            offset: 0,
+            viewport: [0.0, 0.0, 3840.0, 2160.0, 0.0, 1.0],
+        };
+        assert!(close(screen.to_clip(0.0, 0.0), (-1.0, 1.0)));
+        assert!(close(screen.to_clip(3840.0, 2160.0), (1.0, -1.0)));
+        assert!(close(screen.to_clip(1920.0, 1080.0), (0.0, 0.0)));
+        // A viewport offset moves the origin too.
+        let offset = ScreenSpace {
+            offset: 0,
+            viewport: [100.0, 50.0, 800.0, 600.0, 0.0, 1.0],
+        };
+        assert!(close(offset.to_clip(100.0, 50.0), (-1.0, 1.0)));
+        assert!(close(offset.to_clip(900.0, 650.0), (1.0, -1.0)));
+    }
+
+    #[test]
+    fn a_screen_space_rectangle_is_written_in_clip_space() {
+        let mut src = Vec::new();
+        for (p, uv) in [
+            ([0.0f32, 0.0, 0.0], [0.0f32, 0.0]),
+            ([0.0, 2160.0, 0.0], [0.0, 1.0]),
+            ([3840.0, 2160.0, 0.0], [1.0, 1.0]),
+        ] {
+            push_f32(&mut src, &[p[0], p[1], p[2], f32::NAN, uv[0], uv[1]]);
+        }
+        let mut dst = vec![0u8; 6 * 24];
+        let screen = ScreenSpace {
+            offset: 0,
+            viewport: [0.0, 0.0, 3840.0, 2160.0, 0.0, 1.0],
+        };
+        expand_rects(&src, &mut dst, 24, &[(0, 6), (16, 16)], Some(screen));
+        // (0,0) -> (-1,1), (0,2160) -> (-1,-1), (3840,2160) -> (1,-1), and the
+        // fourth corner (3840,0) -> (1,1). z is untouched.
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(close(read_f32(&dst, 0, 0, 24), -1.0));
+        assert!(close(read_f32(&dst, 0, 1, 24), 1.0));
+        assert!(close(read_f32(&dst, 1, 0, 24), -1.0));
+        assert!(close(read_f32(&dst, 1, 1, 24), -1.0));
+        assert!(close(read_f32(&dst, 2, 0, 24), 1.0));
+        assert!(close(read_f32(&dst, 2, 1, 24), -1.0));
+        assert!(close(read_f32(&dst, 5, 0, 24), 1.0));
+        assert!(close(read_f32(&dst, 5, 1, 24), 1.0));
+        assert_eq!(read_f32(&dst, 5, 2, 24), 0.0);
+    }
+
+    #[test]
+    fn a_vte_enabled_rectangle_keeps_its_pixel_positions() {
+        let mut src = Vec::new();
+        push_f32(&mut src, &[0.0, 0.0, 0.0]);
+        push_f32(&mut src, &[0.0, 2160.0, 0.0]);
+        push_f32(&mut src, &[3840.0, 2160.0, 0.0]);
+        let mut dst = vec![0u8; 6 * 12];
+        expand_rects(&src, &mut dst, 12, &[(0, 6)], None);
+        assert_eq!(read_f32(&dst, 0, 0, 12), 0.0);
+        assert_eq!(read_f32(&dst, 2, 0, 12), 3840.0);
+        assert_eq!(read_f32(&dst, 5, 1, 12), 0.0);
     }
 
     #[test]
