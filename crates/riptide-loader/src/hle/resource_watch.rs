@@ -14,7 +14,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::Duration;
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -851,6 +851,12 @@ pub fn tail_counts() -> (u64, u64) {
 /// One line per frame (when the frame marker exists) and per second before it.
 /// `uploads` and `copybacks` are real counters; slice 1 has no execution, so
 /// they stay zero and the reason says why.
+/// `RIPTIDE_DESC_SCAN=1` turns on the full descriptor-shadow scan in
+/// [`log_line`]; anything else, or no setting, leaves it off.
+fn descriptor_scan_requested(setting: Option<&str>) -> bool {
+    setting.is_some_and(|value| value.trim() == "1")
+}
+
 pub fn log_line(context: &str) {
     let (reads, writes) = counts();
     let (tail_reads, tail_writes) = tail_counts();
@@ -869,8 +875,15 @@ pub fn log_line(context: &str) {
     let copyback_bytes = COPYBACK_BYTES.load(Ordering::Relaxed);
     let maps = MAPS.load(Ordering::Relaxed);
     let gpu_writes = GPU_WRITES.load(Ordering::Relaxed);
+    // The scan walks the whole backed descriptor shadow (10 MiB) and was run
+    // from the every-60-frames stream log, costing ~400 ms per call on the
+    // render thread. It is a diagnostic, so it runs only when asked for.
+    static SCAN: OnceLock<bool> = OnceLock::new();
+    let scan = *SCAN.get_or_init(|| {
+        descriptor_scan_requested(std::env::var("RIPTIDE_DESC_SCAN").ok().as_deref())
+    });
     for slot in &WATCHES {
-        if slot.active.load(Ordering::Acquire) && slot.kind.load(Ordering::Acquire) == 2 {
+        if scan && slot.active.load(Ordering::Acquire) && slot.kind.load(Ordering::Acquire) == 2 {
             let base = slot.base.load(Ordering::Acquire);
             let len = slot.len.load(Ordering::Acquire);
             let stride = slot.stride.load(Ordering::Acquire).max(1);
@@ -884,7 +897,7 @@ pub fn log_line(context: &str) {
             let mut first_index = None;
             let mut last_index = None;
             let mut first_samples: Vec<(u64, String)> = Vec::new();
-            let mut last_samples: Vec<(u64, String)> = Vec::new();
+            let mut last_offsets: Vec<u64> = Vec::new();
             let sample = |off: u64| -> String {
                 let mut text = String::with_capacity(stride as usize * 2);
                 for k in 0..stride {
@@ -916,9 +929,10 @@ pub fn log_line(context: &str) {
                     if first_samples.len() < 2 {
                         first_samples.push((index, sample(off)));
                     }
-                    last_samples.push((index, sample(off)));
-                    if last_samples.len() > 2 {
-                        last_samples.remove(0);
+                    // Keep offsets only; format the last two once the scan ends.
+                    last_offsets.push(off);
+                    if last_offsets.len() > 2 {
+                        last_offsets.remove(0);
                     }
                 }
                 off += stride;
@@ -928,6 +942,9 @@ pub fn log_line(context: &str) {
                 last_index.unwrap_or(0),
                 base.saturating_add(len)
             );
+            let last_samples = last_offsets
+                .into_iter()
+                .map(|off| (off / stride, sample(off)));
             for (index, bytes) in first_samples.into_iter().chain(last_samples) {
                 eprintln!("DESC-SAMPLE index={index} bytes={bytes}");
             }
@@ -950,6 +967,14 @@ pub fn log_line(context: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_descriptor_shadow_scan_is_off_unless_asked_for() {
+        assert!(!descriptor_scan_requested(None));
+        assert!(!descriptor_scan_requested(Some("0")));
+        assert!(!descriptor_scan_requested(Some("")));
+        assert!(descriptor_scan_requested(Some("1")));
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
