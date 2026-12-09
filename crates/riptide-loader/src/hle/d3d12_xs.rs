@@ -8908,6 +8908,45 @@ fn buffer_srv_plan(
     .then_some((format, flags, first, count))
 }
 
+/// A host allocation the loader owns but the resource registry does not hold:
+/// the constant-upload book and the page-pool backings. A V# that names one of
+/// their GPU addresses resolves here. `wrapper` is null because these are not
+/// console resource wrappers.
+fn loader_owned_gpu(address: u64) -> Option<(*mut c_void, u64, u64, u64)> {
+    if address == 0 {
+        return None;
+    }
+    {
+        let book = constant_uploads()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(upload) = book.upload_covering_gpu(address)
+            && upload.resource != 0
+        {
+            return Some((
+                upload.resource as *mut c_void,
+                address - upload.gpu,
+                upload.gpu,
+                u64::from(upload.host_bytes.max(1)),
+            ));
+        }
+    }
+    let table = page_pool_table()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for backing in table.backings.values() {
+        if backing.host != 0 && address >= backing.gpu && address - backing.gpu < backing.bytes {
+            return Some((
+                backing.host as *mut c_void,
+                address - backing.gpu,
+                backing.gpu,
+                backing.bytes,
+            ));
+        }
+    }
+    None
+}
+
 fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc) -> bool {
     let device = desc_host_device();
     if device == 0 || !desc_readable(dst as usize, 32) {
@@ -8916,14 +8955,19 @@ fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDe
     let want = u64::from(buffer_bytes(buffer).max(1));
     // Only a resource that covers the whole V# range may hold the view; the
     // containing fallback picked a 104-byte resource for an 8 KiB offset
-    // (id 31). No covering resource means no view (a null is written).
-    let Some((resource, offset, _gpu, resource_size)) = resource_covering_gpu(buffer.base, want)
-    else {
-        crate::hle::cpu_profile::note_tail_fail_no_resource();
-        return false;
-    };
-    // SAFETY: the registry holds live resource wrappers.
-    let host_resource = unsafe { (*resource).host };
+    // (id 31). No covering resource means no view (a null is written). A
+    // constant-upload book or page-pool backing has no registry wrapper, so
+    // it resolves through `loader_owned_gpu`; its byte size clamps the view.
+    let (host_resource, offset, _gpu, resource_size, wrapper) =
+        if let Some((resource, offset, gpu, size)) = resource_covering_gpu(buffer.base, want) {
+            // SAFETY: the registry holds live resource wrappers.
+            (unsafe { (*resource).host }, offset, gpu, size, resource)
+        } else if let Some((host, offset, gpu, size)) = loader_owned_gpu(buffer.base) {
+            (host, offset, gpu, size, std::ptr::null_mut())
+        } else {
+            crate::hle::cpu_profile::note_tail_fail_no_resource();
+            return false;
+        };
     if host_resource.is_null() {
         crate::hle::cpu_profile::note_tail_fail_no_resource();
         return false;
@@ -8967,8 +9011,24 @@ fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDe
         crate::hle::cpu_profile::note_tail_fail_validator();
         return false;
     }
-    register_decoded_cell(dst, resource);
+    if wrapper.is_null() {
+        register_decoded_cell_host(dst, host_resource);
+    } else {
+        register_decoded_cell(dst, wrapper);
+    }
     true
+}
+
+/// [`register_decoded_cell`] for a loader-owned host buffer with no console
+/// resource wrapper (a constant-upload book or a page-pool backing).
+fn register_decoded_cell_host(dst: u64, host: *mut c_void) {
+    if host.is_null() || !desc_readable(dst as usize, 32) {
+        return;
+    }
+    // SAFETY: the cell was checked readable for 32 bytes.
+    let words = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
+    note_host_cell(words);
+    register_srv_descriptor(std::ptr::null_mut(), host, dst);
 }
 
 /// Create the host CBV for a decoded V# that the shader reads as a constant
@@ -10026,6 +10086,82 @@ fn gpu_covering(entries: &[(u64, u64)], address: u64, size: u64) -> Option<(usiz
         })
         .max_by_key(|(_, entry)| entry.0)
         .map(|(index, entry)| (index, address - entry.0))
+}
+
+#[cfg(test)]
+mod loader_owned_gpu_tests {
+    use super::*;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_constant_upload_gpu_resolves_to_its_host_buffer() {
+        let _guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let gpu = 0x7f00_0000_1000u64;
+        let host = 0x1234_5000usize;
+        // Nothing owns the address until the book records the upload.
+        assert!(loader_owned_gpu(gpu + 0x40).is_none());
+        constant_uploads()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .write_cell(
+                0x9000,
+                ConstantUpload {
+                    title: 0,
+                    size: 480,
+                    host_bytes: 512,
+                    host_handle: 0,
+                    cpu: 0,
+                    gpu,
+                    resource: host,
+                },
+            );
+        let found = loader_owned_gpu(gpu + 0x40);
+        constant_uploads()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove_upload_gpu(gpu);
+        let (resource, offset, resolved_gpu, size) = found.expect("constant book");
+        assert_eq!(resource as usize, host);
+        assert_eq!(offset, 0x40);
+        assert_eq!(resolved_gpu, gpu);
+        assert_eq!(size, 512);
+    }
+
+    #[test]
+    fn a_page_pool_backing_resolves_only_after_it_is_materialized() {
+        let _guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let gpu = 0x7f00_0002_0000u64;
+        let address = gpu + 0x100;
+        let page_key = 0x7f00_0002u64;
+        // No backing yet: the page's GPU VA names nothing.
+        assert!(loader_owned_gpu(address).is_none());
+        page_pool_table()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .backings
+            .insert(
+                page_key,
+                PageBacking {
+                    host: 0x5678_9000,
+                    gpu,
+                    bytes: PAGE_BYTES,
+                    device: 0,
+                    page: page_key,
+                },
+            );
+        let found = loader_owned_gpu(address);
+        page_pool_table()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .backings
+            .remove(&page_key);
+        let (resource, offset, resolved_gpu, size) = found.expect("page backing");
+        assert_eq!(resource as usize, 0x5678_9000);
+        assert_eq!(offset, 0x100);
+        assert_eq!(resolved_gpu, gpu);
+        assert_eq!(size, PAGE_BYTES);
+    }
 }
 
 #[cfg(test)]
@@ -11849,6 +11985,9 @@ struct ConstantUpload {
     host_handle: u64,
     cpu: usize,
     gpu: u64,
+    /// The host `ID3D12Resource` this upload buffer is, so a V# that names its
+    /// GPU address can be given a buffer view without a console wrapper.
+    resource: usize,
 }
 
 /// Committed-range answers shared by one refresh pass: uploads that fall in
@@ -12154,6 +12293,17 @@ impl ConstantUploadBook {
         self.uploads.get(&self.index.id_by_gpu(gpu)?)
     }
 
+    /// The upload whose GPU range contains `address`, so a V# base that names
+    /// a constant-upload buffer (or an address inside one) resolves to it. The
+    /// book's uploads are not console resources and have no registry wrapper.
+    fn upload_covering_gpu(&self, address: u64) -> Option<&ConstantUpload> {
+        self.uploads.values().find(|upload| {
+            upload.gpu != 0
+                && address >= upload.gpu
+                && address - upload.gpu < u64::from(upload.host_bytes.max(1))
+        })
+    }
+
     /// A host cell refreshed from the title shadow names whatever upload the
     /// shadow descriptor names. Adopt it (reviving a retired one) or forget the
     /// cell's previous upload when the shadow names none.
@@ -12207,6 +12357,25 @@ impl ConstantUploadBook {
 
     fn parked(&self) -> (u64, u64) {
         (self.index.parked.len() as u64, self.parked_bytes)
+    }
+
+    /// Test-only: drop one upload by GPU so a unit test does not leak state.
+    #[cfg(test)]
+    fn remove_upload_gpu(&mut self, gpu: u64) {
+        let Some(id) = self
+            .uploads
+            .iter()
+            .find(|(_, upload)| upload.gpu == gpu)
+            .map(|(&id, _)| id)
+        else {
+            return;
+        };
+        self.uploads.remove(&id);
+        self.index.by_gpu.remove(&gpu);
+        self.index.live.remove(&id);
+        self.index.retired.remove(&id);
+        self.index.aging.remove(&id);
+        self.index.parked.remove(&id);
     }
 }
 
@@ -12590,6 +12759,7 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
         host_handle,
         cpu: cpu as usize,
         gpu,
+        resource: upload_host,
     };
     let mut regions = RegionAnswers::default();
     {
@@ -23571,14 +23741,22 @@ fn maybe_composite_probe(
         };
         let known = recorded.is_some_and(host_cell_known);
         let located = |base: u64| {
-            resource_containing_gpu(base).map(|(host, offset, gpu, size)| {
-                let title = resource_by_host(host as usize)
-                    .map(|(title, _, _)| title)
-                    .unwrap_or(0);
-                format!(
-                    "title={title:#x} host={host:p} offset={offset:#x} gpu={gpu:#x} size={size:#x}"
-                )
-            })
+            resource_containing_gpu(base)
+                .map(|(host, offset, gpu, size)| {
+                    let title = resource_by_host(host as usize)
+                        .map(|(title, _, _)| title)
+                        .unwrap_or(0);
+                    format!(
+                        "title={title:#x} host={host:p} offset={offset:#x} gpu={gpu:#x} size={size:#x}"
+                    )
+                })
+                .or_else(|| {
+                    loader_owned_gpu(base).map(|(host, offset, gpu, size)| {
+                        format!(
+                            "loader-host={host:p} offset={offset:#x} gpu={gpu:#x} size={size:#x}"
+                        )
+                    })
+                })
         };
         let decoded = match plan {
             HostCellPlan::Copy(entry) => format!("copy host={:08x?}", entry.words),
@@ -42770,6 +42948,7 @@ mod tests {
             host_handle: 0,
             cpu: upload_bytes.as_mut_ptr() as usize,
             gpu: 0,
+            resource: 0,
         };
         assert!(refresh_constant_upload(
             &upload,
