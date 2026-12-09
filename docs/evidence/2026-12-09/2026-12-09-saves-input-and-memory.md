@@ -163,6 +163,33 @@ cause. Probable: a TDR during the burst cannot recover with RAM+VRAM near the
 machine's limit. Until the footprint is reduced, captures stop before frame
 ~1300, and the native launcher should not be used to reach gameplay.
 
+## Descriptor heap correctness (fix/bindless-heap, 9191e290)
+
+Windows Graphics Tools (debug layer, GPU-based validation) found the defects
+that a CPU-side review missed:
+
+- Shaders index the CBV/SRV/UAV heap directly (title cell index = address >> 5)
+  and read cells nobody had written (GBV id 938) or past the 1,000,000-cell host
+  limit (title heap is 1,245,184). Fix: null-fill the heap at creation (staged
+  in a CPU-only heap), activate the existing `set_view_heap_limit` clamp, and
+  sync the title-written tail cells before each submit.
+- Title-written RDNA2 descriptors (V#/T#) are now decoded (`rdna_desc.rs`,
+  fields from AMD's RDNA2 ISA via Mesa `gfx10-rsrc.json`) into host views.
+- Our hand-built SRV descriptions lacked the 4-byte pad before the union, so
+  every decoded and null view was malformed; all view creates now go through
+  one validated call that checks the final struct against the resource's own
+  `GetDesc` and writes a null on failure.
+- A race between title threads on shared staging and caches removed the device
+  only when timing allowed (the removal trace serialized calls and hid it).
+- Per-frame costs: a 10 MiB descriptor-shadow diagnostic scan ran every 60
+  frames (~400 ms); it is now opt-in (`RIPTIDE_DESC_SCAN=1`).
+
+Result (perf-f, stop at frame 600): no device removal, no crash, avg 24 fps,
+p50 33.4 ms (the title's own 30 fps pace), p99 175 ms, 4 spikes (3 of them
+first-use shader preparation). Screen: the title's frame is in target B; the
+present plane is only cleared to transparent `[0,0,0,0]`, so the launcher uses
+`RIPTIDE_PRESENT_OFFSCREEN=1` until plane composition is implemented.
+
 ## Open
 
 - Loading screens render black artwork: see above for the measured cause.
