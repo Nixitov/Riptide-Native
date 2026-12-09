@@ -908,6 +908,27 @@ mod heap_index_tests {
 }
 
 #[cfg(test)]
+mod null_fill_tests {
+    use super::*;
+
+    #[test]
+    fn a_heap_is_filled_in_whole_blocks_and_a_remainder() {
+        assert_eq!(fill_blocks(25, 10), vec![(0, 10), (10, 10), (20, 5)]);
+        assert_eq!(fill_blocks(10, 10), vec![(0, 10)]);
+    }
+
+    #[test]
+    fn an_empty_heap_needs_no_block() {
+        assert!(fill_blocks(0, 10).is_empty());
+    }
+
+    #[test]
+    fn a_zero_block_size_still_makes_progress() {
+        assert_eq!(fill_blocks(3, 0), vec![(0, 1), (1, 1), (2, 1)]);
+    }
+}
+
+#[cfg(test)]
 mod info_message_tests {
     use super::*;
 
@@ -24721,6 +24742,61 @@ fn descriptor_host_count(requested: &DescriptorHeapDesc) -> (u32, bool) {
     }
 }
 
+/// Cells per `CopyDescriptorsSimple` block when a view heap is filled with the
+/// null descriptor: 65,536 cells is 2 MiB of 32-byte descriptors.
+const NULL_FILL_BLOCK_CELLS: u32 = 65_536;
+
+/// Split `count` cells into copy blocks of at most `block` cells.
+fn fill_blocks(count: u32, block: u32) -> Vec<(u32, u32)> {
+    let block = block.max(1);
+    let mut out = Vec::new();
+    let mut start = 0u32;
+    while start < count {
+        let n = (count - start).min(block);
+        out.push((start, n));
+        start += n;
+    }
+    out
+}
+
+/// Fill every cell of a freshly created shader-visible view heap with the null
+/// descriptor through the API: the debug layer then counts the whole heap as
+/// initialized, and an index the title never wrote reads defined zeros instead
+/// of an uninitialized descriptor. One null SRV is built in cell 0 and copied
+/// to the rest in large blocks.
+fn fill_null_descriptors(
+    device: *mut c_void,
+    host_start: u64,
+    host_count: u32,
+    stride: u32,
+    kind: u32,
+) {
+    if device.is_null() || host_start == 0 || host_count == 0 || stride == 0 {
+        return;
+    }
+    let started = Instant::now();
+    let create =
+        unsafe { host_method::<HostCreateView>(device, pc::device::CREATE_SHADER_RESOURCE_VIEW) };
+    // SAFETY: a live device; a null resource and a null description are the
+    // null descriptor.
+    unsafe { create(device, std::ptr::null_mut(), std::ptr::null(), host_start) };
+    let copy = unsafe {
+        host_method::<HostCopyDescriptorsSimple>(device, pc::device::COPY_DESCRIPTORS_SIMPLE)
+    };
+    let mut blocks = 0u32;
+    for (offset, count) in fill_blocks(host_count.saturating_sub(1), NULL_FILL_BLOCK_CELLS) {
+        let dst = host_start + u64::from(offset + 1) * u64::from(stride);
+        // SAFETY: the source is the null cell and the destination block is
+        // inside the heap we just created.
+        unsafe { copy(device, count, dst, host_start, kind) };
+        blocks += 1;
+    }
+    eprintln!(
+        "D3D12-DESC-NULL-FILL kind={kind} cells={host_count} blocks={blocks} us={}",
+        started.elapsed().as_micros()
+    );
+}
+
 /// Device method `CreateDescriptorHeap`: a real host heap. The title populates
 /// it through the host CPU handle; we copy nothing and rebuild nothing. The
 /// console description (kind, count, flags, nodes) is kept on the object, and
@@ -24902,6 +24978,13 @@ extern "system" fn create_descriptor_heap(
     // hidden result pointer (the host thunk is `(this, out)`).
     let mut host_start = 0u64;
     unsafe { get_cpu(host, &mut host_start) };
+    if requested.kind == 0 && host_flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0 {
+        // A shader indexes this heap directly: every cell the title has not
+        // written must still be a valid null descriptor, not uninitialized
+        // memory (GPU-based validation flags such a read, and a driver may not
+        // define it).
+        fill_null_descriptors(device.host, host_start, host_count, stride, requested.kind);
+    }
     // A placed heap's CPU handle is the title's own 32-bit address; the host
     // heap stays the shader-visible side. This is the virtual-heap storage
     // split, not a copy at creation.
