@@ -6713,7 +6713,9 @@ fn mirror_table_range_typed(
                         for (slot, word) in cell.iter_mut().zip(console.iter().take(8)) {
                             *slot = *word;
                         }
-                        if let Some(image) = crate::hle::rdna_desc::decode_image(cell) {
+                        if let Some(image) = crate::hle::rdna_desc::decode_image(cell)
+                            .or_else(|| crate::hle::rdna_desc::decode_xbox_image(cell))
+                        {
                             crate::hle::cpu_profile::note_desc_decode_image();
                             let located = resource_containing_gpu(image.base)
                                 .map(|(_, offset, gpu, size)| (gpu, offset, size));
@@ -6725,7 +6727,7 @@ fn mirror_table_range_typed(
                                 image.format,
                                 image.image_type
                             ));
-                            if crate::hle::rdna_desc::gfx10_format_to_dxgi(image.format).is_some() {
+                            if image_dxgi(&image).is_some() {
                                 handled = create_decoded_image_view(to, &image);
                                 if !handled {
                                     crate::hle::cpu_profile::note_desc_decode_no_resource();
@@ -7307,6 +7309,7 @@ fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool, in_
     let buffer = crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]]);
     let image = if buffer.is_none() {
         crate::hle::rdna_desc::decode_image(words)
+            .or_else(|| crate::hle::rdna_desc::decode_xbox_image(words))
     } else {
         None
     };
@@ -7339,9 +7342,7 @@ fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool, in_
             break 'create;
         }
         if let Some(image) = image {
-            if crate::hle::rdna_desc::gfx10_format_to_dxgi(image.format).is_some()
-                && create_decoded_image_view(host_cell, &image)
-            {
+            if image_dxgi(&image).is_some() && create_decoded_image_view(host_cell, &image) {
                 crate::hle::cpu_profile::note_tail_srv();
                 note_tail_cell_state(host_cell, TailCell::Other);
                 break 'create;
@@ -8457,6 +8458,14 @@ fn canonical_staging_cell(device: *mut c_void, kind: u32) -> Option<u64> {
     Some(cell)
 }
 
+/// The DXGI format an image descriptor names: the Xbox layout carries it
+/// directly, the GFX10 layout through its GFX10_FORMAT field.
+fn image_dxgi(image: &crate::hle::rdna_desc::ImageDesc) -> Option<u32> {
+    image
+        .dxgi
+        .or_else(|| crate::hle::rdna_desc::gfx10_format_to_dxgi(image.format))
+}
+
 /// Create the host SRV for a decoded title image descriptor at `dst`. The
 /// resource is found by its base address; the host view uses the resource's
 /// own host format (the console format may have a stand-in).
@@ -8465,7 +8474,7 @@ fn create_decoded_image_view(dst: u64, image: &crate::hle::rdna_desc::ImageDesc)
     if device == 0 || !desc_readable(dst as usize, 32) {
         return false;
     }
-    let Some(_dxgi) = crate::hle::rdna_desc::gfx10_format_to_dxgi(image.format) else {
+    let Some(_dxgi) = image_dxgi(image) else {
         return false;
     };
     let Some((resource, offset, _gpu, _size)) = resource_containing_gpu(image.base) else {

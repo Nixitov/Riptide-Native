@@ -54,14 +54,51 @@ The logged cell `[1f9bb000,0,00000100,1bcb6b7d]` decodes as a V#: base
 packed vertex buffer, not a texture. The same 8-dword cell is not an image
 (resource level 0), which is why the table range contains vertex data.
 
+## Xbox Series image descriptor, derived from 1,196 pairs
+
+The title also writes the 32-byte image descriptor its own SRV creates used.
+It is the same hardware layout the host driver writes for a host view: for the
+composite's 3840x2160 texture the host's descriptor in `crash-3` and the
+title's cell in `probe-a` agree word-for-word except the base. `decode_image`
+rejects it (the base is not shifted by 8, so every later field moves), so
+`decode_xbox_image` decodes it when the GFX10 decode rejects.
+
+Derived from the 1,196 distinct `(descriptor, resource description)` pairs the
+host's own `CreateShaderResourceView` logged in `crash-3`, plus `probe-a`:
+
+| Field | Bits |
+|---|---|
+| base address (byte address) | 47:0 (WORD0, WORD1[15:0]) |
+| mip levels - 1 | WORD2[31:28] |
+| width - 1 | WORD4[13:0] |
+| height - 1 | WORD5[13:0] |
+| depth / array size - 1 | WORD5[24:17] |
+| base level | WORD7[3:0] |
+| last level | WORD7[7:4] |
+| type: 0 1D, 1 2D (array if depth > 1), 2 3D | WORD4[23:22] |
+| format/tile code | WORD3[23:0] |
+| marker 0x30 / 0x03 | WORD3[31:24], WORD6[31:24] |
+
+`WORD4[23:22]` is 0 for the 1D, 1 for the 2D and 2 for the 3D pairs; a 2D
+descriptor with a nonzero depth field is a 2D array. The `WORD3[23:0]` code is
+stable per DXGI format, so it is a lookup (`xbox_format_code_to_dxgi`) rather
+than a bit field; the SRGB pair (28/29) and two cross-family pairs share a
+code, and the created host view takes its format from the resource.
+
 ## Translation
 
-`mirror_table_range` tries the content map first; on a miss it decodes the
-cell, finds the resource containing the base address (`resource_containing`),
-and creates the host SRV at the destination cell (2D/1D/3D/cube/arrays; MSAA
-and unknown formats are rejected). Decoded cells are added to the content map
-and to the host-cell set, so later frames hit. Outside the declared range the
-mirror widens to four cells; a widened cell that is not a valid descriptor is
-written as a null descriptor instead of raw bytes. Counters in CPU-PROFILE:
-`desc_decode_image`, `desc_decode_buffer`, `desc_decode_no_resource`,
-`desc_decode_reject`.
+`mirror_table_range` tries the content map first. A view API passes a 64-byte
+placed-view record while a cell holds 32 bytes, so the map also records the
+32-byte prefix (`descriptor_key_prefix`). On a miss the mirror asks
+`srv_descriptors` (the console words the title's own SRV create registered)
+and builds the host view for that record's resource and description
+(`translate_from_srv_record`, counter `desc_srv_record_hit`). Only after that
+does it decode the cell (GFX10 first, then the Xbox layout), find the resource
+containing the base address (`resource_containing`), and create the host SRV
+at the destination cell (2D/1D/3D/cube/arrays; MSAA and unknown formats are
+rejected). Decoded cells are added to the content map and to the host-cell set,
+so later frames hit. Outside the declared range the mirror widens to four
+cells; a widened cell that is not a valid descriptor is written as a null
+descriptor instead of raw bytes. Counters in CPU-PROFILE: `desc_decode_image`,
+`desc_decode_buffer`, `desc_decode_no_resource`, `desc_decode_reject`,
+`desc_srv_record_hit`.
