@@ -542,7 +542,19 @@ const IID_ID3D12_DRED: Guid = Guid {
     data1: 0x9893_1d33,
     data2: 0x5ae8,
     data3: 0x4791,
-    data4: [0xaa, 0x3c, 0x1a, 0x73, 0xc3, 0x6e, 0x88, 0x9f],
+    data4: [0xaa, 0x3c, 0x1a, 0x73, 0xa2, 0x93, 0x4e, 0x71],
+};
+const IID_ID3D12_DRED1: Guid = Guid {
+    data1: 0x9727_a022,
+    data2: 0xcf1d,
+    data3: 0x4dda,
+    data4: [0x9e, 0xba, 0xef, 0xfa, 0x65, 0x3f, 0xc5, 0x06],
+};
+const IID_ID3D12_DRED2: Guid = Guid {
+    data1: 0x67fc_5816,
+    data2: 0xe4ca,
+    data3: 0x4915,
+    data4: [0xbf, 0x18, 0x42, 0x54, 0x12, 0x72, 0xda, 0x54],
 };
 
 /// `IDXGIAdapter3` and its local-memory query, used by the VRAM guard.
@@ -2040,6 +2052,17 @@ extern "system" fn create_committed_resource(
             &mut host_resource,
         )
     };
+    removal_trace_after(
+        device.host,
+        "Device.CreateCommittedResource",
+        concat!(file!(), ":", line!()),
+        &[
+            requested.dimension as u64,
+            requested.width,
+            u64::from(requested.height),
+            u64::from(requested.format),
+        ],
+    );
     probe_device_removed(device.host, "Device.CreateCommittedResource");
     eprintln!(
         "D3D12-RESOURCE CreateCommittedResource heap_type={} heap_flags={heap_flags:#x} state={initial_state:#x} dim={} width={} height={} format={} flags={:#x} host={host_resource:p} hr={hr:#x} from={}",
@@ -8284,6 +8307,12 @@ fn create_host_view_checked(
             unsafe { create(device, resource, std::ptr::null_mut(), desc, handle) };
         }
     }
+    removal_trace_after(
+        device,
+        "Device.CreateView",
+        site,
+        &[resource as u64, handle, resource_width],
+    );
     if debug_layer_enabled() {
         let after = debug_layer_errors_since(device).unwrap_or(0);
         if after > before {
@@ -9174,11 +9203,29 @@ fn try_upload_root_srv(this: *mut ListObject) {
     };
     // SAFETY: a live list; the host resource is created COMMON.
     unsafe { barrier(list, 1, &transition(0, D3D12_RESOURCE_STATE_COPY_DEST)) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.ResourceBarrier",
+        concat!(file!(), ":", line!()),
+        &[list as u64, 0, u64::from(D3D12_RESOURCE_STATE_COPY_DEST)],
+    );
     let copy = unsafe { host_method::<HostCopyBufferRegion>(list, pc::list::COPY_BUFFER_REGION) };
     // SAFETY: a live list, the host buffer at `offset` and the staging buffer.
     unsafe { copy(list, host as *mut c_void, offset, staging, 0, len) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.CopyBufferRegion",
+        concat!(file!(), ":", line!()),
+        &[list as u64, host as u64, offset, len],
+    );
     // SAFETY: the same list and resource, back to COMMON before the draw.
     unsafe { barrier(list, 1, &transition(D3D12_RESOURCE_STATE_COPY_DEST, 0)) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.ResourceBarrier",
+        concat!(file!(), ":", line!()),
+        &[list as u64, 0, u64::from(D3D12_RESOURCE_STATE_COPY_DEST)],
+    );
     ROOT_SRV_STAGING
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -9421,11 +9468,29 @@ fn upload_bound_table_srv(
     };
     // SAFETY: a live list; the host resource is created COMMON.
     unsafe { barrier(list, 1, &transition(0, D3D12_RESOURCE_STATE_COPY_DEST)) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.ResourceBarrier",
+        concat!(file!(), ":", line!()),
+        &[list as u64, 0, u64::from(D3D12_RESOURCE_STATE_COPY_DEST)],
+    );
     let copy = unsafe { host_method::<HostCopyBufferRegion>(list, pc::list::COPY_BUFFER_REGION) };
     // SAFETY: a live list, the host buffer and the staging buffer, `len` bytes.
     unsafe { copy(list, host_resource, 0, staging, 0, len as u64) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.CopyBufferRegion",
+        concat!(file!(), ":", line!()),
+        &[list as u64, host_resource as u64, 0, len as u64],
+    );
     // SAFETY: the same list and resource, back to COMMON.
     unsafe { barrier(list, 1, &transition(D3D12_RESOURCE_STATE_COPY_DEST, 0)) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.ResourceBarrier",
+        concat!(file!(), ":", line!()),
+        &[list as u64, 0, u64::from(D3D12_RESOURCE_STATE_COPY_DEST)],
+    );
     let total = SRV_UPLOADS.fetch_add(1, Ordering::Relaxed) + 1;
     eprintln!(
         "DESC-SRV-UPLOAD {label} offset={offset:#x} title_va={title_va:#x} host={host_resource:p} bytes={len} hash={hash:#x} total={total}"
@@ -9569,11 +9634,29 @@ fn upload_ia_buffer(
     };
     // SAFETY: a live list; the containing resource is created COMMON.
     unsafe { barrier(list, 1, &transition(0, D3D12_RESOURCE_STATE_COPY_DEST)) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.ResourceBarrier",
+        concat!(file!(), ":", line!()),
+        &[list as u64, 0, u64::from(D3D12_RESOURCE_STATE_COPY_DEST)],
+    );
     let copy = unsafe { host_method::<HostCopyBufferRegion>(list, pc::list::COPY_BUFFER_REGION) };
     // SAFETY: a live list, the host buffer at `offset` and the staging buffer.
     unsafe { copy(list, host_resource, offset, staging, 0, u64::from(size)) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.CopyBufferRegion",
+        concat!(file!(), ":", line!()),
+        &[list as u64, host_resource as u64, offset, u64::from(size)],
+    );
     // SAFETY: the same list and resource, back to COMMON.
     unsafe { barrier(list, 1, &transition(D3D12_RESOURCE_STATE_COPY_DEST, 0)) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.ResourceBarrier",
+        concat!(file!(), ":", line!()),
+        &[list as u64, 0, u64::from(D3D12_RESOURCE_STATE_COPY_DEST)],
+    );
     let total = IA_UPLOADS.fetch_add(1, Ordering::Relaxed) + 1;
     eprintln!(
         "IA-UPLOAD {label} address={address:#x} location={location:#x} host={host_resource:p} offset={offset:#x} size={size} hash={hash:#x} total={total}"
@@ -14734,6 +14817,58 @@ struct DredBreadcrumbNode {
     next: *const DredBreadcrumbNode,
 }
 
+/// `D3D12_AUTO_BREADCRUMB_OP` names from d3d12.h.
+fn dred_op_name(op: u32) -> &'static str {
+    match op {
+        0 => "SetMarker",
+        1 => "BeginEvent",
+        2 => "EndEvent",
+        3 => "DrawInstanced",
+        4 => "DrawIndexedInstanced",
+        5 => "ExecuteIndirect",
+        6 => "Dispatch",
+        7 => "CopyBufferRegion",
+        8 => "CopyTextureRegion",
+        9 => "CopyResource",
+        10 => "CopyTiles",
+        11 => "ResolveSubresource",
+        12 => "ClearRenderTargetView",
+        13 => "ClearUnorderedAccessView",
+        14 => "ClearDepthStencilView",
+        15 => "ResourceBarrier",
+        16 => "ExecuteBundle",
+        17 => "Present",
+        18 => "ResolveQueryData",
+        19 => "BeginSubmission",
+        20 => "EndSubmission",
+        21 => "DecodeFrame",
+        22 => "ProcessFrames",
+        23 => "AtomicCopyBufferUINT",
+        24 => "AtomicCopyBufferUINT64",
+        25 => "ResolveSubresourceRegion",
+        26 => "WriteBufferImmediate",
+        27 => "DecodeFrame1",
+        28 => "SetProtectedResourceSession",
+        29 => "DecodeFrame2",
+        30 => "ProcessFrames1",
+        31 => "BuildRaytracingAccelerationStructure",
+        32 => "EmitRaytracingAccelerationStructurePostbuildInfo",
+        33 => "CopyRaytracingAccelerationStructure",
+        34 => "DispatchRays",
+        35 => "InitializeMetaCommand",
+        36 => "ExecuteMetaCommand",
+        37 => "EstimateMotion",
+        38 => "ResolveMotionVectorHeap",
+        39 => "SetPipelineState1",
+        40 => "InitializeExtensionCommand",
+        41 => "ExecuteExtensionCommand",
+        42 => "DispatchMesh",
+        43 => "EncodeFrame",
+        44 => "ResolveEncoderOutputMetadata",
+        _ => "Unknown",
+    }
+}
+
 fn dump_dred_nodes(label: &str, mut node: *const DredAllocationNode) {
     let mut walked = 0;
     while !node.is_null() && walked < 32 {
@@ -14785,11 +14920,23 @@ fn dump_dred(device: *mut c_void, reason: i32) {
         )
     };
     let mut dred: *mut c_void = std::ptr::null_mut();
-    let hr = unsafe { query(device, &IID_ID3D12_DRED, &mut dred) };
+    let mut interface = "Data";
+    let mut hr = unsafe { query(device, &IID_ID3D12_DRED2, &mut dred) };
+    if hr >= 0 && !dred.is_null() {
+        interface = "Data2";
+    } else {
+        hr = unsafe { query(device, &IID_ID3D12_DRED1, &mut dred) };
+        if hr >= 0 && !dred.is_null() {
+            interface = "Data1";
+        } else {
+            hr = unsafe { query(device, &IID_ID3D12_DRED, &mut dred) };
+        }
+    }
     if hr < 0 || dred.is_null() {
         eprintln!("D3D12-DRED unavailable hr={hr:#x} (RIPTIDE_DRED needs Windows 10 2004+)");
         return;
     }
+    eprintln!("D3D12-DRED interface={interface}");
     if dred_level() >= 2 {
         let mut page = DredPageFaultOutput {
             page_fault_va: 0,
@@ -14837,9 +14984,21 @@ fn dump_dred(device: *mut c_void, reason: i32) {
                 // SAFETY: checked `count` u32 values at the pointer.
                 unsafe { *entry.last_breadcrumb_value }
             };
+            let last_op = if done < count
+                && !entry.command_history.is_null()
+                && readable(entry.command_history as u64, 4 * count as usize)
+            {
+                // SAFETY: checked `count` u32 values at the history pointer.
+                dred_op_name(unsafe { *entry.command_history.add(done as usize) })
+            } else {
+                "none"
+            };
             eprintln!(
-                "D3D12-DRED breadcrumb list={:#x} pso={:#x} commands={} retired_to={done}",
-                entry.command_list as usize, entry.pipeline_state as usize, entry.breadcrumb_count
+                "D3D12-DRED breadcrumb list={:#x} allocator={:#x} pso={:#x} commands={} retired_to={done} last_op={last_op}",
+                entry.command_list as usize,
+                entry.command_allocator as usize,
+                entry.pipeline_state as usize,
+                entry.breadcrumb_count
             );
             node = entry.next;
             walked += 1;
@@ -15623,6 +15782,12 @@ fn present_copy_and_readback(
             // empty list so the allocator can be reset before the first copy.
             let close = host_method::<HostListClose>(list, pc::list::CLOSE);
             let close_hr = close(list);
+            removal_trace_after(
+                device,
+                "List.Close",
+                concat!(file!(), ":", line!()),
+                &[list as u64],
+            );
             if close_hr < 0 {
                 host_release(list);
                 host_release(allocator);
@@ -15802,6 +15967,12 @@ fn present_copy_and_readback(
             };
             // SAFETY: a live list and one transition.
             barrier(pipeline.list, 1, &transition);
+            removal_trace_after(
+                device,
+                "List.ResourceBarrier",
+                concat!(file!(), ":", line!()),
+                &[pipeline.list as u64, resource as u64, u64::from(after)],
+            );
         };
         transition(
             back,
@@ -15851,6 +16022,16 @@ fn present_copy_and_readback(
             };
             // SAFETY: a live list, a READBACK buffer and a COPY_SOURCE texture.
             copy_region(pipeline.list, &destination, 0, 0, 0, &source, &region);
+            removal_trace_after(
+                device,
+                "List.CopyTextureRegion",
+                concat!(file!(), ":", line!()),
+                &[
+                    pipeline.list as u64,
+                    destination.resource as u64,
+                    source.resource as u64,
+                ],
+            );
         };
         if cpu_readback {
             read_region(pipeline.plane_readback, plane);
@@ -15957,6 +16138,12 @@ fn present_copy_and_readback(
             .remove(&(plane as usize));
         let close = host_method::<HostListClose>(pipeline.list, pc::list::CLOSE);
         let hr = close(pipeline.list);
+        removal_trace_after(
+            device,
+            "List.Close",
+            concat!(file!(), ":", line!()),
+            &[pipeline.list as u64],
+        );
         if hr < 0 {
             return Err(format!("present list close failed hr={hr:#x}"));
         }
@@ -15965,6 +16152,12 @@ fn present_copy_and_readback(
         let lists = [pipeline.list];
         // SAFETY: a live queue and one closed list.
         execute(queue, 1, lists.as_ptr());
+        removal_trace_after(
+            device,
+            "Queue.ExecuteCommandLists",
+            concat!(file!(), ":", line!()),
+            &[queue as u64, 1, pipeline.list as u64],
+        );
         pipeline.fence_value += 1;
         let signal = host_method::<HostQueueSignal>(queue, pc::queue::SIGNAL);
         if signal(queue, pipeline.fence, pipeline.fence_value) < 0 {
@@ -17359,8 +17552,13 @@ fn is_removal_transition(before: Option<i32>, after: Option<i32>) -> bool {
 /// turns `S_OK` into a failure is the first transition; the pair is what names
 /// it, so an after-only probe cannot claim the call.
 fn bracket_call<T>(host: *mut c_void, label: &'static str, call: impl FnOnce() -> T) -> T {
-    if host.is_null() || std::env::var_os("RIPTIDE_DEVICE_REMOVED_PROBE").is_none() {
+    if host.is_null() {
         return call();
+    }
+    if std::env::var_os("RIPTIDE_DEVICE_REMOVED_PROBE").is_none() {
+        let result = call();
+        removal_trace_after(host, label, label, &[]);
+        return result;
     }
     let _serial = host_bracket_lock();
     let start_ns = host_now_ns();
@@ -17381,13 +17579,18 @@ fn bracket_call<T>(host: *mut c_void, label: &'static str, call: impl FnOnce() -
             dump_host_calls(seq);
         }
     }
+    removal_trace_after(host, label, label, &[]);
     result
 }
 
 /// After-only observation, for the sites not yet bracketed. It names the first
 /// observation, not the call; the bracket is the authority.
 fn probe_device_removed(host: *mut c_void, label: &'static str) {
-    if host.is_null() || std::env::var_os("RIPTIDE_DEVICE_REMOVED_PROBE").is_none() {
+    if host.is_null() {
+        return;
+    }
+    removal_trace_after(host, label, label, &[]);
+    if std::env::var_os("RIPTIDE_DEVICE_REMOVED_PROBE").is_none() {
         return;
     }
     let reason = device_reason(host);
@@ -17407,6 +17610,157 @@ fn probe_device_removed(host: *mut c_void, label: &'static str) {
     if first && (gpu_marker_enabled() || dred_enabled()) {
         dump_gpu_stall(host, u64::MAX, 0, label);
     }
+}
+
+/// `RIPTIDE_REMOVAL_TRACE=1`: keep the last 33 host calls with the host removed
+/// reason read right after each. The first non-S_OK prints itself and the 32
+/// calls that led to it, then the existing guard ends the process. Separate
+/// from `RIPTIDE_DEVICE_REMOVED_PROBE` (which brackets one call between two
+/// reads) so the diagnostic is a single env var.
+#[derive(Clone, Copy)]
+struct RemovalTraceRecord {
+    seq: u64,
+    tid: u32,
+    frame: u64,
+    label: &'static str,
+    site: &'static str,
+    args: [u64; 4],
+    reason: i32,
+}
+
+/// 33 so the failing call plus the 32 before it survive.
+const REMOVAL_TRACE_RING: usize = 33;
+
+fn push_removal_trace(ring: &mut VecDeque<RemovalTraceRecord>, record: RemovalTraceRecord) {
+    ring.push_back(record);
+    while ring.len() > REMOVAL_TRACE_RING {
+        ring.pop_front();
+    }
+}
+
+/// The calls before `seq`, oldest first, at most 32. The failing call is not in
+/// the list.
+fn removal_trace_previous(
+    ring: &VecDeque<RemovalTraceRecord>,
+    seq: u64,
+) -> Vec<RemovalTraceRecord> {
+    let Some(index) = ring.iter().position(|record| record.seq == seq) else {
+        return Vec::new();
+    };
+    let start = index.saturating_sub(32);
+    ring.iter()
+        .skip(start)
+        .take(index - start)
+        .copied()
+        .collect()
+}
+
+/// Push `record` and, on a non-S_OK reason, return it with the calls before it.
+fn record_removal_trace(
+    ring: &mut VecDeque<RemovalTraceRecord>,
+    record: RemovalTraceRecord,
+) -> Option<(RemovalTraceRecord, Vec<RemovalTraceRecord>)> {
+    push_removal_trace(ring, record);
+    if record.reason == S_OK {
+        return None;
+    }
+    Some((record, removal_trace_previous(ring, record.seq)))
+}
+
+static REMOVAL_TRACE: OnceLock<Mutex<VecDeque<RemovalTraceRecord>>> = OnceLock::new();
+static REMOVAL_TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
+static REMOVAL_TRACE_FIRST: AtomicBool = AtomicBool::new(false);
+
+/// The host device the trace reads. Set when the real device is created; the
+/// descriptor path's device is a fallback for calls made before that.
+static TRACE_HOST_DEVICE: AtomicUsize = AtomicUsize::new(0);
+
+fn removal_trace_enabled() -> bool {
+    std::env::var_os("RIPTIDE_REMOVAL_TRACE").is_some()
+}
+
+fn removal_trace_device() -> *mut c_void {
+    let stored = TRACE_HOST_DEVICE.load(Ordering::Relaxed);
+    if stored != 0 {
+        stored as *mut c_void
+    } else {
+        desc_host_device() as *mut c_void
+    }
+}
+
+/// The device behind a title command list, for a list-level call.
+fn list_trace_device(this: *mut ListObject) -> *mut c_void {
+    if this.is_null() {
+        return removal_trace_device();
+    }
+    // SAFETY: the caller holds a live list wrapper.
+    let device = unsafe { (*this).device };
+    if device.is_null() {
+        removal_trace_device()
+    } else {
+        // SAFETY: the device outlives the list.
+        unsafe { (*device).host }
+    }
+}
+
+/// Read the host removed reason after one host call and record it. On the first
+/// non-S_OK the failing call and the previous 32 are printed, then the existing
+/// guard ends the process. Cheap when the env var is absent.
+fn removal_trace_after(host: *mut c_void, label: &'static str, site: &'static str, args: &[u64]) {
+    if !removal_trace_enabled() || host.is_null() {
+        return;
+    }
+    let reason = device_reason(host);
+    let seq = REMOVAL_TRACE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut four = [0u64; 4];
+    for (slot, value) in four.iter_mut().zip(args.iter()) {
+        *slot = *value;
+    }
+    let record = RemovalTraceRecord {
+        seq,
+        // SAFETY: a plain Win32 call with no preconditions.
+        tid: unsafe { GetCurrentThreadId() },
+        frame: frame_count(),
+        label,
+        site,
+        args: four,
+        reason,
+    };
+    let failure = {
+        let mut ring = REMOVAL_TRACE
+            .get_or_init(|| Mutex::new(VecDeque::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        record_removal_trace(&mut ring, record)
+    };
+    let Some((failing, previous)) = failure else {
+        return;
+    };
+    if !REMOVAL_TRACE_FIRST.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "REMOVAL-TRACE first-failing call={} site={} args={:08x?} frame={} tid={} reason={:#010x} ({})",
+            failing.label,
+            failing.site,
+            failing.args,
+            failing.frame,
+            failing.tid,
+            failing.reason,
+            device_removed_reason_name(failing.reason)
+        );
+        for record in &previous {
+            eprintln!(
+                "REMOVAL-TRACE prev seq={} call={} site={} args={:08x?} frame={} tid={} reason={:#010x}",
+                record.seq,
+                record.label,
+                record.site,
+                record.args,
+                record.frame,
+                record.tid,
+                record.reason
+            );
+        }
+    }
+    kill_on_device_removed(host, failing.reason, "removal-trace");
 }
 
 /// Device `GetDeviceRemovedReason` (PC slot 37): return the host's reason.
@@ -19239,6 +19593,12 @@ extern "system" fn list_close(this: *mut ListObject) -> i32 {
     let close = unsafe { host_method::<HostListClose>(host, pc::list::CLOSE) };
     // SAFETY: a host command list.
     let hr = unsafe { close(host) };
+    removal_trace_after(
+        list_trace_device(this),
+        "List.Close",
+        concat!(file!(), ":", line!()),
+        &[host as u64],
+    );
     if hr >= 0 {
         // SAFETY: the list lives for the call.
         unsafe { (*this).closed = 1 };
@@ -19948,6 +20308,16 @@ fn transition_target_to_render_target(host: *mut c_void, resource: usize) {
     let call = unsafe { host_method::<HostResourceBarrier>(host, pc::list::RESOURCE_BARRIER) };
     // SAFETY: a live host list and the resource's one barrier.
     unsafe { call(host, 1, &barrier) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.ResourceBarrier",
+        concat!(file!(), ":", line!()),
+        &[
+            host as u64,
+            resource as u64,
+            u64::from(D3D12_RESOURCE_STATE_RENDER_TARGET),
+        ],
+    );
     states.insert(resource, D3D12_RESOURCE_STATE_RENDER_TARGET);
     eprintln!(
         "D3D12-LIST OMSetRenderTargets barrier resource={resource:#x} {before:#x} -> {D3D12_RESOURCE_STATE_RENDER_TARGET:#x}"
@@ -21716,6 +22086,16 @@ fn arm_post_draw_readback(this: *mut ListObject, native: &crate::hle::native_bin
     // 4 = D3D12_RESOURCE_STATE_RENDER_TARGET (the target was just drawn to).
     // SAFETY: a live list; the RTV is in RENDER_TARGET.
     unsafe { barrier(list, 1, &transition(4, D3D12_RESOURCE_STATE_COPY_SOURCE)) };
+    removal_trace_after(
+        host_device,
+        "List.ResourceBarrier",
+        concat!(file!(), ":", line!()),
+        &[
+            list as u64,
+            resource as u64,
+            u64::from(D3D12_RESOURCE_STATE_COPY_SOURCE),
+        ],
+    );
     let copy = unsafe { host_method::<HostCopyTextureRegion>(list, pc::list::COPY_TEXTURE_REGION) };
     let destination = TextureCopyLocation {
         resource: readback,
@@ -21748,8 +22128,20 @@ fn arm_post_draw_readback(this: *mut ListObject, native: &crate::hle::native_bin
     };
     // SAFETY: a live list, the RTV as COPY_SOURCE and the readback buffer.
     unsafe { copy(list, &destination, 0, 0, 0, &source, &region) };
+    removal_trace_after(
+        host_device,
+        "List.CopyTextureRegion",
+        concat!(file!(), ":", line!()),
+        &[list as u64, readback as u64, resource as u64],
+    );
     // SAFETY: the same list and resource, back to RENDER_TARGET.
     unsafe { barrier(list, 1, &transition(D3D12_RESOURCE_STATE_COPY_SOURCE, 4)) };
+    removal_trace_after(
+        host_device,
+        "List.ResourceBarrier",
+        concat!(file!(), ":", line!()),
+        &[list as u64, resource as u64, 4],
+    );
     POST_DRAW_READBACK.store(readback as u64, Ordering::Relaxed);
     POST_DRAW_PENDING.store(true, Ordering::Relaxed);
     POST_DRAW_SOURCE.store(resource as u64, Ordering::Relaxed);
@@ -23492,6 +23884,12 @@ fn transition_resource_to(host: *mut c_void, resource: *mut c_void, target: u32)
     let call = unsafe { host_method::<HostResourceBarrier>(host, pc::list::RESOURCE_BARRIER) };
     // SAFETY: a live host list and the resource's one barrier.
     unsafe { call(host, 1, &barrier) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.ResourceBarrier",
+        concat!(file!(), ":", line!()),
+        &[host as u64, resource as u64, u64::from(target)],
+    );
     states.insert(resource as usize, target);
 }
 
@@ -23608,6 +24006,12 @@ extern "system" fn list_copy_texture_region_x(
     // SAFETY: a live host list, both locations mapped to live host resources,
     // and a source box that is either null or the title's own live box.
     unsafe { copy(host, &mapped_dst, x, y, z, &mapped_src, source_box) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.CopyTextureRegion",
+        concat!(file!(), ":", line!()),
+        &[host as u64, dst_host as u64, src_host as u64],
+    );
     transition_resource_to(host, dst_host, dst_before);
     transition_resource_to(host, src_host, src_before);
     if n <= 8 {
@@ -24151,6 +24555,12 @@ extern "system" fn list_compute_table(
         };
         // SAFETY: a live host list; the title's slot and handle.
         unsafe { call(host, slot as u32, handle as u64) };
+        removal_trace_after(
+            list_trace_device(this),
+            "List.SetComputeRootDescriptorTable",
+            concat!(file!(), ":", line!()),
+            &[host as u64, slot as u64, handle as u64],
+        );
         return S_OK as u32 as u64;
     };
     if let Err(error) = native.binding.record_table(slot as u8, handle as u64) {
@@ -24427,6 +24837,12 @@ extern "system" fn list_graphics_table(
         };
         // SAFETY: a live host list; the title's slot and handle.
         unsafe { call(host, slot as u32, handle as u64) };
+        removal_trace_after(
+            list_trace_device(this),
+            "List.SetGraphicsRootDescriptorTable",
+            concat!(file!(), ":", line!()),
+            &[host as u64, slot as u64, handle as u64],
+        );
         return S_OK as u32 as u64;
     };
     if let Err(error) = native.binding.record_table(slot as u8, handle as u64) {
@@ -24824,6 +25240,12 @@ fn emit_uav_barrier(this: *mut ListObject) -> Result<(), i32> {
     let call = unsafe { host_method::<HostResourceBarrier>(host, pc::list::RESOURCE_BARRIER) };
     // SAFETY: a live host list and the static UAV barrier.
     unsafe { call(host, 1, &UAV_BARRIER) };
+    removal_trace_after(
+        list_trace_device(this),
+        "List.ResourceBarrier",
+        concat!(file!(), ":", line!()),
+        &[host as u64],
+    );
     Ok(())
 }
 
@@ -25060,6 +25482,16 @@ extern "system" fn list_clear_rtv(
                 unsafe { host_method::<HostResourceBarrier>(host, pc::list::RESOURCE_BARRIER) };
             // SAFETY: the host list and the host resource are live.
             unsafe { call(host, 1, &barrier) };
+            removal_trace_after(
+                list_trace_device(this),
+                "List.ResourceBarrier",
+                concat!(file!(), ":", line!()),
+                &[
+                    host as u64,
+                    resource as u64,
+                    u64::from(D3D12_RESOURCE_STATE_RENDER_TARGET),
+                ],
+            );
             states.insert(resource, D3D12_RESOURCE_STATE_RENDER_TARGET);
             eprintln!(
                 "D3D12-LIST ClearRenderTargetView barrier resource={resource:#x} {before:#x} -> {D3D12_RESOURCE_STATE_RENDER_TARGET:#x}"
@@ -28509,6 +28941,12 @@ fn record_plane_pass(
                 set_root(list, root);
                 set_pso(list, pipeline);
                 set_table(list, 0, srv_gpu);
+                removal_trace_after(
+                    device,
+                    "List.SetGraphicsRootDescriptorTable",
+                    concat!(file!(), ":", line!()),
+                    &[list as u64, 0, srv_gpu],
+                );
                 set_targets(list, 0, std::ptr::null(), 0, &dsv_handle);
                 set_viewports(list, 1, (&raw const viewport).cast());
                 set_scissors(list, 1, (&raw const scissor).cast());
@@ -28536,6 +28974,12 @@ fn plane_transition(list: *mut c_void, resource: *mut c_void, before: u32, after
     // SAFETY: a live list and one transition barrier.
     let call = unsafe { host_method::<HostResourceBarrier>(list, pc::list::RESOURCE_BARRIER) };
     unsafe { call(list, 1, &barrier) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.ResourceBarrier",
+        concat!(file!(), ":", line!()),
+        &[list as u64, resource as u64, u64::from(after)],
+    );
 }
 
 /// A one-texel readback of the depth plane and its twin, recorded on the first
@@ -28683,6 +29127,12 @@ fn plane_copy_texel(list: *mut c_void, source: *mut c_void, format: u32, readbac
     // SAFETY: a live list, a COPY_SOURCE texture, a COPY_DEST READBACK buffer
     // and the region the footprint describes.
     unsafe { copy(list, &destination, 0, 0, 0, &source_location, &region) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.CopyTextureRegion",
+        concat!(file!(), ":", line!()),
+        &[list as u64, readback as u64, source as u64],
+    );
 }
 
 /// Record the one-texel readback of the first pass; the caller has put `depth`
@@ -31191,9 +31641,21 @@ fn copy_map_upload(
     // SAFETY: a live list, the texture in COPY_DEST, the mapped-and-unmapped
     // UPLOAD buffer and the region the footprint describes.
     unsafe { copy(list, &destination, 0, 0, 0, &source, &region) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.CopyTextureRegion",
+        concat!(file!(), ":", line!()),
+        &[list as u64, texture as u64, upload as u64],
+    );
     transition_resource_to(list, texture, before);
     let close = unsafe { host_method::<HostListClose>(list, pc::list::CLOSE) };
     let hr = unsafe { close(list) };
+    removal_trace_after(
+        removal_trace_device(),
+        "List.Close",
+        concat!(file!(), ":", line!()),
+        &[list as u64],
+    );
     if hr < 0 {
         eprintln!("MAP-UPLOAD list close failed hr={hr:#x}");
         unsafe {
@@ -31207,6 +31669,12 @@ fn copy_map_upload(
         unsafe { host_method::<HostExecuteCommandLists>(queue, pc::queue::EXECUTE_COMMAND_LISTS) };
     // SAFETY: the title's host direct queue and our closed host list.
     unsafe { execute(queue, 1, &list) };
+    removal_trace_after(
+        removal_trace_device(),
+        "Queue.ExecuteCommandLists",
+        concat!(file!(), ":", line!()),
+        &[queue as u64, 1, list as u64],
+    );
     let signal = unsafe { host_method::<HostQueueSignal>(queue, pc::queue::SIGNAL) };
     // SAFETY: the same host queue and our fence.
     let hr = unsafe { signal(queue, fence, 1) };
@@ -32137,6 +32605,17 @@ fn create_host_backing(
             &mut host_resource,
         )
     };
+    removal_trace_after(
+        device.host,
+        "Device.CreateCommittedResource",
+        concat!(file!(), ":", line!()),
+        &[
+            requested.dimension as u64,
+            requested.width,
+            u64::from(requested.height),
+            u64::from(requested.format),
+        ],
+    );
     probe_device_removed(device.host, "Device.CreateCommittedResource");
     fence_oracle("ResourcesHeaps");
     oracle_after_call(device.host, "Device.CreateCommittedResource");
@@ -32754,6 +33233,17 @@ fn create_placed_resource_impl(
     };
     // The resource holds its own reference to the heap.
     unsafe { host_release(heap) };
+    removal_trace_after(
+        device.host,
+        "Device.CreatePlacedResource",
+        concat!(file!(), ":", line!()),
+        &[
+            requested.dimension as u64,
+            requested.width,
+            u64::from(requested.height),
+            u64::from(requested.format),
+        ],
+    );
     probe_device_removed(device.host, "Device.CreatePlacedResource");
     fence_oracle("ResourcesHeaps");
     oracle_after_call(device.host, "Device.CreatePlacedResource");
@@ -35785,6 +36275,7 @@ fn create_device_with(
         eprintln!("D3D12-DEVICE core={path}");
     }
     eprintln!("D3D12-DEVICE mode=real host={host:p} feature=12_0");
+    TRACE_HOST_DEVICE.store(host as usize, Ordering::Relaxed);
     configure_host_waves(host);
     S_OK
 }
@@ -42363,5 +42854,63 @@ mod draw_diag_tests {
             draw_diag_header_line(&header),
             "DRAW-DIAG-FRAME frame=1380 rtv=0x1289a232110 clear=[0.000,0.000,0.000,1.000] load=unknown offscreen_title=0xd5cd70000 offscreen_draws=7 offscreen_clears=1"
         );
+    }
+}
+
+#[cfg(test)]
+mod removal_trace_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    fn record(seq: u64, reason: i32) -> RemovalTraceRecord {
+        RemovalTraceRecord {
+            seq,
+            tid: 0,
+            frame: 0,
+            label: "call",
+            site: "site",
+            args: [0; 4],
+            reason,
+        }
+    }
+
+    #[test]
+    fn the_ring_keeps_the_33_newest_and_reports_the_32_before_the_failure() {
+        let mut ring = VecDeque::new();
+        for seq in 1..=40 {
+            push_removal_trace(&mut ring, record(seq, S_OK));
+        }
+        assert_eq!(ring.len(), REMOVAL_TRACE_RING);
+        assert_eq!(ring.front().unwrap().seq, 8);
+        assert_eq!(ring.back().unwrap().seq, 40);
+
+        let previous = removal_trace_previous(&ring, 40);
+        assert_eq!(previous.len(), 32);
+        assert_eq!(previous.first().unwrap().seq, 8);
+        assert_eq!(previous.last().unwrap().seq, 39);
+        assert!(removal_trace_previous(&ring, 7).is_empty());
+    }
+
+    #[test]
+    fn a_failure_returns_itself_and_the_calls_that_led_to_it() {
+        let mut ring = VecDeque::new();
+        for seq in 1..=5 {
+            assert!(record_removal_trace(&mut ring, record(seq, S_OK)).is_none());
+        }
+        let failure =
+            record_removal_trace(&mut ring, record(6, 0x887a_0001u32 as i32)).expect("failure");
+        assert_eq!(failure.0.seq, 6);
+        assert_eq!(failure.0.reason, 0x887a_0001u32 as i32);
+        assert_eq!(failure.1.len(), 5);
+        assert_eq!(failure.1.last().unwrap().seq, 5);
+    }
+
+    #[test]
+    fn a_failure_with_no_history_reports_an_empty_ring() {
+        let mut ring = VecDeque::new();
+        let failure =
+            record_removal_trace(&mut ring, record(1, 0x887a_0005u32 as i32)).expect("failure");
+        assert_eq!(failure.0.seq, 1);
+        assert!(failure.1.is_empty());
     }
 }
