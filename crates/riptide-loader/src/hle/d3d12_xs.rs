@@ -8908,6 +8908,43 @@ fn create_decoded_buffer_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDe
 /// buffer at `dst`. An aligned base is the host resource's GPU VA directly; an
 /// unaligned base copies the bytes into the constant-upload book and uses that
 /// 256-aligned slice.
+/// A direct CBV points at the covering host resource's GPU VA. It is only
+/// valid when the V# base is 256-byte aligned and the rounded size stays
+/// inside the resource; otherwise the caller copies through the upload book.
+fn cbv_direct_source(
+    base: u64,
+    want: u64,
+    resource_gpu: u64,
+    offset: u64,
+    resource_size: u64,
+) -> Option<(u64, u32)> {
+    if resource_gpu == 0 || !cbv_aligned(base) {
+        return None;
+    }
+    let bytes = u32::try_from(want.min(u64::from(CBV_LARGEST))).ok()?;
+    let size = constant_bytes(bytes);
+    if offset.saturating_add(u64::from(size)) > resource_size {
+        return None;
+    }
+    Some((resource_gpu.saturating_add(offset), size))
+}
+
+/// Whether the resource has a CPU-writable shadow that `reupload_dirty_shadows`
+/// refreshes at submit. Only then does a direct CBV see the title's writes.
+fn resource_is_mapped_shadow(resource: *mut ResourceObject) -> bool {
+    if resource.is_null() {
+        return false;
+    }
+    // SAFETY: the registry holds live wrappers.
+    if unsafe { (*resource).desc.dimension } != 1 {
+        return false;
+    }
+    mapped_shadows()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains_key(&(resource as usize))
+}
+
 fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc) -> bool {
     let device = desc_host_device();
     if device == 0 || !desc_readable(dst as usize, 32) {
@@ -8917,29 +8954,58 @@ fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc)
     // A resource that covers the whole buffer bounds the upload; a merely
     // containing one only supplies the title address (the upload copies from
     // title memory, which may extend past a short placed view).
-    let (resource, offset, covered) = match resource_covering_gpu(buffer.base, want) {
-        Some((resource, offset, _gpu, size)) => (resource, offset, Some(size)),
-        None => match resource_containing_gpu(buffer.base) {
-            Some((resource, offset, _gpu, _size)) => (resource, offset, None),
-            None => return false,
-        },
-    };
-    let bytes = covered
-        .map_or(want, |size| want.min(size.saturating_sub(offset)))
-        .max(1) as u32;
-    // Always copy through the constant-upload book: its GPU VA is in a
-    // resource we created, so a V# base that lands inside a page view can
-    // never make the CBV range exceed the resource the runtime knows
-    // (id 649). One upload per decoded CBV (a few dozen a run).
-    // SAFETY: the registry holds live resource wrappers.
-    let title = unsafe { (*resource).title_address };
-    if title == 0 {
-        return false;
+    let (resource, offset, covered, resource_gpu, resource_size) =
+        match resource_covering_gpu(buffer.base, want) {
+            Some((resource, offset, gpu, size)) => (resource, offset, true, gpu, size),
+            None => match resource_containing_gpu(buffer.base) {
+                Some((resource, offset, gpu, size)) => (resource, offset, false, gpu, size),
+                None => return false,
+            },
+        };
+    let bytes = if covered {
+        want.min(resource_size.saturating_sub(offset))
+    } else {
+        want
     }
-    let Some(location) = constant_upload(device as *mut c_void, title + offset, bytes, dst) else {
-        return false;
+    .max(1) as u32;
+    // Direct is correct only for a mapped shadow: its host resource is
+    // re-uploaded from the title's shadow at submit. A page-pool/placed
+    // resource is a copy made at creation and is not refreshed, so the ring's
+    // constant pages still take the upload book.
+    let direct = if covered && resource_is_mapped_shadow(resource) {
+        cbv_direct_source(
+            buffer.base,
+            u64::from(bytes),
+            resource_gpu,
+            offset,
+            resource_size,
+        )
+    } else {
+        None
     };
-    let size = constant_bytes(bytes);
+    let (location, size) = match direct {
+        Some((location, size)) => {
+            crate::hle::cpu_profile::note_tail_cbv_direct();
+            (location, size)
+        }
+        None => {
+            crate::hle::cpu_profile::note_tail_cbv_copied();
+            // Always copy through the constant-upload book: its GPU VA is in a
+            // resource we created, so a V# base that lands inside a page view
+            // can never make the CBV range exceed the resource the runtime
+            // knows (id 649). One upload per decoded CBV (a few dozen a run).
+            // SAFETY: the registry holds live resource wrappers.
+            let title = unsafe { (*resource).title_address };
+            if title == 0 {
+                return false;
+            }
+            let Some(location) = constant_upload(device as *mut c_void, title + offset, bytes, dst)
+            else {
+                return false;
+            };
+            (location, constant_bytes(bytes))
+        }
+    };
     if !cbv_aligned(buffer.base) {
         crate::hle::cpu_profile::note_tail_unaligned();
     }
@@ -8968,6 +9034,41 @@ fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc)
     note_named_cell(dst, words, host as usize);
     crate::hle::cpu_profile::note_tail_cbv();
     true
+}
+
+#[cfg(test)]
+mod cbv_direct_tests {
+    use super::*;
+
+    #[test]
+    fn a_direct_cbv_is_only_used_when_aligned_and_inside_the_resource() {
+        // Aligned, covering, and the rounded size fits: direct at GPU VA+offset.
+        assert_eq!(
+            cbv_direct_source(0x1000, 0x100, 0x8000_0000, 0x40, 0x1000),
+            Some((0x8000_0040, 0x100))
+        );
+        // A non-256-aligned V# base takes the copy path.
+        assert_eq!(
+            cbv_direct_source(0x1001, 0x100, 0x8000_0000, 0x40, 0x1000),
+            None
+        );
+        // No host GPU address: copy.
+        assert_eq!(cbv_direct_source(0x1000, 0x100, 0, 0x40, 0x1000), None);
+        // The rounded size must stay inside the resource.
+        assert_eq!(
+            cbv_direct_source(0x1000, 0x1001, 0x8000_0000, 0, 0x1000),
+            None
+        );
+        assert_eq!(
+            cbv_direct_source(0x1000, 0x2000, 0x8000_0000, 0, 0x1000),
+            None
+        );
+        // A 256-multiple that fits stays direct at its own size.
+        assert_eq!(
+            cbv_direct_source(0x1000, 0x0f00, 0x8000_0000, 0, 0x1000),
+            Some((0x8000_0000, 0x0f00))
+        );
+    }
 }
 
 /// Register a host cell we just built: its bytes are now a host descriptor and
@@ -11666,13 +11767,11 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
             && upload.title == title
             && upload.size == size
         {
-            drop(book);
-            let _title_map = crate::hle::title_map::title_map().read();
-            let _refresh = CONSTANT_REFRESH
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let mut regions = RegionAnswers::default();
-            return refresh_constant_upload(&upload, &mut regions).then_some(upload.gpu);
+            // `refresh_constant_uploads` copies every live upload at the submit
+            // entry, before ExecuteCommandLists. Refreshing again here is the
+            // per-cell duplicate that made a decoded CBV ~20 us; the view is
+            // not read before that submit.
+            return Some(upload.gpu);
         }
     }
 
@@ -15117,6 +15216,7 @@ static SUBMIT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static SUBMIT_WAITS: AtomicU64 = AtomicU64::new(0);
 /// Time spent inside the host present call.
 static PRESENT_NS: AtomicU64 = AtomicU64::new(0);
+static MAP_UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
 
 struct WaitCost(Instant);
 
@@ -15715,7 +15815,12 @@ fn execute_lists(
     // against the title's direct sampling work.
     // SAFETY: checked non-null at the top; the queue lives for the call.
     if unsafe { (*this).kind } == 0 {
+        let upload_start = Instant::now();
         reupload_dirty_shadows(device, host);
+        MAP_UPLOAD_NS.fetch_add(
+            upload_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+            Ordering::Relaxed,
+        );
     }
     // A tail table cell may have been written after the bind and before this
     // submit; the GPU must see the title's current cell, not the bind's.
@@ -17101,6 +17206,55 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// created on the first present after the variable is read once.
 static FPS_WINDOW: OnceLock<Mutex<FpsWindow>> = OnceLock::new();
 
+#[derive(Clone, Copy)]
+struct FrameCounters {
+    tail_us: u64,
+    pso_ns: u64,
+    pre_root_ns: u64,
+    submit_wait_ns: u64,
+    present_ns: u64,
+    map_upload_ns: u64,
+}
+
+static FRAME_SPIKE: Mutex<Option<(Instant, FrameCounters)>> = Mutex::new(None);
+
+fn frame_counters() -> FrameCounters {
+    FrameCounters {
+        tail_us: crate::hle::cpu_profile::TAIL_SYNC_US.load(Ordering::Relaxed),
+        pso_ns: PSO_HOST_NS.load(Ordering::Relaxed),
+        pre_root_ns: PRE_ROOT_NS.load(Ordering::Relaxed),
+        submit_wait_ns: SUBMIT_WAIT_NS.load(Ordering::Relaxed),
+        present_ns: PRESENT_NS.load(Ordering::Relaxed),
+        map_upload_ns: MAP_UPLOAD_NS.load(Ordering::Relaxed),
+    }
+}
+
+/// Print the split of a present-to-present interval over 250 ms.
+fn frame_spike_tick() {
+    let now = Instant::now();
+    let current = frame_counters();
+    let mut state = FRAME_SPIKE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some((last, before)) = *state {
+        let ms = now.duration_since(last).as_secs_f64() * 1000.0;
+        if ms > 250.0 {
+            let ms_of = |ns: u64| ns as f64 / 1_000_000.0;
+            eprintln!(
+                "FRAME-SPIKE frame={} ms={ms:.1} tail_ms={:.1} pso_ms={:.1} pre_root_ms={:.1} submit_wait_ms={:.1} present_ms={:.1} map_upload_ms={:.1}",
+                frame_count(),
+                current.tail_us.saturating_sub(before.tail_us) as f64 / 1000.0,
+                ms_of(current.pso_ns.saturating_sub(before.pso_ns)),
+                ms_of(current.pre_root_ns.saturating_sub(before.pre_root_ns)),
+                ms_of(current.submit_wait_ns.saturating_sub(before.submit_wait_ns)),
+                ms_of(current.present_ns.saturating_sub(before.present_ns)),
+                ms_of(current.map_upload_ns.saturating_sub(before.map_upload_ns)),
+            );
+        }
+    }
+    *state = Some((now, current));
+}
+
 fn fps_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("RIPTIDE_FPS").is_some())
@@ -17502,6 +17656,7 @@ extern "system" fn queue_present_x(
     check_device_removed(device, "present-after");
     vram_guard_present();
     let presents = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    frame_spike_tick();
     crate::hle::cpu_profile::report(frame_count());
     if fps_enabled() {
         static START: OnceLock<std::time::Instant> = OnceLock::new();
