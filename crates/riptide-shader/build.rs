@@ -34,7 +34,10 @@ fn main() {
             .unwrap_or(p)
             .to_string_lossy()
             .replace('\\', "/");
-        let text = std::fs::read(p).unwrap_or_else(|e| panic!("{}", build_scan::read_error(p, &e)));
+        let raw = std::fs::read(p).unwrap_or_else(|e| panic!("{}", build_scan::read_error(p, &e)));
+        // A CRLF checkout and an LF checkout of the same commit must produce
+        // the same fingerprint: normalize before hashing.
+        let text = build_scan::normalize_line_endings(&raw);
         fnv(&mut state, rel.as_bytes());
         fnv(&mut state, &(text.len() as u64).to_le_bytes());
         fnv(&mut state, &text);

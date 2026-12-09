@@ -41,10 +41,42 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+/// Normalize line endings so a CRLF checkout and an LF checkout of the same
+/// commit hash the same. `\r\n` and a lone `\r` become `\n`; every other byte
+/// is unchanged.
+pub(crate) fn normalize_line_endings(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push(b'\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn line_endings_do_not_change_the_fingerprint_bytes() {
+        let crlf = b"a\r\nb\r\n";
+        let lf = b"a\nb\n";
+        assert_eq!(normalize_line_endings(crlf), lf);
+        assert_eq!(normalize_line_endings(lf), lf);
+        // A lone CR is also a line ending.
+        assert_eq!(normalize_line_endings(b"a\rb"), b"a\nb");
+        // Every other byte, including NUL and non-UTF-8, is unchanged.
+        assert_eq!(normalize_line_endings(b"a\r\nb\x00\xff"), b"a\nb\x00\xff");
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         static NEXT: AtomicU32 = AtomicU32::new(0);
