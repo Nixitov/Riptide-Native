@@ -526,6 +526,31 @@ const IID_ID3D12_DRED: Guid = Guid {
     data4: [0xaa, 0x3c, 0x1a, 0x73, 0xc3, 0x6e, 0x88, 0x9f],
 };
 
+/// `IDXGIAdapter3` and its local-memory query, used by the VRAM guard.
+const IID_IDXGI_ADAPTER3: Guid = Guid {
+    data1: 0x6459_67a4,
+    data2: 0x1392,
+    data3: 0x4310,
+    data4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
+};
+
+#[repr(C)]
+#[derive(Default)]
+struct DxgiVideoMemoryInfo {
+    budget: u64,
+    current_usage: u64,
+    available_for_reservation: u64,
+    current_reservation: u64,
+}
+
+const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
+const VRAM_RECHECK_BYTES: u64 = 256 * 1024 * 1024;
+const VRAM_DEFAULT_MARGIN_MB: u64 = 1536;
+
+static VRAM_ADAPTER3: OnceLock<usize> = OnceLock::new();
+static VRAM_USAGE: AtomicU64 = AtomicU64::new(0);
+static VRAM_BUDGET: AtomicU64 = AtomicU64::new(0);
+
 /// `RIPTIDE_DRED` level: 0 off, 1 auto-breadcrumbs, 2 also page-fault
 /// recording (the driver keeps allocation/free history), 3 also the Watson
 /// dump and the breadcrumb walk at a stall.
@@ -1384,6 +1409,7 @@ fn create_dxgi_device(device: *mut c_void) -> *mut c_void {
     }
     log_dxgi_slot("D3D12 device -> real host adapter by LUID");
     eprintln!("DXGI-PROBE found={found:p}");
+    remember_vram_adapter(found);
     dxgi_device_new(found)
 }
 
@@ -1429,6 +1455,7 @@ fn configure_host_waves(host: *mut c_void) {
             if u64::from_le_bytes(bytes) == luid {
                 // DXGI_ADAPTER_DESC1: VendorId at 0x100.
                 vendor = u32::from_le_bytes(desc[0x100..0x104].try_into().unwrap()).into();
+                remember_vram_adapter(adapter);
             }
         }
         // SAFETY: the adapter is a live COM object we own.
@@ -1586,6 +1613,7 @@ extern "system" fn create_committed_resource(
     let properties = unsafe { *heap };
     let requested = unsafe { *desc };
     let host_desc = host_resource_desc(&requested);
+    vram_guard_request(device.host, vram_request_bytes(&requested), "committed");
     let create = unsafe {
         host_method::<HostCreateCommittedResource>(
             device.host,
@@ -11299,6 +11327,50 @@ fn title_crash_report(text: &str) -> bool {
     text.contains("BacktraceBreakpad:")
 }
 
+/// A request fits only when local usage plus the request stays below the
+/// budget less the safety margin. An unknown budget (0) never trips.
+fn vram_allows(usage: u64, budget: u64, request: u64, margin: u64) -> bool {
+    if budget == 0 {
+        return true;
+    }
+    usage.saturating_add(request) <= budget.saturating_sub(margin)
+}
+
+#[cfg(test)]
+mod vram_guard_tests {
+    use super::vram_allows;
+
+    #[test]
+    fn a_request_that_fits_under_the_margin_is_allowed() {
+        assert!(vram_allows(
+            2 * 1024 * 1024 * 1024,
+            12 * 1024 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            1536 * 1024 * 1024
+        ));
+    }
+
+    #[test]
+    fn a_request_that_crosses_budget_minus_margin_is_denied() {
+        assert!(!vram_allows(
+            10 * 1024 * 1024 * 1024,
+            12 * 1024 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            1536 * 1024 * 1024
+        ));
+    }
+
+    #[test]
+    fn an_unknown_budget_never_trips() {
+        assert!(vram_allows(
+            11 * 1024 * 1024 * 1024,
+            0,
+            1024 * 1024 * 1024,
+            0
+        ));
+    }
+}
+
 #[cfg(test)]
 mod device_removed_tests {
     use super::{S_OK, device_removed, title_crash_report};
@@ -11414,6 +11486,126 @@ fn check_device_removed(device: *mut c_void, source: &'static str) {
     if device_removed(u64::MAX, reason) {
         kill_on_device_removed(device, reason, source);
     }
+}
+
+/// `RIPTIDE_VRAM_GUARD=0` opts out. Default on: this driver hangs the machine
+/// on a local-VRAM over-commit instead of paging.
+fn vram_guard_enabled() -> bool {
+    std::env::var("RIPTIDE_VRAM_GUARD")
+        .ok()
+        .as_deref()
+        .is_none_or(|value| value.trim() != "0")
+}
+
+fn vram_margin_bytes() -> u64 {
+    std::env::var("RIPTIDE_VRAM_MARGIN_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(VRAM_DEFAULT_MARGIN_MB)
+        .saturating_mul(1024 * 1024)
+}
+
+/// The adapter the device runs on, from the LUID match. The pointer is kept
+/// alive for the process lifetime.
+fn remember_vram_adapter(adapter: *mut c_void) {
+    if adapter.is_null() || VRAM_ADAPTER3.get().is_some() {
+        return;
+    }
+    let query = unsafe { host_method::<HostQueryInterface>(adapter, 0) };
+    let mut adapter3: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a live adapter; the interface IID and our out pointer.
+    let hr = unsafe { query(adapter, &IID_IDXGI_ADAPTER3, &mut adapter3) };
+    if hr >= 0 && !adapter3.is_null() {
+        let _ = VRAM_ADAPTER3.set(adapter3 as usize);
+    }
+}
+
+/// `IDXGIAdapter3::QueryVideoMemoryInfo` slot 14: local budget and usage.
+fn query_vram() -> Option<(u64, u64)> {
+    let adapter = (*VRAM_ADAPTER3.get()?) as *mut c_void;
+    if adapter.is_null() {
+        return None;
+    }
+    type QueryVideoMemory =
+        unsafe extern "system" fn(*mut c_void, u32, u32, *mut DxgiVideoMemoryInfo) -> i32;
+    let query = unsafe { host_method::<QueryVideoMemory>(adapter, 14) };
+    let mut info = DxgiVideoMemoryInfo::default();
+    // SAFETY: a live adapter, node 0 and a local segment group.
+    let hr = unsafe { query(adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) };
+    (hr >= 0).then_some((info.current_usage, info.budget))
+}
+
+fn note_vram(usage: u64, budget: u64) {
+    VRAM_USAGE.store(usage, Ordering::Relaxed);
+    VRAM_BUDGET.store(budget, Ordering::Relaxed);
+    crate::hle::cpu_profile::note_vram(usage, budget);
+}
+
+fn kill_on_vram_exhaustion(usage: u64, budget: u64, request: u64, source: &'static str) {
+    let live = crate::hle::cpu_profile::snapshot().live_bytes;
+    eprintln!(
+        "VRAM-GUARD usage={usage} budget={budget} request={request} live_bytes={live} frame={} source={source} (RIPTIDE_VRAM_GUARD=0 keeps the process alive)",
+        frame_count()
+    );
+    std::thread::sleep(Duration::from_millis(750));
+    // SAFETY: terminating our own process before the driver over-commits.
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            0xDEAD,
+        )
+    };
+}
+
+/// Check once per present: local usage above budget less the margin kills.
+fn vram_guard_present() {
+    if !vram_guard_enabled() {
+        return;
+    }
+    let Some((usage, budget)) = query_vram() else {
+        return;
+    };
+    note_vram(usage, budget);
+    let margin = vram_margin_bytes();
+    if !vram_allows(usage, budget, 0, margin) {
+        kill_on_vram_exhaustion(usage, budget, 0, "present");
+    }
+}
+
+/// Check before a host resource create. Re-query when tracked live bytes have
+/// run more than 256 MB past the last measurement, so one burst cannot jump
+/// past the budget between queries.
+fn vram_guard_request(host: *mut c_void, request: u64, source: &'static str) {
+    if !vram_guard_enabled() || host.is_null() {
+        return;
+    }
+    let tracked = crate::hle::cpu_profile::snapshot().live_bytes;
+    let cached = VRAM_USAGE.load(Ordering::Relaxed);
+    if (VRAM_BUDGET.load(Ordering::Relaxed) == 0
+        || tracked.saturating_add(request) > cached.saturating_add(VRAM_RECHECK_BYTES))
+        && let Some((usage, budget)) = query_vram()
+    {
+        note_vram(usage, budget);
+    }
+    let usage = VRAM_USAGE.load(Ordering::Relaxed);
+    let budget = VRAM_BUDGET.load(Ordering::Relaxed);
+    if !vram_allows(usage, budget, request, vram_margin_bytes()) {
+        kill_on_vram_exhaustion(usage, budget, request, source);
+    }
+}
+
+/// The request's bytes: a buffer's width, or a texture's pixels at 4 bytes
+/// (conservative for block formats) with its array depth.
+fn vram_request_bytes(desc: &ResourceDesc) -> u64 {
+    if desc.dimension == 1 {
+        return desc.width;
+    }
+    let depth = u64::from(desc.depth_or_array_size.max(1));
+    desc.width
+        .saturating_mul(u64::from(desc.height))
+        .saturating_mul(depth)
+        .saturating_mul(4)
+        .max(desc.width)
 }
 
 static DEVICE_WATCHED: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
@@ -13855,6 +14047,7 @@ extern "system" fn queue_present_x(
         }
     });
     check_device_removed(device, "present-after");
+    vram_guard_present();
     let presents = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
     crate::hle::cpu_profile::report(frame_count());
     if fps_enabled() {
@@ -26204,6 +26397,7 @@ fn page_backing_acquire(
         page_backing_release(host_device, page_key);
         return None;
     }
+    vram_guard_request(host_device, PAGE_BYTES, "page");
     let page_desc = ResourceDesc {
         dimension: 1,
         width: PAGE_BYTES,
@@ -28872,6 +29066,7 @@ fn create_host_backing(
         );
         return None;
     }
+    vram_guard_request(device.host, info.size, "committed");
     let properties = HeapProperties {
         heap_type: D3D12_HEAP_TYPE_DEFAULT,
         cpu_page_property: 0,
@@ -28992,6 +29187,7 @@ extern "system" fn create_committed_resource3(
     // SAFETY: checked non-null at the top.
     let heap_desc = unsafe { *heap };
     let host_desc = host_resource_desc(&requested);
+    vram_guard_request(device.host, vram_request_bytes(&requested), "committed3");
     // The console `create_committed3` description is the 56-byte form in the
     // translator; its mip region is not read. The host form is 72 bytes.
     let desc1 = ResourceDesc1 {
