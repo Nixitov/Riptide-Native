@@ -377,6 +377,7 @@ pub(super) fn iid_bytes(iid: &Guid) -> [u8; 16] {
 }
 
 pub(super) type HostQueueSignal = unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32;
+pub(super) type HostQueueWait = unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32;
 
 pub(super) type HostCreateFence =
     unsafe extern "system" fn(*mut c_void, u64, u32, *const Guid, *mut *mut c_void) -> i32;

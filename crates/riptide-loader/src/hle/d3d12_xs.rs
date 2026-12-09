@@ -58,14 +58,14 @@ pub(crate) use common::title_span;
 use common::{
     D3D_FEATURE_LEVEL_12_0, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, Guid,
     HeapRecord, HostCreateFence, HostDeviceRemovedReason, HostFenceSignal, HostGetCompletedValue,
-    HostQueueSignal, HostRelease, HostSetEventOnCompletion, IID_ID3D12_COMMAND_ALLOCATOR,
-    IID_ID3D12_COMMAND_QUEUE, IID_ID3D12_COMMAND_SIGNATURE, IID_ID3D12_DESCRIPTOR_HEAP,
-    IID_ID3D12_DEVICE, IID_ID3D12_DEVICE3, IID_ID3D12_DEVICE10, IID_ID3D12_DEVICE13,
-    IID_ID3D12_FENCE, IID_ID3D12_GRAPHICS_COMMAND_LIST, IID_ID3D12_HEAP, IID_ID3D12_PIPELINE_STATE,
-    IID_ID3D12_QUERY_HEAP, IID_ID3D12_RESOURCE, IID_ID3D12_ROOT_SIGNATURE, IID_IDXGI_ADAPTER,
-    IID_IDXGI_DEVICE, IID_IDXGI_FACTORY1, IID_IDXGI_OUTPUT, IID_IUNKNOWN, S_FALSE, S_OK,
-    describe_caller, host_d3d12_create_device, host_method, host_release, host_vtable, iid_bytes,
-    iid_text, query_mbi, title_pointer,
+    HostQueueSignal, HostQueueWait, HostRelease, HostSetEventOnCompletion,
+    IID_ID3D12_COMMAND_ALLOCATOR, IID_ID3D12_COMMAND_QUEUE, IID_ID3D12_COMMAND_SIGNATURE,
+    IID_ID3D12_DESCRIPTOR_HEAP, IID_ID3D12_DEVICE, IID_ID3D12_DEVICE3, IID_ID3D12_DEVICE10,
+    IID_ID3D12_DEVICE13, IID_ID3D12_FENCE, IID_ID3D12_GRAPHICS_COMMAND_LIST, IID_ID3D12_HEAP,
+    IID_ID3D12_PIPELINE_STATE, IID_ID3D12_QUERY_HEAP, IID_ID3D12_RESOURCE,
+    IID_ID3D12_ROOT_SIGNATURE, IID_IDXGI_ADAPTER, IID_IDXGI_DEVICE, IID_IDXGI_FACTORY1,
+    IID_IDXGI_OUTPUT, IID_IUNKNOWN, S_FALSE, S_OK, describe_caller, host_d3d12_create_device,
+    host_method, host_release, host_vtable, iid_bytes, iid_text, query_mbi, title_pointer,
 };
 #[cfg(test)]
 use common::{TITLE_POINTER_NULL, TITLE_POINTER_OUTSIDE_USER_RANGE, TITLE_POINTER_UNREADABLE};
@@ -15397,6 +15397,17 @@ static COMPOSITE_LIST: AtomicUsize = AtomicUsize::new(0);
 static COMPOSITE_SUBMIT: AtomicU64 = AtomicU64::new(0);
 static COMPOSITE_QUEUE: AtomicUsize = AtomicUsize::new(0);
 
+/// The present plane, the queue/fence value that last wrote it, and the
+/// present copy's fence, so the two queues wait for each other on the GPU.
+static PLANE_HOST: AtomicUsize = AtomicUsize::new(0);
+static PLANE_WRITER_QUEUE: AtomicUsize = AtomicUsize::new(0);
+static PLANE_WRITER_FENCE: AtomicUsize = AtomicUsize::new(0);
+static PLANE_WRITER_VALUE: AtomicU64 = AtomicU64::new(0);
+static PRESENT_COPY_QUEUE: AtomicUsize = AtomicUsize::new(0);
+static PRESENT_COPY_FENCE: AtomicUsize = AtomicUsize::new(0);
+static PRESENT_COPY_VALUE: AtomicU64 = AtomicU64::new(0);
+static PRESENT_COPY_WAITED: AtomicU64 = AtomicU64::new(0);
+
 /// Host submits so far (the CPU-PROFILE window reports submits per frame).
 pub(crate) fn submits() -> u64 {
     SUBMITS.load(Ordering::Relaxed)
@@ -16245,7 +16256,7 @@ fn wait_for_submit(
     this: *mut QueueObject,
     host: *mut c_void,
     submitted: &[*mut ListObject],
-) -> Result<(), String> {
+) -> Result<u64, String> {
     // Every thirtieth submit, retry a bounded slice of the pending title ranges:
     // a placeholder the title commits with an ordinary VirtualAlloc never
     // reaches on_mapped, and a descriptor pointing at it would be read as 0xff.
@@ -16262,7 +16273,7 @@ fn wait_for_submit(
     let device = queue_device_host(this);
     if device.is_null() {
         eprintln!("D3D12-QUEUE submit wait skipped (no host device; instrument)");
-        return Ok(());
+        return Ok(0);
     }
     start_device_removed_watch(device);
     // SAFETY: checked non-null; the queue lives for the call.
@@ -16333,7 +16344,7 @@ fn wait_for_submit(
     if seen < 8 {
         eprintln!("D3D12-QUEUE submit wait value={value} completed={completed}");
     }
-    Ok(())
+    Ok(value)
 }
 
 /// Time the CPU spends blocked on the GPU in `wait_for_submit`, for the
@@ -16903,6 +16914,33 @@ fn execute_lists(
             eprintln!("D3D12-SUBMIT list={list:p} host={pointer:p} calls={calls} trace={trace:?}");
         }
     }
+    // If the present copy ran on another queue, the title's next lists must
+    // not touch the plane before that copy has finished reading it.
+    let present_queue = PRESENT_COPY_QUEUE.load(Ordering::Relaxed);
+    let present_fence = PRESENT_COPY_FENCE.load(Ordering::Relaxed);
+    let present_value = PRESENT_COPY_VALUE.load(Ordering::Relaxed);
+    let already_waited = PRESENT_COPY_WAITED.load(Ordering::Relaxed);
+    if let Some((fence, value)) = submit_waits(
+        present_queue,
+        present_fence,
+        present_value,
+        this as usize,
+        already_waited,
+    ) {
+        let wait = unsafe { host_method::<HostQueueWait>(host, pc::queue::WAIT) };
+        // SAFETY: a live host queue and a live host fence.
+        let hr = unsafe { wait(host, fence as *mut c_void, value) };
+        if hr >= 0 {
+            PRESENT_COPY_WAITED.store(value, Ordering::Relaxed);
+            eprintln!(
+                "D3D12-QUEUE submit {label} waits present-copy fence={fence:#x} value={value} queue={this:p}"
+            );
+        } else {
+            eprintln!(
+                "D3D12-QUEUE submit {label} present-copy wait failed hr={hr:#x} fence={fence:#x} value={value}"
+            );
+        }
+    }
     let device = queue_device_host(this);
     let reason_now = |stage: &str| {
         if device.is_null() {
@@ -16959,12 +16997,32 @@ fn execute_lists(
     // the process.
     drain_info_queue(device, "ExecuteCommandLists");
     reason_now("after_execute");
-    if let Err(reason) = wait_for_submit(this, host, &submitted) {
-        eprintln!("D3D12-QUEUE submit {label} {reason} -> E_FAIL");
-        reason_now("after_wait");
-        return E_FAIL;
-    }
+    let submit_value = match wait_for_submit(this, host, &submitted) {
+        Ok(value) => value,
+        Err(reason) => {
+            eprintln!("D3D12-QUEUE submit {label} {reason} -> E_FAIL");
+            reason_now("after_wait");
+            return E_FAIL;
+        }
+    };
     reason_now("after_wait");
+    // Remember the queue and fence value that last wrote the present plane:
+    // the present copy runs on another queue and must wait for this submit.
+    let plane = PLANE_HOST.load(Ordering::Relaxed);
+    if plane != 0 {
+        let writes_plane = submitted.iter().any(|&list| {
+            // SAFETY: the registry holds live list objects.
+            let (count, targets) = unsafe { ((*list).target_count, (*list).target_resources) };
+            (0..count as usize).any(|index| targets[index] == plane)
+        });
+        if writes_plane {
+            PLANE_WRITER_QUEUE.store(this as usize, Ordering::Relaxed);
+            // SAFETY: the queue lives for the submit; the fence was created by
+            // `wait_for_submit`.
+            PLANE_WRITER_FENCE.store(unsafe { (*this).submit_fence } as usize, Ordering::Relaxed);
+            PLANE_WRITER_VALUE.store(submit_value, Ordering::Relaxed);
+        }
+    }
     if list_trace_enabled() {
         let mut traces = list_trace()
             .lock()
@@ -17772,6 +17830,27 @@ fn present_copy_and_readback(
             .back_buffer(index)
             .map_err(|hr| format!("present back buffer {index} failed hr={hr:#x}"))?
             .as_raw();
+        // The composite ran on the title's queue; this copy runs on the
+        // present queue. Wait on the GPU for the submit that last wrote the
+        // plane before reading it, and record the wait for the order probe.
+        let writer_queue = PLANE_WRITER_QUEUE.load(Ordering::Relaxed);
+        let writer_fence = PLANE_WRITER_FENCE.load(Ordering::Relaxed);
+        let writer_value = PLANE_WRITER_VALUE.load(Ordering::Relaxed);
+        let mut waited = 0u64;
+        if let Some(wait) = present_waits(writer_queue, writer_fence, writer_value, queue as usize)
+        {
+            let wait_fn = host_method::<HostQueueWait>(queue, pc::queue::WAIT);
+            // SAFETY: a live present queue and a live host fence.
+            let hr = wait_fn(queue, wait.fence as *mut c_void, wait.value);
+            if hr >= 0 {
+                waited = wait.value;
+            } else {
+                eprintln!(
+                    "D3D12-PRESENT-ORDER wait failed hr={hr:#x} fence={:#x} value={}",
+                    wait.fence, wait.value
+                );
+            }
+        }
         let barrier = host_method::<HostResourceBarrier>(pipeline.list, pc::list::RESOURCE_BARRIER);
         let transition = |resource: *mut c_void, before: u32, after: u32| {
             let transition = Barrier {
@@ -17809,7 +17888,7 @@ fn present_copy_and_readback(
         let composite_queue = COMPOSITE_QUEUE.load(Ordering::Relaxed);
         let present_submit = SUBMITS.load(Ordering::Relaxed);
         eprintln!(
-            "D3D12-PRESENT-ORDER frame={} plane={plane:p} format={} state={plane_state:#x} copy_state={:#x} composite_submit={composite_submit} composite_queue={composite_queue:#x} present_submit={present_submit} present_queue={queue:p} same_queue={} before={}",
+            "D3D12-PRESENT-ORDER frame={} plane={plane:p} format={} state={plane_state:#x} copy_state={:#x} composite_submit={composite_submit} composite_queue={composite_queue:#x} present_submit={present_submit} present_queue={queue:p} same_queue={} before={} waited={waited}",
             frame_count(),
             plane_desc.format,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -17997,6 +18076,9 @@ fn present_copy_and_readback(
         if signal(queue, pipeline.fence, pipeline.fence_value) < 0 {
             return Err("present copy fence signal failed".to_owned());
         }
+        PRESENT_COPY_QUEUE.store(queue as usize, Ordering::Relaxed);
+        PRESENT_COPY_FENCE.store(pipeline.fence as usize, Ordering::Relaxed);
+        PRESENT_COPY_VALUE.store(pipeline.fence_value, Ordering::Relaxed);
         let get =
             host_method::<HostGetCompletedValue>(pipeline.fence, pc::fence::GET_COMPLETED_VALUE);
         let deadline = Instant::now() + Duration::from_secs(submit_wait_secs());
@@ -18373,6 +18455,71 @@ struct FrameCounters {
 }
 
 static FRAME_SPIKE: Mutex<Option<(Instant, FrameCounters)>> = Mutex::new(None);
+
+/// A GPU-side wait the present queue must enqueue before it copies the plane:
+/// the fence and value the queue that last wrote the plane signalled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PresentWait {
+    fence: usize,
+    value: u64,
+}
+
+/// The wait for a plane written on another queue; `None` when the writer is
+/// this queue, the writer is unknown, or the value is zero.
+fn present_waits(
+    writer_queue: usize,
+    writer_fence: usize,
+    writer_value: u64,
+    present_queue: usize,
+) -> Option<PresentWait> {
+    (writer_queue != 0 && writer_fence != 0 && writer_value != 0 && writer_queue != present_queue)
+        .then_some(PresentWait {
+            fence: writer_fence,
+            value: writer_value,
+        })
+}
+
+/// The wait a submit queue must enqueue before its next lists when the present
+/// copy on another queue has read the plane; once per value.
+fn submit_waits(
+    present_queue: usize,
+    present_fence: usize,
+    present_value: u64,
+    submit_queue: usize,
+    already_waited: u64,
+) -> Option<(usize, u64)> {
+    (present_queue != 0
+        && present_fence != 0
+        && present_value > already_waited
+        && present_queue != submit_queue)
+        .then_some((present_fence, present_value))
+}
+
+#[cfg(test)]
+mod present_order_tests {
+    use super::{present_waits, submit_waits};
+
+    #[test]
+    fn a_plane_written_on_another_queue_is_waited_for() {
+        let wait = present_waits(0x1000, 0x2000, 7, 0x3000).expect("a cross-queue wait");
+        assert_eq!(wait.fence, 0x2000);
+        assert_eq!(wait.value, 7);
+        assert!(present_waits(0x1000, 0x2000, 7, 0x1000).is_none());
+        assert!(present_waits(0, 0x2000, 7, 0x3000).is_none());
+        assert!(present_waits(0x1000, 0, 7, 0x3000).is_none());
+        assert!(present_waits(0x1000, 0x2000, 0, 0x3000).is_none());
+    }
+
+    #[test]
+    fn the_next_submit_waits_on_the_present_copy_once() {
+        assert_eq!(
+            submit_waits(0x3000, 0x4000, 9, 0x1000, 0),
+            Some((0x4000, 9))
+        );
+        assert_eq!(submit_waits(0x3000, 0x4000, 9, 0x3000, 0), None);
+        assert_eq!(submit_waits(0x3000, 0x4000, 9, 0x1000, 9), None);
+    }
+}
 
 fn frame_counters() -> FrameCounters {
     FrameCounters {
@@ -24794,6 +24941,9 @@ fn draw_rectangles(
     let draw = unsafe { host_method::<HostDrawInstanced>(host, pc::list::DRAW_INSTANCED) };
     if composite_cell1(this, native).is_some_and(is_composite_cell) {
         COMPOSITE_LIST.store(this as usize, Ordering::Relaxed);
+        // SAFETY: the list is live for the draw; the composite has an RTV.
+        let target = unsafe { (*this).target_resources[0] };
+        PLANE_HOST.store(target, Ordering::Relaxed);
     }
     // `RIPTIDE_COMPOSITE_RED=1`: the composite draw's PS is replaced by a
     // solid-red PS for this draw only, then the original PSO is restored.
