@@ -5891,6 +5891,38 @@ fn mirror_table_range(record: HeapRecord, offset: u64, count: u64) -> (u64, Vec<
         // SAFETY: both ranges were checked committed and distinct; the title
         // cell is kept.
         unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, stride as usize) };
+        // The title can write a console descriptor into its table itself (a
+        // memcpy between heap locations). Replace it with the host descriptor
+        // the same console bytes produced at creation. A cell that is already
+        // one of our host SRVs is left alone: `srv_descriptors` knows it.
+        let console_len = if desc_readable(from as usize, DESC_KEY_BYTES) {
+            DESC_KEY_BYTES
+        } else {
+            stride as usize
+        };
+        if desc_readable(to as usize, 32) {
+            // SAFETY: the destination cell was checked readable.
+            let host_words = unsafe { std::ptr::read_unaligned(to as *const [u32; 8]) };
+            let known_host = srv_descriptors()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(&host_words);
+            if !known_host {
+                let mut console = [0u32; DESC_KEY_BYTES / 4];
+                // SAFETY: the title cell was checked readable for console_len.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        from as *const u8,
+                        console.as_mut_ptr().cast::<u8>(),
+                        console_len,
+                    )
+                };
+                let words = console_len.div_ceil(4);
+                if console[..words].iter().any(|&word| word != 0) {
+                    translate_mirrored_cell(&console[..words], to, record.kind, cell_offset);
+                }
+            }
+        }
         let gpu = if stride >= 16 {
             // SAFETY: the whole cell was checked readable above.
             let words = unsafe { std::ptr::read_unaligned(to as *const [u32; 4]) };
@@ -6513,6 +6545,217 @@ fn register_srv_descriptor(resource: *mut ResourceObject, host: *mut c_void, hos
                 desc,
             },
         );
+}
+
+/// The full console descriptor cell as the title stores it (64 bytes for the
+/// placed-view form), zero-padded. Content-addressed because the title memcpys
+/// descriptors between heap locations.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct DescKey([u8; DESC_KEY_BYTES]);
+
+impl Default for DescKey {
+    fn default() -> Self {
+        Self([0; DESC_KEY_BYTES])
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HostDescriptor {
+    device: usize,
+    handle: u64,
+    kind: u32,
+    words: [u32; 8],
+}
+
+const DESC_KEY_BYTES: usize = 64;
+const DESC_TRANSLATION_CAP: usize = 8192;
+
+static DESC_TRANSLATIONS: OnceLock<Mutex<HashMap<DescKey, HostDescriptor>>> = OnceLock::new();
+
+fn desc_translations() -> &'static Mutex<HashMap<DescKey, HostDescriptor>> {
+    DESC_TRANSLATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The content key of a console descriptor: its words in the byte order the
+/// title stores them.
+fn descriptor_key(words: &[u32]) -> DescKey {
+    let mut bytes = [0u8; DESC_KEY_BYTES];
+    let limit = (words.len() * 4).min(DESC_KEY_BYTES);
+    for (index, word) in words.iter().enumerate() {
+        let at = index * 4;
+        if at + 4 > limit {
+            break;
+        }
+        bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    DescKey(bytes)
+}
+
+/// Remember the host descriptor this loader built for a console description.
+/// `host_handle` must hold the finished host descriptor.
+fn note_console_descriptor(key: DescKey, host_handle: u64, kind: u32, device: usize) {
+    if host_handle == 0 || !desc_readable(host_handle as usize, 32) {
+        return;
+    }
+    // SAFETY: the host heap slot is committed and 32 bytes long.
+    let words = unsafe { std::ptr::read_unaligned(host_handle as *const [u32; 8]) };
+    let mut map = desc_translations()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if map.len() >= DESC_TRANSLATION_CAP && !map.contains_key(&key) {
+        map.clear();
+    }
+    map.insert(
+        key,
+        HostDescriptor {
+            device,
+            handle: host_handle,
+            kind,
+            words,
+        },
+    );
+}
+
+/// The canonical host descriptor for console bytes seen at creation.
+fn translated_cell(key: DescKey) -> Option<HostDescriptor> {
+    desc_translations()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+        .copied()
+}
+
+/// Write one host descriptor cell. The host heap is CPU-visible, so the bytes
+/// are the descriptor.
+fn write_host_cell(dst: u64, entry: HostDescriptor) {
+    if !desc_readable(dst as usize, 32) {
+        return;
+    }
+    // SAFETY: the destination cell was checked readable for 32 bytes.
+    unsafe { std::ptr::write_unaligned(dst as *mut [u32; 8], entry.words) };
+}
+
+/// Translate one mirrored table cell. True when a creation-time host
+/// descriptor replaced the verbatim console bytes; false keeps them and counts
+/// the miss.
+fn translate_mirrored_cell(console: &[u32], dst: u64, kind: u32, offset: u64) -> bool {
+    let first = descriptor_key(console);
+    let prefix = descriptor_key(&console[..console.len().min(8)]);
+    let entry = translated_cell(first).or_else(|| {
+        if prefix == first {
+            None
+        } else {
+            translated_cell(prefix)
+        }
+    });
+    let Some(entry) = entry else {
+        crate::hle::cpu_profile::note_desc_translate_miss();
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+            let mut words = [0u32; 8];
+            for (slot, word) in words.iter_mut().zip(console.iter().take(8)) {
+                *slot = *word;
+            }
+            eprintln!("DESC-TRANSLATE-MISS offset={offset:#x} words={words:08x?}");
+        }
+        return false;
+    };
+    // Prefer the host's own copy from the canonical slot; the title may have
+    // reused that heap cell since, so fall back to the descriptor bytes.
+    if entry.device != 0 && entry.kind == kind && desc_readable(entry.handle as usize, 32) {
+        // SAFETY: the canonical cell was checked readable for 32 bytes.
+        let current = unsafe { std::ptr::read_unaligned(entry.handle as *const [u32; 8]) };
+        if current == entry.words {
+            let device = entry.device as *mut c_void;
+            let copy = unsafe {
+                host_method::<HostCopyDescriptorsSimple>(
+                    device,
+                    pc::device::COPY_DESCRIPTORS_SIMPLE,
+                )
+            };
+            // SAFETY: a live host device, one cell, and CPU-visible descriptor
+            // heaps of the same kind.
+            unsafe { copy(device, 1, dst, entry.handle, kind) };
+            crate::hle::cpu_profile::note_desc_translate_hit();
+            return true;
+        }
+    }
+    write_host_cell(dst, entry);
+    crate::hle::cpu_profile::note_desc_translate_hit();
+    true
+}
+
+#[cfg(test)]
+mod desc_translate_tests {
+    use super::{
+        descriptor_key, note_console_descriptor, translate_mirrored_cell, translated_cell,
+        write_host_cell,
+    };
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn setup() -> MutexGuard<'static, ()> {
+        static READY: OnceLock<()> = OnceLock::new();
+        READY.get_or_init(|| {
+            // Force the map to exist before tests clear it.
+            let _ = super::desc_translations();
+        });
+        let guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        super::desc_translations()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        guard
+    }
+
+    #[test]
+    fn a_content_key_is_built_from_the_console_words() {
+        assert_eq!(descriptor_key(&[1, 2, 3]), descriptor_key(&[1, 2, 3, 0]));
+        assert_ne!(descriptor_key(&[1, 2, 3]), descriptor_key(&[1, 2, 4]));
+    }
+
+    #[test]
+    fn a_hit_copies_the_canonical_host_descriptor() {
+        let _guard = setup();
+        let console = [0x1122_3344u32, 0x55, 0x66, 0x77];
+        let canonical = [0xa1u32, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8];
+        note_console_descriptor(descriptor_key(&console), canonical.as_ptr() as u64, 0, 0);
+        let entry = translated_cell(descriptor_key(&console)).expect("a recorded console cell");
+        assert_eq!(entry.words, canonical);
+        assert_eq!(entry.handle, canonical.as_ptr() as u64);
+
+        let mut dst = [0x5au32; 8];
+        assert!(translate_mirrored_cell(
+            &console,
+            dst.as_mut_ptr() as u64,
+            0,
+            0
+        ));
+        write_host_cell(dst.as_mut_ptr() as u64, entry);
+        assert_eq!(dst, canonical);
+    }
+
+    #[test]
+    fn a_miss_keeps_the_verbatim_cell_and_counts() {
+        let _guard = setup();
+        let console = [0xdead_beefu32, 1, 2, 3];
+        assert!(translated_cell(descriptor_key(&console)).is_none());
+        let before =
+            crate::hle::cpu_profile::DESC_TRANSLATE_MISS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut dst = [0x5au32; 8];
+        let verbatim = dst;
+        assert!(!translate_mirrored_cell(
+            &console,
+            dst.as_mut_ptr() as u64,
+            0,
+            0x100
+        ));
+        let after =
+            crate::hle::cpu_profile::DESC_TRANSLATE_MISS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after, before + 1);
+        assert_eq!(dst, verbatim, "a miss must keep the verbatim bytes");
+    }
 }
 
 fn resource_by_host(host: usize) -> Option<(u64, u64, ResourceDesc)> {
@@ -9225,6 +9468,16 @@ fn create_view_impl(
     }
     oracle_after_call(device.host, label);
     copy_view_to_shadow(record, host_handle, handle);
+    // The console description that produced this host descriptor, so a table
+    // cell the title later writes itself can be translated by content.
+    if source_len != 0 {
+        note_console_descriptor(
+            descriptor_key(&source_words[..source_len]),
+            host_handle,
+            record.kind,
+            device.host as usize,
+        );
+    }
     // An SRV/UAV in a cell replaces whatever CBV named it before.
     forget_upload_cell(host_handle);
     if label == "Device.CreateShaderResourceView" {
@@ -9367,6 +9620,13 @@ extern "system" fn create_constant_buffer_view(
     fence_oracle("CBV");
     oracle_after_call(device.host, "Device.CreateConstantBufferView");
     copy_view_to_shadow(record, host_handle, handle);
+    // Console CBV words -> the host descriptor we built.
+    note_console_descriptor(
+        descriptor_key(&words),
+        host_handle,
+        record.kind,
+        device.host as usize,
+    );
     let detail = format!("handle={handle:#x} host={host_handle:#x}");
     record_call("Device.CreateConstantBufferView", 0, detail);
     note_view(
@@ -9719,6 +9979,15 @@ extern "system" fn create_unordered_access_view(
     }
     oracle_after_call(device.host, "Device.CreateUnorderedAccessView");
     copy_view_to_shadow(record, host_handle, handle);
+    // Console UAV words -> the host descriptor we built.
+    if source_len != 0 {
+        note_console_descriptor(
+            descriptor_key(&source_words[..source_len]),
+            host_handle,
+            record.kind,
+            device.host as usize,
+        );
+    }
     forget_upload_cell(host_handle);
     verify_view_equality(&ViewEquality {
         label: "Device.CreateUnorderedAccessView",
@@ -10165,7 +10434,7 @@ fn create_sampler_impl(
         eprintln!("D3D12-VIEW {label} desc={desc:p} words={words} is unreadable -> E_INVALIDARG");
         return E_INVALIDARG as u32 as u64;
     }
-    let Some((host_handle, _record)) = view_handle(label, handle) else {
+    let Some((host_handle, record)) = view_handle(label, handle) else {
         return E_INVALIDARG as u32 as u64;
     };
     let host_desc = if words == 27 {
@@ -10184,6 +10453,16 @@ fn create_sampler_impl(
         // host sampler heap slot.
         unsafe { create(device.host, &host_desc, host_handle) }
     });
+    // Console sampler words -> the host sampler descriptor we built.
+    let console_words = words.min(16);
+    // SAFETY: `desc_readable` checked `words` words above.
+    let console = unsafe { std::slice::from_raw_parts(desc, console_words) };
+    note_console_descriptor(
+        descriptor_key(console),
+        host_handle,
+        record.kind,
+        device.host as usize,
+    );
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
         eprintln!(
@@ -10603,6 +10882,14 @@ fn create_placed_view_impl(
     oracle_after_call(device.host, label);
     copy_view_to_shadow(record, host_handle, handle);
     register_srv_descriptor(resource, object.host, host_handle);
+    // The full 64-byte console view description is what the title memcpys into
+    // heap cells; remember it so those cells can be translated by content.
+    note_console_descriptor(
+        descriptor_key(&view_words),
+        host_handle,
+        record.kind,
+        device.host as usize,
+    );
     verify_view_equality(&ViewEquality {
         label,
         is_uav: unordered,

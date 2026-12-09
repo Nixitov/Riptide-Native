@@ -55,6 +55,8 @@ pub(crate) struct Counts {
     pub(crate) zero_view_null: u64,
     pub(crate) vram_usage: u64,
     pub(crate) vram_budget: u64,
+    pub(crate) desc_translate_hit: u64,
+    pub(crate) desc_translate_miss: u64,
     pub(crate) shadow_bytes: u64,
     pub(crate) shadow_count: u64,
     pub(crate) parked_uploads: u64,
@@ -91,6 +93,8 @@ impl Counts {
         zero_view_null: 0,
         vram_usage: 0,
         vram_budget: 0,
+        desc_translate_hit: 0,
+        desc_translate_miss: 0,
         shadow_bytes: 0,
         shadow_count: 0,
         parked_uploads: 0,
@@ -128,6 +132,12 @@ impl Counts {
             zero_view_null: self.zero_view_null.saturating_sub(earlier.zero_view_null),
             vram_usage: self.vram_usage,
             vram_budget: self.vram_budget,
+            desc_translate_hit: self
+                .desc_translate_hit
+                .saturating_sub(earlier.desc_translate_hit),
+            desc_translate_miss: self
+                .desc_translate_miss
+                .saturating_sub(earlier.desc_translate_miss),
             shadow_bytes: self.shadow_bytes,
             shadow_count: self.shadow_count,
             parked_uploads: self.parked_uploads,
@@ -190,6 +200,14 @@ counter!(
 counter!(
     VRAM_BUDGET,
     "Local video-memory budget reported by IDXGIAdapter3."
+);
+counter!(
+    DESC_TRANSLATE_HIT,
+    "Mirrored table cells replaced by a creation-time host descriptor."
+);
+counter!(
+    DESC_TRANSLATE_MISS,
+    "Mirrored table cells kept verbatim because no host descriptor matched."
 );
 counter!(SHADOW_BYTES, "Bytes of mapped-shadow host buffers alive.");
 counter!(SHADOW_COUNT, "Mapped-shadow host buffers alive.");
@@ -369,6 +387,18 @@ pub(crate) fn note_vram(usage: u64, budget: u64) {
     VRAM_BUDGET.store(budget, Ordering::Relaxed);
 }
 
+/// One mirrored table cell replaced by the host descriptor that its console
+/// bytes produced at view creation.
+pub(crate) fn note_desc_translate_hit() {
+    DESC_TRANSLATE_HIT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// One mirrored table cell kept verbatim because nothing matched its console
+/// bytes.
+pub(crate) fn note_desc_translate_miss() {
+    DESC_TRANSLATE_MISS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// A mapped-shadow host buffer was allocated / dropped.
 pub(crate) fn note_shadow_alloc(bytes: u64) {
     SHADOW_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -439,6 +469,8 @@ pub(crate) fn snapshot() -> Counts {
         zero_view_null: ZERO_VIEW_NULL.load(Ordering::Relaxed),
         vram_usage: VRAM_USAGE.load(Ordering::Relaxed),
         vram_budget: VRAM_BUDGET.load(Ordering::Relaxed),
+        desc_translate_hit: DESC_TRANSLATE_HIT.load(Ordering::Relaxed),
+        desc_translate_miss: DESC_TRANSLATE_MISS.load(Ordering::Relaxed),
         shadow_bytes: SHADOW_BYTES.load(Ordering::Relaxed),
         shadow_count: SHADOW_COUNT.load(Ordering::Relaxed),
         parked_uploads: PARKED_UPLOADS.load(Ordering::Relaxed),
@@ -454,7 +486,7 @@ pub(crate) fn snapshot() -> Counts {
 /// The one `CPU-PROFILE` line, integers only, microseconds from nanoseconds.
 pub(crate) fn render(frame: u64, window: Counts) -> String {
     format!(
-        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} vram_usage={} vram_budget={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
+        "CPU-PROFILE frame={frame} vq_calls={} vq_us={} refresh_us={} resolve_us={} cbv_us={} execute_us={} stderr_bytes={} stderr_write_us={} vq_refresh={} vq_resolve={} vq_cbv={} vq_exec={} vq_tables={} vq_other={} refresh_uploads={} refresh_regions={} live_uploads={} live_bytes={} live_resources={} zero_view_null={} vram_usage={} vram_budget={} desc_translate_hit={} desc_translate_miss={} shadow_bytes={} shadow_count={} parked_uploads={} parked_bytes={} xmem_bytes={} xmem_committed={} xmem_mapped={} private_bytes={} working_set={}",
         window.vq_calls,
         window.vq_ns / 1_000,
         window.refresh_ns / 1_000,
@@ -477,6 +509,8 @@ pub(crate) fn render(frame: u64, window: Counts) -> String {
         window.zero_view_null,
         window.vram_usage,
         window.vram_budget,
+        window.desc_translate_hit,
+        window.desc_translate_miss,
         window.shadow_bytes,
         window.shadow_count,
         window.parked_uploads,
@@ -534,6 +568,8 @@ mod tests {
             zero_view_null: 0,
             vram_usage: 0,
             vram_budget: 0,
+            desc_translate_hit: 0,
+            desc_translate_miss: 0,
             shadow_bytes: 0,
             shadow_count: 0,
             parked_uploads: 0,
@@ -591,6 +627,8 @@ mod tests {
             zero_view_null: 23,
             vram_usage: 7_000_000_000,
             vram_budget: 12_000_000_000,
+            desc_translate_hit: 5,
+            desc_translate_miss: 7,
             shadow_bytes: 8192,
             shadow_count: 3,
             parked_uploads: 4,
@@ -603,7 +641,7 @@ mod tests {
         };
         assert_eq!(
             render(120, window),
-            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 vram_usage=7000000000 vram_budget=12000000000 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
+            "CPU-PROFILE frame=120 vq_calls=12345 vq_us=2345 refresh_us=12000 resolve_us=8000 cbv_us=3000 execute_us=5000 stderr_bytes=1234567 stderr_write_us=400 vq_refresh=9000 vq_resolve=2000 vq_cbv=800 vq_exec=500 vq_tables=40 vq_other=5 refresh_uploads=11 refresh_regions=3 live_uploads=7 live_bytes=4096 live_resources=2 zero_view_null=23 vram_usage=7000000000 vram_budget=12000000000 desc_translate_hit=5 desc_translate_miss=7 shadow_bytes=8192 shadow_count=3 parked_uploads=4 parked_bytes=2048 xmem_bytes=65536 xmem_committed=32768 xmem_mapped=32768 private_bytes=100000 working_set=200000"
         );
     }
 
@@ -611,7 +649,7 @@ mod tests {
     fn a_render_of_zero_counters_still_names_the_frame() {
         assert_eq!(
             render(60, Counts::ZERO),
-            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 vram_usage=0 vram_budget=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
+            "CPU-PROFILE frame=60 vq_calls=0 vq_us=0 refresh_us=0 resolve_us=0 cbv_us=0 execute_us=0 stderr_bytes=0 stderr_write_us=0 vq_refresh=0 vq_resolve=0 vq_cbv=0 vq_exec=0 vq_tables=0 vq_other=0 refresh_uploads=0 refresh_regions=0 live_uploads=0 live_bytes=0 live_resources=0 zero_view_null=0 vram_usage=0 vram_budget=0 desc_translate_hit=0 desc_translate_miss=0 shadow_bytes=0 shadow_count=0 parked_uploads=0 parked_bytes=0 xmem_bytes=0 xmem_committed=0 xmem_mapped=0 private_bytes=0 working_set=0"
         );
     }
 }
