@@ -2104,7 +2104,7 @@ extern "system" fn create_committed_resource(
         HostPlacement::Default
     };
     // `None` forwards the title's own heap description, pointer and all.
-    let l0_heap = match placement {
+    let mut l0_heap = match placement {
         HostPlacement::Default => {
             vram_guard_request(device.host, request, "committed");
             None
@@ -2112,11 +2112,11 @@ extern "system" fn create_committed_resource(
         // System memory: the request never reaches the local budget the guard
         // protects, so it is not checked against it.
         HostPlacement::SystemL0 => {
-            note_l0_placement(request, &requested);
+            note_l0_attempt(request, &requested);
             Some(system_l0_heap())
         }
     };
-    let host_heap_type = l0_heap
+    let mut host_heap_type = l0_heap
         .as_ref()
         .map_or(properties.heap_type, |h| h.heap_type);
     let create = unsafe {
@@ -2129,7 +2129,7 @@ extern "system" fn create_committed_resource(
     probe_device_removed(device.host, "Device.CreateCommittedResource.before");
     // SAFETY: a live host device; the heap (the title's or the custom L0 one),
     // description, state, clear value and IID.
-    let hr = unsafe {
+    let mut hr = unsafe {
         create(
             device.host,
             l0_heap.as_ref().map_or(heap, std::ptr::from_ref),
@@ -2152,6 +2152,30 @@ extern "system" fn create_committed_resource(
             u64::from(requested.format),
         ],
     );
+    if (hr < 0 || host_resource.is_null()) && create_retry(placement, hr) == CreateRetry::RetryLocal
+    {
+        // The adapter refused the custom heap. The title must still get its
+        // resource, so the same create runs again on the guarded local heap.
+        note_l0_fallback(hr, request, &requested);
+        l0_heap = None;
+        host_heap_type = properties.heap_type;
+        vram_guard_request(device.host, request, "committed");
+        host_resource = std::ptr::null_mut();
+        // SAFETY: the same arguments as the first attempt, with the title's
+        // own local heap.
+        hr = unsafe {
+            create(
+                device.host,
+                heap,
+                heap_flags,
+                &host_desc,
+                initial_state,
+                clear,
+                iid,
+                &mut host_resource,
+            )
+        };
+    }
     probe_device_removed(device.host, "Device.CreateCommittedResource");
     eprintln!(
         "D3D12-RESOURCE CreateCommittedResource heap_type={host_heap_type} heap_flags={heap_flags:#x} state={initial_state:#x} dim={} width={} height={} format={} flags={:#x} host={host_resource:p} hr={hr:#x} from={}",
@@ -2183,6 +2207,9 @@ extern "system" fn create_committed_resource(
             "D3D12-RESOURCE CreateCommittedResource host create failed hr={hr:#x} host={host_resource:p}"
         );
         return if hr < 0 { hr } else { E_FAIL };
+    }
+    if l0_heap.is_some() {
+        note_l0_success(request);
     }
     let gpu = unsafe {
         host_method::<HostResourceGpuAddress>(host_resource, pc::resource::GET_GPU_VIRTUAL_ADDRESS)
@@ -14176,6 +14203,8 @@ const _: () = assert!(std::mem::size_of::<CustomHeapProperties>() == 20);
 
 const D3D12_HEAP_TYPE_CUSTOM: u32 = 4;
 const D3D12_CPU_PAGE_PROPERTY_WRITE_BACK: u32 = 3;
+/// `D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE`: the host never maps these pages.
+const D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE: u32 = 1;
 
 /// Answer the heap query with host defaults rather than a placeholder. The
 /// memory is CPU-visible and has no L0 preference; heap alignment (the 64 KiB
@@ -14807,12 +14836,61 @@ fn host_placement(
     }
 }
 
+/// What a create site does with a host create result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreateRetry {
+    /// Report the result as it is.
+    Accept,
+    /// The L0 create failed: retry the same create on the guarded local heap.
+    RetryLocal,
+}
+
+/// An L0 failure is retried on the default heap, so overflow can never be the
+/// reason the title receives a failed create. A local failure is reported as
+/// it always was: a second identical result would add nothing.
+fn create_retry(placement: HostPlacement, hr: i32) -> CreateRetry {
+    match (placement, hr >= 0) {
+        (HostPlacement::SystemL0, false) => CreateRetry::RetryLocal,
+        _ => CreateRetry::Accept,
+    }
+}
+
 #[cfg(test)]
 mod vram_guard_tests {
-    use super::{HostPlacement, host_placement, vram_allows};
+    use super::{CreateRetry, HostPlacement, create_retry, host_placement, vram_allows};
 
     const GB: u64 = 1024 * 1024 * 1024;
     const OVERFLOW: u64 = 3 * 1024 * 1024 * 1024;
+    const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+
+    #[test]
+    fn a_failed_l0_create_is_retried_on_the_local_heap() {
+        assert_eq!(
+            create_retry(HostPlacement::SystemL0, E_INVALIDARG),
+            CreateRetry::RetryLocal
+        );
+    }
+
+    #[test]
+    fn a_successful_l0_create_is_accepted() {
+        assert_eq!(
+            create_retry(HostPlacement::SystemL0, 0),
+            CreateRetry::Accept
+        );
+    }
+
+    #[test]
+    fn a_failed_local_create_is_not_retried() {
+        assert_eq!(
+            create_retry(HostPlacement::Default, E_INVALIDARG),
+            CreateRetry::Accept
+        );
+    }
+
+    #[test]
+    fn a_successful_local_create_is_accepted() {
+        assert_eq!(create_retry(HostPlacement::Default, 0), CreateRetry::Accept);
+    }
 
     #[test]
     fn a_read_only_resource_that_crosses_the_overflow_margin_moves_to_system_memory() {
@@ -15096,14 +15174,29 @@ fn vram_overflow_margin_bytes() -> u64 {
         .saturating_mul(1024 * 1024)
 }
 
-/// The custom heap the title's own `GetCustomHeapProperties` describes:
-/// CPU-visible `WRITE_BACK` pages in `MEMORY_POOL_L0`, one node. A resource on
-/// it is a full GPU resource — every barrier state the copy and shader paths
-/// use stays legal — but its bytes are system memory, not local video memory.
+/// A committed local-heap description: node 0's local video memory.
+fn default_heap() -> HeapProperties {
+    HeapProperties {
+        heap_type: D3D12_HEAP_TYPE_DEFAULT,
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    }
+}
+
+/// The custom heap for the title's read-only resources: `MEMORY_POOL_L0`
+/// (system memory), one node, and CPU pages the host never maps. `WRITE_BACK`
+/// is rejected by this discrete adapter (E_INVALIDARG on every create, buffers
+/// included), and the loader needs no CPU view anyway: it fills these
+/// resources with GPU copies into `COPY_DEST`. A resource on the resulting
+/// heap is a full GPU resource — every barrier state the copy and shader
+/// paths use stays legal — but its bytes are system memory, not local video
+/// memory.
 fn system_l0_heap() -> HeapProperties {
     HeapProperties {
         heap_type: D3D12_HEAP_TYPE_CUSTOM,
-        cpu_page_property: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+        cpu_page_property: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
         memory_pool_preference: 0,
         creation_node_mask: 1,
         visible_node_mask: 1,
@@ -15132,9 +15225,10 @@ fn placement_for(request: u64, host_flags: u32) -> HostPlacement {
     )
 }
 
-/// Count the placement, and name the first sixteen in the log.
-fn note_l0_placement(bytes: u64, desc: &ResourceDesc) {
-    crate::hle::cpu_profile::note_l0_alloc(bytes);
+/// Count an L0 attempt and name the first sixteen in the log. A create still
+/// has to succeed before the attempt is a placement.
+fn note_l0_attempt(bytes: u64, desc: &ResourceDesc) {
+    crate::hle::cpu_profile::note_l0_attempt();
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 16 {
@@ -15145,6 +15239,32 @@ fn note_l0_placement(bytes: u64, desc: &ResourceDesc) {
             desc.height,
             desc.depth_or_array_size,
             desc.format,
+            desc.flags,
+            VRAM_USAGE.load(Ordering::Relaxed),
+            VRAM_BUDGET.load(Ordering::Relaxed)
+        );
+    }
+}
+
+/// The L0 create succeeded: this resource is in system memory.
+fn note_l0_success(bytes: u64) {
+    crate::hle::cpu_profile::note_l0_alloc(bytes);
+}
+
+/// The L0 create failed and the same create is retried on the local heap.
+/// Overflow must never be the reason the title receives a failure.
+fn note_l0_fallback(hr: i32, request: u64, desc: &ResourceDesc) {
+    crate::hle::cpu_profile::note_l0_fallback();
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 {
+        eprintln!(
+            "L0-FALLBACK hr={hr:#x} fmt={} dim={} {}x{}x{} flags={:#x} bytes={request} usage={} budget={}",
+            desc.format,
+            desc.dimension,
+            desc.width,
+            desc.height,
+            desc.depth_or_array_size,
             desc.flags,
             VRAM_USAGE.load(Ordering::Relaxed),
             VRAM_BUDGET.load(Ordering::Relaxed)
@@ -33661,21 +33781,15 @@ fn create_host_backing(
         return None;
     }
     let placement = placement_for(info.size, host_desc.flags);
-    let properties = match placement {
+    // An L0 page is system memory: its bytes never reach the local budget the
+    // guard protects, so the request is not checked against it.
+    let mut properties = match placement {
         HostPlacement::Default => {
             vram_guard_request(device.host, info.size, "committed");
-            HeapProperties {
-                heap_type: D3D12_HEAP_TYPE_DEFAULT,
-                cpu_page_property: 0,
-                memory_pool_preference: 0,
-                creation_node_mask: 1,
-                visible_node_mask: 1,
-            }
+            default_heap()
         }
-        // An L0 page is system memory: its bytes never reach the local budget
-        // the guard protects, so the request is not checked against it.
         HostPlacement::SystemL0 => {
-            note_l0_placement(info.size, requested);
+            note_l0_attempt(info.size, requested);
             system_l0_heap()
         }
     };
@@ -33702,18 +33816,19 @@ fn create_host_backing(
         clear,
         host_clear.as_ptr().cast::<c_void>(),
     );
+    let host_state = legacy_state(layout);
     let mut host_resource: *mut c_void = std::ptr::null_mut();
     probe_device_removed(device.host, "Device.CreateCommittedResource.before");
     // SAFETY: the host device, a committed heap description (local or the
     // custom L0 heap), the console description and the clear value (converted
     // or omitted for the depth stand-in).
-    let hr = unsafe {
+    let mut hr = unsafe {
         create(
             device.host,
             &properties,
             D3D12_HEAP_FLAG_NONE,
             &host_desc,
-            legacy_state(layout),
+            host_state,
             clear_value,
             &IID_ID3D12_RESOURCE,
             &mut host_resource,
@@ -33730,6 +33845,28 @@ fn create_host_backing(
             u64::from(requested.format),
         ],
     );
+    if (hr < 0 || host_resource.is_null()) && create_retry(placement, hr) == CreateRetry::RetryLocal
+    {
+        // The adapter refused the custom heap. The title must still get its
+        // resource, so the same create runs again on the guarded local heap.
+        note_l0_fallback(hr, info.size, requested);
+        properties = default_heap();
+        vram_guard_request(device.host, info.size, "committed");
+        host_resource = std::ptr::null_mut();
+        // SAFETY: the same arguments as the first attempt, with the local heap.
+        hr = unsafe {
+            create(
+                device.host,
+                &properties,
+                D3D12_HEAP_FLAG_NONE,
+                &host_desc,
+                host_state,
+                clear_value,
+                &IID_ID3D12_RESOURCE,
+                &mut host_resource,
+            )
+        };
+    }
     probe_device_removed(device.host, "Device.CreateCommittedResource");
     fence_oracle("ResourcesHeaps");
     oracle_after_call(device.host, "Device.CreateCommittedResource");
@@ -33742,13 +33879,12 @@ fn create_host_backing(
         };
         eprintln!(
             "D3D12-RESOURCE host committed create failed hr={hr:#x} desc_fmt={} host_fmt={} flags={:#x} host_flags={:#x} clear_format={clear_format:?} layout={layout:#x} state={:#x}",
-            requested.format,
-            host_desc.format,
-            requested.flags,
-            host_desc.flags,
-            legacy_state(layout)
+            requested.format, host_desc.format, requested.flags, host_desc.flags, host_state
         );
         return None;
+    }
+    if properties.heap_type == D3D12_HEAP_TYPE_CUSTOM {
+        note_l0_success(info.size);
     }
     let gpu = unsafe {
         host_method::<HostResourceGpuAddress>(host_resource, pc::resource::GET_GPU_VIRTUAL_ADDRESS)
@@ -33819,7 +33955,7 @@ extern "system" fn create_committed_resource3(
         HostPlacement::Default
     };
     // `None` forwards the title's own heap description, pointer and all.
-    let l0_heap = match placement {
+    let mut l0_heap = match placement {
         HostPlacement::Default => {
             vram_guard_request(device.host, request, "committed3");
             None
@@ -33827,11 +33963,11 @@ extern "system" fn create_committed_resource3(
         // System memory: the request never reaches the local budget the guard
         // protects, so it is not checked against it.
         HostPlacement::SystemL0 => {
-            note_l0_placement(request, &requested);
+            note_l0_attempt(request, &requested);
             Some(system_l0_heap())
         }
     };
-    let host_heap_type = l0_heap
+    let mut host_heap_type = l0_heap
         .as_ref()
         .map_or(heap_desc.heap_type, |h| h.heap_type);
     // The console `create_committed3` description is the 56-byte form in the
@@ -33850,65 +33986,96 @@ extern "system" fn create_committed_resource3(
     // call. Device10 is used for default-heap resources; UPLOAD/READBACK heaps
     // use the legacy method, whose initial state maps their read/COPY_DEST
     // barrier layout.
-    let used_device10 = qi >= 0 && !device10.is_null() && host_heap_type == D3D12_HEAP_TYPE_DEFAULT;
+    let mut used_device10 =
+        qi >= 0 && !device10.is_null() && host_heap_type == D3D12_HEAP_TYPE_DEFAULT;
+    let mut host_layout = host_initial_layout(host_heap_type);
     let mut host_resource: *mut c_void = std::ptr::null_mut();
-    let host_layout = host_initial_layout(host_heap_type);
-    probe_device_removed(device.host, "Device.CreateCommittedResource3.before");
-    let hr = if used_device10 {
-        let create = unsafe {
-            host_method::<HostCreateCommittedResource3>(
-                device10,
-                pc::device::CREATE_COMMITTED_RESOURCE_3,
-            )
-        };
-        // SAFETY: the Device10 host interface, the console's heap, description
-        // and arguments; the host writes the resource pointer.
-        // The reference's `create_committed3` forwards to the committed
-        // resource call; UPLOAD/READBACK heaps start at their required layout.
-        let hr = unsafe {
-            create(
-                device10,
-                l0_heap.as_ref().map_or(heap, std::ptr::from_ref),
-                heap_flags,
-                &desc1,
-                host_layout,
-                clear,
-                protected,
-                castable_count,
-                castable,
-                iid,
-                &mut host_resource,
-            )
-        };
-        unsafe { host_release(device10) };
-        hr
-    } else {
-        let fallbacks = COMMITTED3_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
-        eprintln!(
-            "D3D12-RESOURCE CreateCommittedResource3 legacy=CreateCommittedResource count={fallbacks} qi={qi:#x} (reference create_committed3 forces COMMON) from={}",
-            crate::boot::describe(caller)
-        );
-        let create = unsafe {
-            host_method::<HostCreateCommittedResource>(
-                device.host,
-                pc::device::CREATE_COMMITTED_RESOURCE,
-            )
-        };
-        // SAFETY: the host device, the heap and description, COMMON, the clear
-        // value, the title IID and a local host-resource out pointer.
-        unsafe {
-            create(
-                device.host,
-                l0_heap.as_ref().map_or(heap, std::ptr::from_ref),
-                heap_flags,
-                &host_desc,
-                legacy_state_for_heap(host_heap_type, layout),
-                clear,
-                iid,
-                &mut host_resource,
-            )
+    // One create attempt, so a refused custom heap can be retried on the local
+    // heap with the arguments the title supplied. The heap pointer is passed
+    // through so a local create still hands the title's own description on.
+    let create_with = |host_heap: *const HeapProperties,
+                       heap_type: u32,
+                       use_device10: bool,
+                       out: &mut *mut c_void| {
+        if use_device10 {
+            let create = unsafe {
+                host_method::<HostCreateCommittedResource3>(
+                    device10,
+                    pc::device::CREATE_COMMITTED_RESOURCE_3,
+                )
+            };
+            // SAFETY: the Device10 host interface, the heap, description and
+            // arguments; the host writes the resource pointer.
+            unsafe {
+                create(
+                    device10,
+                    host_heap,
+                    heap_flags,
+                    &desc1,
+                    host_initial_layout(heap_type),
+                    clear,
+                    protected,
+                    castable_count,
+                    castable,
+                    iid,
+                    out,
+                )
+            }
+        } else {
+            let fallbacks = COMMITTED3_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+            eprintln!(
+                "D3D12-RESOURCE CreateCommittedResource3 legacy=CreateCommittedResource count={fallbacks} qi={qi:#x} (reference create_committed3 forces COMMON) from={}",
+                crate::boot::describe(caller)
+            );
+            let create = unsafe {
+                host_method::<HostCreateCommittedResource>(
+                    device.host,
+                    pc::device::CREATE_COMMITTED_RESOURCE,
+                )
+            };
+            // SAFETY: the host device, the heap and description, COMMON, the
+            // clear value, the title IID and a local host-resource out pointer.
+            unsafe {
+                create(
+                    device.host,
+                    host_heap,
+                    heap_flags,
+                    &host_desc,
+                    legacy_state_for_heap(heap_type, layout),
+                    clear,
+                    iid,
+                    out,
+                )
+            }
         }
     };
+    probe_device_removed(device.host, "Device.CreateCommittedResource3.before");
+    let mut hr = match l0_heap.as_ref() {
+        Some(l0) => create_with(
+            l0,
+            D3D12_HEAP_TYPE_CUSTOM,
+            used_device10,
+            &mut host_resource,
+        ),
+        None => create_with(heap, host_heap_type, used_device10, &mut host_resource),
+    };
+    if (hr < 0 || host_resource.is_null()) && create_retry(placement, hr) == CreateRetry::RetryLocal
+    {
+        // The adapter refused the custom heap. The title must still get its
+        // resource, so the same create runs again on the guarded local heap.
+        note_l0_fallback(hr, request, &requested);
+        l0_heap = None;
+        host_heap_type = heap_desc.heap_type;
+        vram_guard_request(device.host, request, "committed3");
+        used_device10 = qi >= 0 && !device10.is_null() && host_heap_type == D3D12_HEAP_TYPE_DEFAULT;
+        host_layout = host_initial_layout(host_heap_type);
+        host_resource = std::ptr::null_mut();
+        hr = create_with(heap, host_heap_type, used_device10, &mut host_resource);
+    }
+    if !device10.is_null() {
+        // SAFETY: the Device10 interface we QI'd and kept for both attempts.
+        unsafe { host_release(device10) };
+    }
     probe_device_removed(device.host, "Device.CreateCommittedResource3");
     oracle_after_call(device.host, "Device.CreateCommittedResource3");
     if hr < 0 || host_resource.is_null() {
@@ -33940,6 +34107,9 @@ extern "system" fn create_committed_resource3(
             crate::boot::describe(caller)
         );
         return if hr < 0 { hr } else { E_FAIL };
+    }
+    if l0_heap.is_some() {
+        note_l0_success(request);
     }
     let gpu = unsafe {
         host_method::<HostResourceGpuAddress>(host_resource, pc::resource::GET_GPU_VIRTUAL_ADDRESS)
