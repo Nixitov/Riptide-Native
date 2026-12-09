@@ -5908,12 +5908,29 @@ fn mirror_table_range(
         if desc_readable(to as usize, 32) {
             // SAFETY: the destination cell was checked readable.
             let host_words = unsafe { std::ptr::read_unaligned(to as *const [u32; 8]) };
-            let known_host = host_cell_known(host_words)
-                || srv_descriptors()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .contains_key(&host_words);
-            if !known_host {
+            let title_words = if desc_readable(from as usize, 32) {
+                // SAFETY: the title cell was checked readable for 32 bytes.
+                unsafe { std::ptr::read_unaligned(from as *const [u32; 8]) }
+            } else {
+                [0u32; 8]
+            };
+            if observe_cell_source(cell_offset, cell, title_words) {
+                crate::hle::cpu_profile::note_desc_cell_refresh();
+            }
+            let mapped_host = srv_descriptors()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&host_words)
+                .map(|record| record.host);
+            let retired = host_words_retired(&host_words);
+            let known_host = host_cell_known(host_words) || mapped_host.is_some();
+            if retired {
+                // The resource these bytes named was released, so they are not
+                // a host descriptor any more: keep the cell null instead of
+                // letting a later bind restore a descriptor of freed memory.
+                // SAFETY: the host cell was checked readable for 32 bytes.
+                unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
+            } else if !known_host {
                 let mut console = [0u32; DESC_KEY_BYTES / 4];
                 // SAFETY: the title cell was checked readable for console_len.
                 unsafe {
@@ -5988,6 +6005,10 @@ fn mirror_table_range(
                         unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
                     }
                 }
+            }
+            if let Some(resource_host) = mapped_host {
+                // A live host descriptor in this cell: a release must null it.
+                note_named_cell(to, host_words, resource_host);
             }
         }
         let gpu = if stride >= 16 {
@@ -6594,6 +6615,269 @@ fn srv_descriptors() -> &'static Mutex<HashMap<[u32; 8], SrvRecord>> {
     SRV_DESCRIPTORS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(test)]
+mod desc_cell_lifetime_tests {
+    use super::*;
+
+    const RESOURCE_A: usize = 0x1000;
+    const RESOURCE_B: usize = 0x2000;
+
+    fn words(base: u32) -> [u32; 8] {
+        [base, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn taking_a_resources_cells_removes_only_those_cells() {
+        let mut cells = NamedCells::default();
+        cells.set(0x10, words(0xa), RESOURCE_A);
+        cells.set(0x20, words(0xb), RESOURCE_B);
+        let taken = cells.take_for(RESOURCE_A);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].0, 0x10);
+        assert!(cells.take_for(RESOURCE_A).is_empty());
+        assert_eq!(cells.take_for(RESOURCE_B).len(), 1);
+    }
+
+    #[test]
+    fn a_retired_resource_cell_becomes_the_null_descriptor() {
+        let live = words(0xa);
+        assert_eq!(null_cell_words(live, live), Some([0u32; 8]));
+        // A cell rewritten since the record was made is left alone.
+        assert_eq!(null_cell_words(words(0xc), live), None);
+    }
+
+    #[test]
+    fn the_first_observation_of_a_cell_is_not_a_refresh() {
+        let mut sources = CellSources::default();
+        assert!(!sources.observe(0xb3dea0, 1, words(0xa)));
+    }
+
+    #[test]
+    fn an_unchanged_cell_is_not_a_refresh_and_a_changed_one_is() {
+        let mut sources = CellSources::default();
+        sources.observe(0xb3dea0, 1, words(0xa));
+        assert!(!sources.observe(0xb3dea0, 1, words(0xa)));
+        assert!(sources.observe(0xb3dea0, 1, words(0xb)));
+        assert!(!sources.observe(0xb3dea0, 1, words(0xb)));
+    }
+
+    #[test]
+    fn cells_are_compared_per_table_offset_and_cell_index() {
+        let mut sources = CellSources::default();
+        sources.observe(0xb3dea0, 1, words(0xa));
+        assert!(!sources.observe(0xb3dea0, 2, words(0xa)));
+        assert!(!sources.observe(0xb5dea0, 1, words(0xa)));
+    }
+}
+
+/// A host descriptor cell and the words it held when we recorded it, so the
+/// resource's release can null the cell before the host memory goes away.
+#[derive(Clone, Copy)]
+struct NamedCell {
+    words: [u32; 8],
+    resource: usize,
+}
+
+/// Host cells that hold a descriptor naming one of our resources.
+#[derive(Default)]
+struct NamedCells {
+    cells: HashMap<u64, NamedCell>,
+}
+
+impl NamedCells {
+    fn set(&mut self, cell: u64, words: [u32; 8], resource: usize) {
+        if cell == 0 || resource == 0 {
+            return;
+        }
+        self.cells.insert(cell, NamedCell { words, resource });
+    }
+
+    /// The cells naming `resource`, removed from the registry so no later
+    /// release writes through the same slot twice.
+    fn take_for(&mut self, resource: usize) -> Vec<(u64, NamedCell)> {
+        let mut taken = Vec::new();
+        if resource == 0 {
+            return taken;
+        }
+        self.cells.retain(|&cell, named| {
+            if named.resource == resource {
+                taken.push((cell, *named));
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    }
+}
+
+/// A zeroed cell is the null descriptor for every SRV/CBV/UAV dimension. `None`
+/// means the cell was rewritten since the record was made and is left alone.
+fn null_cell_words(current: [u32; 8], recorded: [u32; 8]) -> Option<[u32; 8]> {
+    (current == recorded).then_some([0u32; 8])
+}
+
+/// The title bytes each logical table cell last held, keyed by table offset and
+/// cell index: the heap base rotates every frame, so addresses cannot key it.
+#[derive(Default)]
+struct CellSources {
+    seen: HashMap<(u64, u64), [u32; 8]>,
+}
+
+impl CellSources {
+    /// Whether the title bytes changed since the last bind. The first sight of
+    /// a cell is not a change.
+    fn observe(&mut self, offset: u64, cell: u64, words: [u32; 8]) -> bool {
+        match self.seen.insert((offset, cell), words) {
+            Some(previous) => previous != words,
+            None => false,
+        }
+    }
+}
+
+const DESC_NAMED_CELL_CAP: usize = 1 << 16;
+const DESC_RETIRED_WORDS_CAP: usize = 1 << 16;
+
+static DESC_NAMED_CELLS: OnceLock<Mutex<NamedCells>> = OnceLock::new();
+static DESC_CELL_SOURCES: OnceLock<Mutex<CellSources>> = OnceLock::new();
+/// Host descriptor words whose resource was released: a table mirror must not
+/// copy them back, or the GPU reads freed host memory.
+static RETIRED_HOST_WORDS: OnceLock<Mutex<HashSet<[u32; 8]>>> = OnceLock::new();
+
+fn desc_named_cells() -> &'static Mutex<NamedCells> {
+    DESC_NAMED_CELLS.get_or_init(|| Mutex::new(NamedCells::default()))
+}
+
+fn desc_cell_sources() -> &'static Mutex<CellSources> {
+    DESC_CELL_SOURCES.get_or_init(|| Mutex::new(CellSources::default()))
+}
+
+fn retired_host_words() -> &'static Mutex<HashSet<[u32; 8]>> {
+    RETIRED_HOST_WORDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn host_words_retired(words: &[u32; 8]) -> bool {
+    retired_host_words()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(words)
+}
+
+fn note_named_cell(cell: u64, words: [u32; 8], resource: usize) {
+    if cell == 0 || resource == 0 {
+        return;
+    }
+    let mut cells = desc_named_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cells.cells.len() >= DESC_NAMED_CELL_CAP {
+        cells.cells.clear();
+    }
+    cells.set(cell, words, resource);
+}
+
+/// A live descriptor for these words exists again (a new resource at a reused
+/// GPU address): its cells are not retired.
+fn revive_host_words(words: [u32; 8]) {
+    retired_host_words()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&words);
+}
+
+/// Retire a released resource's descriptor words: not a host descriptor any
+/// more, so the content maps fall back to the decoder (which finds no resource
+/// and nulls the cell) instead of copying the dead value back.
+fn retire_host_words(words: &[[u32; 8]]) {
+    if words.is_empty() {
+        return;
+    }
+    {
+        let mut retired = retired_host_words()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if retired.len() + words.len() > DESC_RETIRED_WORDS_CAP {
+            retired.clear();
+        }
+        retired.extend(words.iter().copied());
+    }
+    let mut known = host_descriptor_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for word in words {
+        known.remove(word);
+    }
+}
+
+/// Note the title bytes of one bound table cell; true when they changed.
+fn observe_cell_source(offset: u64, cell: u64, words: [u32; 8]) -> bool {
+    let mut sources = desc_cell_sources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if sources.seen.len() >= DESC_NAMED_CELL_CAP {
+        sources.seen.clear();
+    }
+    sources.observe(offset, cell, words)
+}
+
+/// Null every host descriptor cell still naming a resource about to be
+/// released, and retire its words so a mirror cannot restore them. A cell
+/// rewritten since the record was made is left alone.
+fn null_cells_naming(host: usize) -> u64 {
+    if host == 0 {
+        return 0;
+    }
+    let taken = desc_named_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take_for(host);
+    let mut words: Vec<[u32; 8]> = taken.iter().map(|(_, named)| named.words).collect();
+    {
+        let mut descriptors = srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        descriptors.retain(|&word, record| {
+            if record.host == host {
+                if !words.contains(&word) {
+                    words.push(word);
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if words.is_empty() {
+        return 0;
+    }
+    retire_host_words(&words);
+    let mut nulled = 0;
+    for (cell, named) in taken {
+        if cell == 0 || !desc_readable(cell as usize, 32) {
+            continue;
+        }
+        // SAFETY: the 32-byte cell was checked readable.
+        let current = unsafe { std::ptr::read_unaligned(cell as *const [u32; 8]) };
+        let Some(null) = null_cell_words(current, named.words) else {
+            continue;
+        };
+        // SAFETY: the same 32-byte cell, now the null descriptor.
+        unsafe { std::ptr::write_unaligned(cell as *mut [u32; 8], null) };
+        nulled += 1;
+    }
+    if nulled > 0 {
+        crate::hle::cpu_profile::note_retire_cells_nulled(nulled);
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+            eprintln!(
+                "D3D12-DESC-CELLS-NULLED host={host:#x} cells={nulled} retired_words={}",
+                words.len()
+            );
+        }
+    }
+    nulled
+}
+
 fn register_srv_descriptor(resource: *mut ResourceObject, host: *mut c_void, host_handle: u64) {
     if host_handle == 0 || !desc_readable(host_handle as usize, 32) {
         return;
@@ -6618,6 +6902,10 @@ fn register_srv_descriptor(resource: *mut ResourceObject, host: *mut c_void, hos
                 desc,
             },
         );
+    // The cell now names this resource: a release must null it before the host
+    // memory goes away. A live descriptor also revives its words.
+    note_named_cell(host_handle, words, host as usize);
+    revive_host_words(words);
 }
 
 /// The full console descriptor cell as the title stores it (64 bytes for the
@@ -6894,6 +7182,14 @@ fn write_host_cell(dst: u64, entry: HostDescriptor) {
     }
     // SAFETY: the destination cell was checked readable for 32 bytes.
     unsafe { std::ptr::write_unaligned(dst as *mut [u32; 8], entry.words) };
+    let resource_host = srv_descriptors()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&entry.words)
+        .map(|record| record.host);
+    if let Some(resource_host) = resource_host {
+        note_named_cell(dst, entry.words, resource_host);
+    }
 }
 
 /// Translate one mirrored table cell. True when a creation-time host
@@ -19245,6 +19541,66 @@ fn maybe_draw_check(
                 "UI-SRV table={:#x} cell=1 host={at:#x} words={words:08x?} mapped={mapped:?}",
                 record.host_start.saturating_add(*offset)
             );
+            // One-shot at frame 300: the composite's table cells as the title
+            // holds them, decoded, so a title-side rewrite of the sampled cell
+            // (offscreen -> back buffer) is visible without a second run.
+            static UI_TABLE_PROBE: AtomicBool = AtomicBool::new(false);
+            let frame = frame_count();
+            if frame >= 300 && !UI_TABLE_PROBE.swap(true, Ordering::Relaxed) {
+                let stride = u64::from(record.stride.max(1));
+                for cell in 0..8u64 {
+                    let title_at = record
+                        .start
+                        .saturating_add(*offset)
+                        .saturating_add(cell.saturating_mul(stride));
+                    let host_at = record
+                        .host_start
+                        .saturating_add(*offset)
+                        .saturating_add(cell.saturating_mul(stride));
+                    let mut title_words = [0u32; 8];
+                    let mut host_words = [0u32; 8];
+                    if desc_readable(title_at as usize, 32) {
+                        // SAFETY: checked above.
+                        title_words =
+                            unsafe { std::ptr::read_unaligned(title_at as *const [u32; 8]) };
+                    }
+                    if desc_readable(host_at as usize, 32) {
+                        // SAFETY: checked above.
+                        host_words =
+                            unsafe { std::ptr::read_unaligned(host_at as *const [u32; 8]) };
+                    }
+                    let image = crate::hle::rdna_desc::decode_image(title_words)
+                        .map(|image| (image.base, image.width, image.height, image.format));
+                    let buffer = crate::hle::rdna_desc::decode_buffer([
+                        title_words[0],
+                        title_words[1],
+                        title_words[2],
+                        title_words[3],
+                    ])
+                    .map(|buffer| {
+                        (
+                            buffer.base,
+                            buffer.stride,
+                            buffer.num_records,
+                            buffer.format,
+                        )
+                    });
+                    let base = image
+                        .map(|image| image.0)
+                        .or_else(|| buffer.map(|buffer| buffer.0));
+                    let located = base
+                        .and_then(resource_containing_gpu)
+                        .map(|(_, offset, gpu, size)| (gpu, offset, size));
+                    let mapped = srv_descriptors()
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .get(&host_words)
+                        .copied();
+                    eprintln!(
+                        "UI-TABLE-PROBE frame={frame} cell={cell} title={title_at:#x} title_words={title_words:08x?} image={image:?} buffer={buffer:?} gpu_resource={located:?} host={host_at:#x} host_words={host_words:08x?} mapped={mapped:?}"
+                    );
+                }
+            }
             let cbv_at = at.saturating_add(32);
             let views = IA_VIEWS
                 .lock()
@@ -26752,6 +27108,9 @@ fn release_superseded_resources() {
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     let SupersededQueue { retired, aging } = &mut *queue;
     for item in age_superseded(retired, aging) {
+        // A live descriptor cell may still name this host resource. Null those
+        // cells before the memory goes away so the GPU cannot read it.
+        null_cells_naming(item.host);
         // SAFETY: the host resource of an unregistered loader-owned wrapper;
         // both submit boundaries that could name it have passed.
         unsafe { host_release(item.host as *mut c_void) };
@@ -28112,6 +28471,9 @@ extern "system" fn resource_release(this: *mut ResourceObject) -> u32 {
             if std::env::var_os("RIPTIDE_RETIRE_RESOURCES").is_some() {
                 retire_host_resource(host);
             } else {
+                // A live descriptor cell may still name this resource: null it
+                // before the host memory goes away.
+                null_cells_naming(host as usize);
                 unsafe { host_release(host) };
                 crate::hle::cpu_profile::note_host_resource_released(host_bytes);
             }
