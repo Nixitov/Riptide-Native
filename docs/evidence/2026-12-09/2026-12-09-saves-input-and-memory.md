@@ -112,6 +112,39 @@ of the `empty` textures (the texture-fill pass, possibly among the 663
 `slot67` compute misses recorded before frame 60). Neither is a small patch;
 both are recorded here for the next session.
 
+## Do not lower the memory floor (machine froze)
+
+Run `floor-a` (commit `3b26e408`, `RIPTIDE_MEMORY_FLOOR_MB=512`) froze the
+whole machine and needed a hard reset. System log: four `nvlddmkm` event 153
+entries (GPU stopped responding, driver reset) at 01:25:04-01:25:13, the
+title's log ends at 01:25:35 (frame 1598, `live_bytes` 10.9 GB at frame 1560
+and rising), Kernel-Power 41 at the forced restart. The hang kill did not fire
+because the driver itself was resetting. Cause between VRAM exhaustion (the
+card has 12 GB) and a hung GPU workload: not yet separated (hypothesis). Keep
+the default 2048 MB floor; the next memory work has to reduce what we
+allocate, not relax the guard.
+
+## Correction to the black-artwork diagnosis
+
+The `console`/`empty` flags above came from a wrong table walk: it took the
+mirror-window count as the SRV count, so constants and neighbouring cells were
+reported as textures (`0x3f800000bf800000` is the floats 1.0/-1.0). With
+`RIPTIDE_PRESENT_OFFSCREEN=1` (run `offs-b`) the offscreen target shows the
+real frame: menu backdrop with button prompts at frame 240, the loading
+letterbox band from 780, black where the artwork belongs. Separately, the
+present plane is only ever cleared in runs since `combo-a`, so without that
+switch nothing reaches the screen; runs `lazy-e` and `pool-a` still wrote the
+plane (intro movie). Both under investigation.
+
+## Address-0 placed views (fix/zero-view-null, 3b26e408)
+
+Records whose view address is 0 name no memory; each created a new committed
+texture that never received content (11,292 per run). They now take the null
+view: `zero_view_null` ~17k per run, run reached frame 1642 instead of 1551.
+Remaining growth after frame 1440 (run `null-a`): 3.6 GB unmapped outside the
+pool, 3.5 GB on-demand textures, 0.8 GB committed outside the pool; 1.2 GB of
+it is title re-placements over a VA whose old host resource is never released.
+
 ## Open
 
 - Loading screens render black artwork: see above for the measured cause.
