@@ -1031,10 +1031,12 @@ mod tail_sync_tests {
     }
 
     #[test]
-    fn a_cell_that_already_holds_the_null_words_is_not_rewritten() {
-        assert!(null_words_match(Some([0u32; 8]), [0u32; 8]));
-        assert!(!null_words_match(Some([1u32; 8]), [0u32; 8]));
-        assert!(!null_words_match(None, [0u32; 8]));
+    fn a_cell_the_mirror_says_is_null_is_not_rewritten() {
+        assert!(tail_null_skip(Some(TailCell::NullCbv), TailCell::NullCbv));
+        assert!(tail_null_skip(Some(TailCell::NullSrv), TailCell::NullSrv));
+        assert!(!tail_null_skip(Some(TailCell::NullSrv), TailCell::NullCbv));
+        assert!(!tail_null_skip(Some(TailCell::Other), TailCell::NullCbv));
+        assert!(!tail_null_skip(None, TailCell::NullCbv));
     }
 }
 
@@ -6806,6 +6808,7 @@ fn sync_tail_binds() {
     if binds.is_empty() {
         return;
     }
+    crate::hle::cpu_profile::note_tail_sync_call();
     let started = Instant::now();
     let mut cells = 0u64;
     let mut pages = HashSet::new();
@@ -6892,19 +6895,28 @@ fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
         return;
     }
     let len = TAIL_PAGE_BYTES.min(logical_end - page) as usize;
+    crate::hle::cpu_profile::note_tail_page_seen();
+    let copy_start = Instant::now();
     if !desc_readable(page as usize, len) {
         return;
     }
     let mut bytes = vec![0u8; len];
     // SAFETY: the title page was checked readable.
     unsafe { std::ptr::copy_nonoverlapping(page as *const u8, bytes.as_mut_ptr(), len) };
+    crate::hle::cpu_profile::note_tail_copy(micros(copy_start.elapsed()));
+    let lock_start = Instant::now();
     let previous = {
         let shadow = tail_page_shadow()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         shadow.get(&page).cloned()
     };
-    if tail_page_unchanged(previous.as_deref(), &bytes) {
+    crate::hle::cpu_profile::note_tail_lock_wait(micros(lock_start.elapsed()));
+    let cmp_start = Instant::now();
+    let unchanged = tail_page_unchanged(previous.as_deref(), &bytes);
+    crate::hle::cpu_profile::note_tail_cmp(micros(cmp_start.elapsed()));
+    if unchanged {
+        crate::hle::cpu_profile::note_tail_page_skipped();
         return;
     }
     let cells = tail_page_cells(len as u64, stride);
@@ -6947,9 +6959,11 @@ fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
                     !cells.contains(&u16::try_from(local).unwrap_or(u16::MAX))
                 })
             });
+        crate::hle::cpu_profile::note_tail_cell_changed();
         write_tail_cell(host_page.saturating_add(cell * stride), words, prefer_cbv);
         translated += 1;
     }
+    let lock_start = Instant::now();
     {
         let mut shadow = tail_page_shadow()
             .lock()
@@ -6959,6 +6973,7 @@ fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
         }
         shadow.insert(page, bytes);
     }
+    crate::hle::cpu_profile::note_tail_lock_wait(micros(lock_start.elapsed()));
     if translated > 0 {
         crate::hle::cpu_profile::note_tail_dirty_page();
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -6973,7 +6988,15 @@ fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
 /// the same kind. The host view create is a write into the shared visible heap,
 /// so it runs under the same critical section as the direct cell writes.
 fn write_tail_cell(host_cell: u64, words: [u32; 8], prefer_cbv: bool) {
-    with_descriptor_write(|| write_tail_cell_locked(host_cell, words, prefer_cbv));
+    let lock_start = Instant::now();
+    with_descriptor_write(|| {
+        crate::hle::cpu_profile::note_tail_lock_wait(micros(lock_start.elapsed()));
+        write_tail_cell_locked(host_cell, words, prefer_cbv);
+    });
+}
+
+fn micros(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
 fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool) {
@@ -6981,62 +7004,98 @@ fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool) {
     if device.is_null() || !desc_readable(host_cell as usize, 32) {
         return;
     }
-    if let Some(buffer) =
-        crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]])
-    {
-        if prefer_cbv {
-            if create_decoded_cbv_view(host_cell, &buffer) {
-                return;
-            }
-        } else if crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format).is_some()
-            && create_decoded_buffer_view(host_cell, &buffer)
-        {
-            crate::hle::cpu_profile::note_tail_srv();
-            return;
-        }
-        write_null_cbv(device, host_cell);
-        return;
-    }
-    if let Some(image) = crate::hle::rdna_desc::decode_image(words) {
-        if crate::hle::rdna_desc::gfx10_format_to_dxgi(image.format).is_some()
-            && create_decoded_image_view(host_cell, &image)
-        {
-            crate::hle::cpu_profile::note_tail_srv();
-            return;
-        }
-        write_null_srv(device, host_cell);
-        return;
-    }
-    if prefer_cbv {
-        write_null_cbv(device, host_cell);
+    let decode_start = Instant::now();
+    let buffer = crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]]);
+    let image = if buffer.is_none() {
+        crate::hle::rdna_desc::decode_image(words)
     } else {
-        write_null_srv(device, host_cell);
+        None
+    };
+    crate::hle::cpu_profile::note_tail_decode(micros(decode_start.elapsed()));
+    let create_start = Instant::now();
+    'create: {
+        if let Some(buffer) = buffer {
+            if prefer_cbv {
+                if create_decoded_cbv_view(host_cell, &buffer) {
+                    note_tail_cell_state(host_cell, TailCell::Other);
+                    break 'create;
+                }
+            } else if crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format).is_some()
+                && create_decoded_buffer_view(host_cell, &buffer)
+            {
+                crate::hle::cpu_profile::note_tail_srv();
+                note_tail_cell_state(host_cell, TailCell::Other);
+                break 'create;
+            }
+            write_null_cbv(device, host_cell);
+            break 'create;
+        }
+        if let Some(image) = image {
+            if crate::hle::rdna_desc::gfx10_format_to_dxgi(image.format).is_some()
+                && create_decoded_image_view(host_cell, &image)
+            {
+                crate::hle::cpu_profile::note_tail_srv();
+                note_tail_cell_state(host_cell, TailCell::Other);
+                break 'create;
+            }
+            write_null_srv(device, host_cell);
+            break 'create;
+        }
+        if prefer_cbv {
+            write_null_cbv(device, host_cell);
+        } else {
+            write_null_srv(device, host_cell);
+        }
     }
+    crate::hle::cpu_profile::note_tail_create(micros(create_start.elapsed()));
 }
 
-/// The host descriptor words a null SRV writes. Cached after the first create:
-/// the description is constant (R8G8B8A8_UNORM 2D), so a cell that already
-/// holds them does not need another host create.
-static NULL_SRV_WORDS: OnceLock<[u32; 8]> = OnceLock::new();
-
-/// The current 32 bytes of a host descriptor cell, when readable.
-fn host_cell_words(dst: u64) -> Option<[u32; 8]> {
-    if !desc_readable(dst as usize, 32) {
-        return None;
-    }
-    // SAFETY: 32 bytes checked readable.
-    Some(unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) })
+/// What the tail path last wrote to a host descriptor cell. The shader-visible
+/// heap is CPU-write-only, so a cell cannot be read back as a mirror; this map
+/// records the decision instead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TailCell {
+    NullCbv,
+    NullSrv,
+    Other,
 }
 
-/// Whether the cell already holds the words a null view would write.
-fn null_words_match(current: Option<[u32; 8]>, null_words: [u32; 8]) -> bool {
-    current == Some(null_words)
+static TAIL_CELLS: OnceLock<Mutex<HashMap<u64, TailCell>>> = OnceLock::new();
+const TAIL_CELL_CAP: usize = 1 << 16;
+
+fn tail_cells() -> &'static Mutex<HashMap<u64, TailCell>> {
+    TAIL_CELLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tail_cell_state(cell: u64) -> Option<TailCell> {
+    tail_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&cell)
+        .copied()
+}
+
+fn note_tail_cell_state(cell: u64, state: TailCell) {
+    let mut cells = tail_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cells.len() >= TAIL_CELL_CAP && !cells.contains_key(&cell) {
+        cells.clear();
+    }
+    cells.insert(cell, state);
+}
+
+/// Whether a null write can be skipped: the mirror says the cell already holds
+/// that null kind.
+fn tail_null_skip(current: Option<TailCell>, want: TailCell) -> bool {
+    current == Some(want)
 }
 
 fn write_null_cbv(device: *mut c_void, dst: u64) {
-    // A null CBV is the all-zero descriptor. A cell the title rewrites to the
-    // same invalid V# every frame stays null; do not pay a host create again.
-    if null_words_match(host_cell_words(dst), [0u32; 8]) {
+    // A cell the title rewrites to an invalid V# every frame decodes to the
+    // same null; the mirror says the host cell already holds it.
+    if tail_null_skip(tail_cell_state(dst), TailCell::NullCbv) {
+        crate::hle::cpu_profile::note_tail_null_skipped();
         return;
     }
     let desc = ConstantBufferViewDesc {
@@ -7049,13 +7108,13 @@ fn write_null_cbv(device: *mut c_void, dst: u64) {
     // VIEW-CREATE-ALLOWED: null descriptor
     // SAFETY: a live device, one CBV description and a host descriptor cell.
     unsafe { create(device, &desc as *const _ as *const c_void, dst) };
+    note_tail_cell_state(dst, TailCell::NullCbv);
     crate::hle::cpu_profile::note_tail_null();
 }
 
 fn write_null_srv(device: *mut c_void, dst: u64) {
-    if let Some(words) = NULL_SRV_WORDS.get()
-        && null_words_match(host_cell_words(dst), *words)
-    {
+    if tail_null_skip(tail_cell_state(dst), TailCell::NullSrv) {
+        crate::hle::cpu_profile::note_tail_null_skipped();
         return;
     }
     let desc = null_srv_desc();
@@ -7072,9 +7131,7 @@ fn write_null_srv(device: *mut c_void, dst: u64) {
             dst,
         )
     };
-    if let Some(words) = host_cell_words(dst) {
-        let _ = NULL_SRV_WORDS.set(words);
-    }
+    note_tail_cell_state(dst, TailCell::NullSrv);
     crate::hle::cpu_profile::note_tail_null();
 }
 
@@ -14178,6 +14235,11 @@ fn queue_device_host(this: *mut QueueObject) -> *mut c_void {
 type HostExecuteCommandLists = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
 
 static SUBMITS: AtomicU64 = AtomicU64::new(0);
+
+/// Host submits so far (the CPU-PROFILE window reports submits per frame).
+pub(crate) fn submits() -> u64 {
+    SUBMITS.load(Ordering::Relaxed)
+}
 
 /// Signs the submit with a private host fence and waits for it. The reference
 /// runs the lists and waits (decision 0007); without the wait the title resets
