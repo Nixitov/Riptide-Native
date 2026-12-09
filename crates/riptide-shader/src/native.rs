@@ -533,8 +533,12 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             slot: e[22],
         };
         let sgprs = match root {
-            RootType::Table => 1,
+            // A table or heap parameter is one 32-bit address.
+            RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => 1,
             RootType::Descriptor => 2,
+            // Root constants occupy their dword count, as the graphics path's
+            // `slot57_sgprs` defines.
+            RootType::Constants => u32::from(e[20]),
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
@@ -2359,6 +2363,51 @@ mod tests {
         assert_eq!(entry(2).0, FSPX_CODE);
         assert_eq!(entry(3).0, FSPX_METADATA);
         assert_eq!(entry(3).1 + metadata.len(), fspx.len());
+    }
+
+    #[test]
+    fn a_root_constants_resource_is_a_real_root_type() {
+        // The capture's failing records: kind 2 (Cbv) bound through root
+        // constants (root type 0), four descriptor dwords. The graphics path's
+        // `slot57_sgprs` already treats 0 as `dwords`; the FSPX path omitted it.
+        let mut packet = [0u8; 0x1c];
+        packet[0x0c..0x0e].copy_from_slice(&8u16.to_le_bytes());
+        packet[0x0e..0x10].copy_from_slice(&8u16.to_le_bytes());
+        packet[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+        packet[0x14..0x18].copy_from_slice(&3u32.to_le_bytes());
+        packet[0x18..0x1c].copy_from_slice(&0x18a_u32.to_le_bytes());
+        let code: Vec<u8> = [0xBF81_0000u32]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let mut metadata = vec![0u8; FSPX_RECORDS + 2 * FSPX_RECORD];
+        let metadata_size = metadata.len() as u32;
+        metadata[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        metadata[4..8].copy_from_slice(&(metadata_size - 0x14).to_le_bytes());
+        metadata[8..12].copy_from_slice(&(code.len() as u32 / 4).to_le_bytes());
+        metadata[20] = 0x40;
+        let record = &mut metadata[FSPX_RECORDS..FSPX_RECORDS + FSPX_RECORD];
+        record[0] = 0x41;
+        record[4] = 2; // resource kind: Cbv
+        record[5] = 0; // root type: Constants
+        record[20] = 4; // descriptor dwords
+        record[22] = 2; // root slot
+        metadata[FSPX_RECORDS + FSPX_RECORD] = 0x43;
+
+        let fspx = fspx_from_packets(&packet, &[0u8; 16], &code, &metadata);
+        let program = fspx_program(&fspx).expect("root constants is a real root type");
+        assert!(
+            program
+                .layout
+                .iter()
+                .any(|p| p.root == RootType::Constants && p.sgprs == 4)
+        );
+        assert!(
+            program
+                .used
+                .iter()
+                .any(|u| u.root == RootType::Constants && u.kind == ResourceType::Cbv)
+        );
     }
 
     #[test]
