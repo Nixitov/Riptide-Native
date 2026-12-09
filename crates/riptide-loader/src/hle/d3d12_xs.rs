@@ -6694,77 +6694,22 @@ fn mirror_table_range_typed(
                     )
                 };
                 let words = console_len.div_ceil(4);
-                if console[..words].iter().any(|&word| word != 0)
-                    && !translate_mirrored_cell(&console[..words], to, record.kind, cell_offset)
-                {
-                    // The title wrote a raw RDNA2 descriptor: decode it and
-                    // build the host view. A cell that is neither kind is a
-                    // null descriptor, never console bytes the GPU misreads.
-                    // Only the CBV/SRV/UAV heap carries these descriptors.
-                    let mut handled = true;
-                    if record.kind == 0 {
-                        handled = false;
-                        // A cell whose root range is not SRV is read as a
-                        // constant buffer: a V# there becomes a host CBV.
-                        let prefer_cbv = srv_cells.is_some_and(|cells| {
+                if console[..words].iter().any(|&word| word != 0) {
+                    // A cell whose root range is not SRV is read as a constant
+                    // buffer: a V# there becomes a host CBV.
+                    let prefer_cbv = record.kind == 0
+                        && srv_cells.is_some_and(|cells| {
                             !cells.contains(&u16::try_from(cell).unwrap_or(u16::MAX))
                         });
-                        let mut cell = [0u32; 8];
-                        for (slot, word) in cell.iter_mut().zip(console.iter().take(8)) {
-                            *slot = *word;
-                        }
-                        if let Some(image) = crate::hle::rdna_desc::decode_image(cell)
-                            .or_else(|| crate::hle::rdna_desc::decode_xbox_image(cell))
-                        {
-                            crate::hle::cpu_profile::note_desc_decode_image();
-                            let located = resource_containing_gpu(image.base)
-                                .map(|(_, offset, gpu, size)| (gpu, offset, size));
-                            log_decoded_descriptor(format_args!(
-                                "kind=image base={:#x} {}x{} fmt={} type={} gpu_resource={located:?}",
-                                image.base,
-                                image.width,
-                                image.height,
-                                image.format,
-                                image.image_type
-                            ));
-                            if image_dxgi(&image).is_some() {
-                                handled = create_decoded_image_view(to, &image);
-                                if !handled {
-                                    crate::hle::cpu_profile::note_desc_decode_no_resource();
-                                }
-                            } else {
-                                crate::hle::cpu_profile::note_desc_decode_reject();
-                            }
-                        } else if let Some(buffer) = crate::hle::rdna_desc::decode_buffer([
-                            cell[0], cell[1], cell[2], cell[3],
-                        ]) {
-                            crate::hle::cpu_profile::note_desc_decode_buffer();
-                            let located = resource_containing_gpu(buffer.base)
-                                .map(|(_, offset, gpu, size)| (gpu, offset, size));
-                            log_decoded_descriptor(format_args!(
-                                "kind=buffer base={:#x} stride={} records={} fmt={} gpu_resource={located:?}",
-                                buffer.base, buffer.stride, buffer.num_records, buffer.format
-                            ));
-                            if prefer_cbv {
-                                handled = create_decoded_cbv_view(to, &buffer);
-                                if !handled {
-                                    crate::hle::cpu_profile::note_desc_decode_no_resource();
-                                }
-                            } else if crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format)
-                                .is_some()
-                            {
-                                handled = create_decoded_buffer_view(to, &buffer);
-                                if !handled {
-                                    crate::hle::cpu_profile::note_desc_decode_no_resource();
-                                }
-                            } else {
-                                crate::hle::cpu_profile::note_desc_decode_reject();
-                            }
-                        } else {
-                            crate::hle::cpu_profile::note_desc_decode_reject();
-                        }
-                    }
-                    if !handled && cell >= declared {
+                    let cell_kind = match record.kind {
+                        0 if prefer_cbv => CellKind::Cbv,
+                        0 => CellKind::Srv,
+                        _ => CellKind::Other,
+                    };
+                    if !translate_mirrored_cell(&console[..words], to, cell_kind, cell_offset)
+                        && record.kind == 0
+                        && cell >= declared
+                    {
                         // SAFETY: the host cell was checked readable for 32
                         // bytes; a widened cell that is not a descriptor must
                         // not keep console bytes the GPU would misread.
@@ -7280,89 +7225,65 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
 /// when the root range is not SRV, a T# an SRV, and a rejected cell a null of
 /// the same kind. The host view create is a write into the shared visible heap,
 /// so it runs under the same critical section as the direct cell writes.
-fn write_tail_cell(host_cell: u64, words: [u32; 8], prefer_cbv: bool, in_table: bool) {
+fn write_tail_cell(
+    host_cell: u64,
+    words: [u32; 8],
+    prefer_cbv: bool,
+    in_table: bool,
+) -> HostCellPlan {
+    let kind = if prefer_cbv {
+        CellKind::Cbv
+    } else {
+        CellKind::Srv
+    };
+    // The plan takes the content-map and SRV-record locks (rank 50), above
+    // DESC_WRITE_LOCK's rank, so it runs before the lock.
+    let decode_start = Instant::now();
+    let plan = translate_console_cell(&words, kind);
+    crate::hle::cpu_profile::note_tail_decode(micros(decode_start.elapsed()));
     // Commit and check the cell before taking DESC_WRITE_LOCK: the commit may
     // take the title-map read guard, and the lock order is title-map (10)
     // before DESC (20). Nothing under DESC may queue behind a title-map writer.
     if !desc_readable(host_cell as usize, 32) {
-        return;
+        return plan;
     }
     let lock_start = Instant::now();
     with_descriptor_write(|| {
         crate::hle::cpu_profile::note_tail_lock_wait(micros(lock_start.elapsed()));
-        write_tail_cell_locked(host_cell, words, prefer_cbv, in_table);
+        write_tail_cell_locked(host_cell, plan, kind, in_table);
     });
+    plan
 }
 
 fn micros(elapsed: std::time::Duration) -> u64 {
     u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
-fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool, in_table: bool) {
+fn write_tail_cell_locked(host_cell: u64, plan: HostCellPlan, kind: CellKind, in_table: bool) {
     let device = desc_host_device() as *mut c_void;
     // `write_tail_cell` committed and checked the cell before the lock; the
     // locked section must not take the title-map guard.
     if device.is_null() || !desc_host_readable(host_cell as usize, 32) {
         return;
     }
-    let decode_start = Instant::now();
-    let buffer = crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]]);
-    let image = if buffer.is_none() {
-        crate::hle::rdna_desc::decode_image(words)
-            .or_else(|| crate::hle::rdna_desc::decode_xbox_image(words))
-    } else {
-        None
-    };
-    crate::hle::cpu_profile::note_tail_decode(micros(decode_start.elapsed()));
+    let create_start = Instant::now();
+    let wrote = apply_console_plan(host_cell, plan, kind);
+    crate::hle::cpu_profile::note_tail_create(micros(create_start.elapsed()));
     // A changed cell outside every recorded table that is not a descriptor is
     // neighbour data on the page, not a table entry: leave the host cell alone
     // (the startup fill or the last real view) and skip the null write.
-    if buffer.is_none() && image.is_none() && !in_table {
+    if wrote {
+        crate::hle::cpu_profile::note_tail_srv();
+        note_tail_cell_state(host_cell, TailCell::Other);
         return;
     }
-    let create_start = Instant::now();
-    'create: {
-        if let Some(buffer) = buffer {
-            if prefer_cbv {
-                if create_decoded_cbv_view(host_cell, &buffer) {
-                    note_tail_cell_state(host_cell, TailCell::Other);
-                    break 'create;
-                }
-            } else if crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format).is_some()
-                && create_decoded_buffer_view(host_cell, &buffer)
-            {
-                crate::hle::cpu_profile::note_tail_srv();
-                note_tail_cell_state(host_cell, TailCell::Other);
-                break 'create;
-            }
-            if !in_table {
-                break 'create;
-            }
-            write_null_cbv(device, host_cell);
-            break 'create;
-        }
-        if let Some(image) = image {
-            if image_dxgi(&image).is_some() && create_decoded_image_view(host_cell, &image) {
-                crate::hle::cpu_profile::note_tail_srv();
-                note_tail_cell_state(host_cell, TailCell::Other);
-                break 'create;
-            }
-            if !in_table {
-                break 'create;
-            }
-            write_null_srv(device, host_cell);
-            break 'create;
-        }
-        if !in_table {
-            break 'create;
-        }
-        if prefer_cbv {
-            write_null_cbv(device, host_cell);
-        } else {
-            write_null_srv(device, host_cell);
-        }
+    if !in_table {
+        return;
     }
-    crate::hle::cpu_profile::note_tail_create(micros(create_start.elapsed()));
+    match kind {
+        CellKind::Cbv => write_null_cbv(device, host_cell),
+        CellKind::Srv | CellKind::Other => write_null_srv(device, host_cell),
+    }
 }
 
 /// What the tail path last wrote to a host descriptor cell. The shader-visible
@@ -9202,15 +9123,19 @@ fn with_descriptor_write<T>(work: impl FnOnce() -> T) -> T {
 }
 
 /// Write one host descriptor cell. The host heap is CPU-visible, so the bytes
-/// are the descriptor.
+/// are the descriptor. Test-only: every production path holds the lock already.
+#[cfg(test)]
 fn write_host_cell(dst: u64, entry: HostDescriptor) {
     if !desc_readable(dst as usize, 32) {
         return;
     }
-    with_descriptor_write(|| {
-        // SAFETY: the destination cell was checked readable for 32 bytes.
-        unsafe { std::ptr::write_unaligned(dst as *mut [u32; 8], entry.words) };
-    });
+    with_descriptor_write(|| write_host_cell_locked(dst, entry));
+}
+
+/// The locked half of `write_host_cell`; the caller holds `DESC_WRITE_LOCK`.
+fn write_host_cell_locked(dst: u64, entry: HostDescriptor) {
+    // SAFETY: the destination cell was checked readable for 32 bytes.
+    unsafe { std::ptr::write_unaligned(dst as *mut [u32; 8], entry.words) };
     let resource_host = srv_descriptors()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -9278,29 +9203,108 @@ fn srv_desc_for_resource(desc: &ResourceDesc) -> Option<ShaderResourceViewDesc> 
     })
 }
 
-/// Build the host SRV for a console cell from the title's own SRV record: the
-/// record holds the live host resource and its description, so no descriptor
-/// decode is needed. True when the view was created.
-fn translate_from_srv_record(console: &[u32], dst: u64, kind: u32) -> bool {
-    // Only the CBV/SRV/UAV heap carries an SRV; RTV/DSV heaps never do.
-    if kind != 0 {
-        return false;
+/// What a console descriptor cell names, before the host write.
+#[derive(Clone, Copy, Debug)]
+enum HostCellPlan {
+    /// The content map holds the host descriptor bytes.
+    Copy(HostDescriptor),
+    /// The title's own SRV create registered these bytes and the resource.
+    SrvRecord(SrvRecord),
+    /// A GFX10 image descriptor (T#).
+    Image(crate::hle::rdna_desc::ImageDesc),
+    /// An Xbox image descriptor (T#).
+    XboxImage(crate::hle::rdna_desc::ImageDesc),
+    /// A buffer descriptor (V#).
+    Buffer(crate::hle::rdna_desc::BufferDesc),
+    /// Nothing matched.
+    Null,
+}
+
+impl HostCellPlan {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Copy(_) => "copy",
+            Self::SrvRecord(_) => "srv-record",
+            Self::Image(_) => "image",
+            Self::XboxImage(_) => "xbox-image",
+            Self::Buffer(_) => "buffer",
+            Self::Null => "null",
+        }
     }
+}
+
+/// How the shader reads the cell: a constant buffer, a shader resource, or a
+/// heap whose cells are not translated (RTV/DSV/sampler).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellKind {
+    Cbv,
+    Srv,
+    Other,
+}
+
+impl CellKind {
+    fn heap_kind(self) -> Option<u32> {
+        match self {
+            Self::Cbv | Self::Srv => Some(0),
+            Self::Other => None,
+        }
+    }
+}
+
+/// The one translation order every descriptor path uses: the content map, the
+/// title's own SRV record, the GFX10 image, the Xbox image, the buffer, then
+/// null. `kind_hint` only decides how a V# is used and which null is written;
+/// a creation-time SRV record or an image descriptor wins over it.
+fn translate_console_cell(console: &[u32], kind_hint: CellKind) -> HostCellPlan {
     let mut words = [0u32; 8];
     for (slot, word) in words.iter_mut().zip(console.iter().take(8)) {
         *slot = *word;
     }
     if words.iter().all(|&word| word == 0) {
-        return false;
+        return HostCellPlan::Null;
+    }
+    if kind_hint == CellKind::Other {
+        return HostCellPlan::Null;
+    }
+    let first = descriptor_key(console);
+    let prefix = descriptor_key(&console[..console.len().min(8)]);
+    let entry = translated_cell(first).or_else(|| {
+        if prefix == first {
+            None
+        } else {
+            translated_cell(prefix)
+        }
+    });
+    if let Some(entry) = entry
+        && kind_hint.heap_kind().is_some_and(|heap| entry.kind == heap)
+    {
+        return HostCellPlan::Copy(entry);
     }
     let record = srv_descriptors()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&words)
         .copied();
-    let Some(record) = record else {
-        return false;
-    };
+    if let Some(record) = record {
+        return HostCellPlan::SrvRecord(record);
+    }
+    if let Some(image) = crate::hle::rdna_desc::decode_image(words) {
+        return HostCellPlan::Image(image);
+    }
+    if let Some(image) = crate::hle::rdna_desc::decode_xbox_image(words) {
+        return HostCellPlan::XboxImage(image);
+    }
+    if let Some(buffer) =
+        crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]])
+    {
+        return HostCellPlan::Buffer(buffer);
+    }
+    HostCellPlan::Null
+}
+
+/// Build the host SRV for an SRV record at `dst`; the caller holds
+/// `DESC_WRITE_LOCK`. True when the view was created.
+fn create_srv_record_view(dst: u64, record: &SrvRecord) -> bool {
     let Some(resource) = resource_pointer_by_host(record.host) else {
         return false;
     };
@@ -9325,75 +9329,131 @@ fn translate_from_srv_record(console: &[u32], dst: u64, kind: u32) -> bool {
         return false;
     }
     register_decoded_cell(dst, resource);
-    crate::hle::cpu_profile::note_desc_srv_record_hit();
     true
 }
 
-/// Translate one mirrored table cell. True when a creation-time host
-/// descriptor replaced the verbatim console bytes; false keeps them and counts
-/// the miss.
-fn translate_mirrored_cell(console: &[u32], dst: u64, kind: u32, offset: u64) -> bool {
-    let first = descriptor_key(console);
-    let prefix = descriptor_key(&console[..console.len().min(8)]);
-    let entry = translated_cell(first).or_else(|| {
-        if prefix == first {
-            None
-        } else {
-            translated_cell(prefix)
-        }
-    });
-    let Some(entry) = entry else {
-        // The content map keys the record the view API received. The title's
-        // own SRV create also registered the console bytes, keyed by the host
-        // cell they produced: when the content map misses, that record still
-        // names the resource and can build the host view.
-        if translate_from_srv_record(console, dst, kind) {
-            return true;
-        }
-        crate::hle::cpu_profile::note_desc_translate_miss();
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        if LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
-            let mut words = [0u32; 8];
-            for (slot, word) in words.iter_mut().zip(console.iter().take(8)) {
-                *slot = *word;
-            }
-            eprintln!("DESC-TRANSLATE-MISS offset={offset:#x} words={words:08x?}");
-        }
+/// Copy a recorded host descriptor into `dst`; the caller holds
+/// `DESC_WRITE_LOCK`.
+fn copy_host_descriptor(dst: u64, entry: HostDescriptor, kind: CellKind) -> bool {
+    if !desc_readable(dst as usize, 32) {
         return false;
-    };
-    // The canonical cell lives in the title's heap, which is shader-visible and
-    // therefore not a legal copy source. Write the recorded descriptor into a
-    // one-cell CPU-only heap and copy from there; the copy also marks the
-    // destination initialized for the debug layer.
-    if entry.device != 0 && entry.kind == kind {
+    }
+    let heap = kind.heap_kind().unwrap_or(entry.kind);
+    if entry.device != 0 && entry.kind == heap {
         let device = entry.device as *mut c_void;
-        if let Some(staging) = canonical_staging_cell(device, kind) {
-            with_descriptor_write(|| {
-                // SAFETY: the staging cell is one 32-byte descriptor, CPU-writable.
-                unsafe { std::ptr::write_unaligned(staging as *mut [u32; 8], entry.words) };
-                let copy = unsafe {
-                    host_method::<HostCopyDescriptorsSimple>(
-                        device,
-                        pc::device::COPY_DESCRIPTORS_SIMPLE,
-                    )
-                };
-                // SAFETY: a live device, one descriptor, and a non-shader-visible
-                // source heap of the same kind.
-                unsafe { copy(device, 1, dst, staging, kind) };
-            });
-            crate::hle::cpu_profile::note_desc_translate_hit();
+        if let Some(staging) = canonical_staging_cell(device, heap) {
+            // SAFETY: the staging cell is one 32-byte descriptor, CPU-writable,
+            // and `dst` is a committed shader-visible cell of the same kind.
+            unsafe {
+                std::ptr::write_unaligned(staging as *mut [u32; 8], entry.words);
+                let copy = host_method::<HostCopyDescriptorsSimple>(
+                    device,
+                    pc::device::COPY_DESCRIPTORS_SIMPLE,
+                );
+                copy(device, 1, dst, staging, heap);
+            }
             return true;
         }
     }
-    write_host_cell(dst, entry);
-    crate::hle::cpu_profile::note_desc_translate_hit();
+    write_host_cell_locked(dst, entry);
     true
+}
+
+/// Write a plan at `dst`; the caller holds `DESC_WRITE_LOCK`. True when a
+/// non-null view was written.
+fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
+    match plan {
+        HostCellPlan::Copy(entry) => copy_host_descriptor(dst, entry, kind),
+        HostCellPlan::SrvRecord(record) => create_srv_record_view(dst, &record),
+        HostCellPlan::Image(image) | HostCellPlan::XboxImage(image) => {
+            create_decoded_image_view(dst, &image)
+        }
+        HostCellPlan::Buffer(buffer) => match kind {
+            CellKind::Cbv => create_decoded_cbv_view(dst, &buffer),
+            CellKind::Srv => create_decoded_buffer_view(dst, &buffer),
+            CellKind::Other => false,
+        },
+        HostCellPlan::Null => false,
+    }
+}
+
+fn log_translate_miss(console: &[u32], offset: u64) {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+        let mut words = [0u32; 8];
+        for (slot, word) in words.iter_mut().zip(console.iter().take(8)) {
+            *slot = *word;
+        }
+        eprintln!("DESC-TRANSLATE-MISS offset={offset:#x} words={words:08x?}");
+    }
+}
+
+/// Translate one mirrored table cell through the shared plan. True when a
+/// non-null host view replaced the verbatim console bytes.
+fn translate_mirrored_cell(console: &[u32], dst: u64, kind: CellKind, offset: u64) -> bool {
+    let plan = translate_console_cell(console, kind);
+    match plan {
+        HostCellPlan::Copy(_) => {
+            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            if wrote {
+                crate::hle::cpu_profile::note_desc_translate_hit();
+            } else {
+                crate::hle::cpu_profile::note_desc_translate_miss();
+                log_translate_miss(console, offset);
+            }
+            wrote
+        }
+        HostCellPlan::SrvRecord(record) => {
+            let wrote = with_descriptor_write(|| create_srv_record_view(dst, &record));
+            if wrote {
+                crate::hle::cpu_profile::note_desc_srv_record_hit();
+            } else {
+                crate::hle::cpu_profile::note_desc_translate_miss();
+                log_translate_miss(console, offset);
+            }
+            wrote
+        }
+        HostCellPlan::Image(image) | HostCellPlan::XboxImage(image) => {
+            crate::hle::cpu_profile::note_desc_decode_image();
+            let located = resource_containing_gpu(image.base)
+                .map(|(_, offset, gpu, size)| (gpu, offset, size));
+            log_decoded_descriptor(format_args!(
+                "kind=image base={:#x} {}x{} fmt={} type={} gpu_resource={located:?}",
+                image.base, image.width, image.height, image.format, image.image_type
+            ));
+            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            if !wrote {
+                crate::hle::cpu_profile::note_desc_decode_no_resource();
+            }
+            wrote
+        }
+        HostCellPlan::Buffer(buffer) => {
+            crate::hle::cpu_profile::note_desc_decode_buffer();
+            let located = resource_containing_gpu(buffer.base)
+                .map(|(_, offset, gpu, size)| (gpu, offset, size));
+            log_decoded_descriptor(format_args!(
+                "kind=buffer base={:#x} stride={} records={} fmt={} gpu_resource={located:?}",
+                buffer.base, buffer.stride, buffer.num_records, buffer.format
+            ));
+            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            if !wrote {
+                crate::hle::cpu_profile::note_desc_decode_no_resource();
+            }
+            wrote
+        }
+        HostCellPlan::Null => {
+            crate::hle::cpu_profile::note_desc_translate_miss();
+            crate::hle::cpu_profile::note_desc_decode_reject();
+            log_translate_miss(console, offset);
+            false
+        }
+    }
 }
 
 #[cfg(test)]
 mod desc_translate_tests {
     use super::{
-        ResourceDesc, descriptor_key, note_console_descriptor, srv_desc_for_resource,
+        CellKind, ResourceDesc, descriptor_key, note_console_descriptor, srv_desc_for_resource,
         translate_mirrored_cell, translated_cell, write_host_cell,
     };
     use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -9437,7 +9497,7 @@ mod desc_translate_tests {
         assert!(translate_mirrored_cell(
             &console,
             dst.as_mut_ptr() as u64,
-            0,
+            CellKind::Srv,
             0
         ));
         write_host_cell(dst.as_mut_ptr() as u64, entry);
@@ -9471,6 +9531,61 @@ mod desc_translate_tests {
         note_console_descriptor(descriptor_key(&console), canonical.as_ptr() as u64, 0, 0);
         let entry = translated_cell(descriptor_key(&console[..8])).expect("the 32-byte cell key");
         assert_eq!(entry.words, canonical);
+    }
+
+    #[test]
+    fn the_tail_path_translates_the_composite_cell_from_its_srv_record_or_the_xbox_decode() {
+        let _guard = setup();
+        // The composite's cell 1, exactly as screen-a's COMPOSITE-PROBE prints.
+        let words = [
+            0xf6a0_0000u32,
+            0x0000_0002,
+            0x0007_0020,
+            0x3008_0b1a,
+            0x1542_0eff,
+            0x0000_086f,
+            0x0300_0000,
+            0,
+        ];
+        let mut dst = [0x5au32; 8];
+        // Without the record the tail must still reach the Xbox decode.
+        let plan = super::write_tail_cell(dst.as_mut_ptr() as u64, words, true, true);
+        match plan {
+            super::HostCellPlan::XboxImage(image) => {
+                assert_eq!(image.base, 0x2_f6a0_0000);
+                assert_eq!(image.width, 3840);
+                assert_eq!(image.height, 2160);
+                assert_eq!(image.dxgi, Some(28));
+            }
+            other => panic!("expected an Xbox image plan, got {other:?}"),
+        }
+        // With the title's own SRV record the record wins, even under a CBV
+        // hint: the create is the ground truth, not the root range.
+        super::srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                words,
+                super::SrvRecord {
+                    host: 0x1000,
+                    title: 0xd5cd_7000,
+                    desc: ResourceDesc {
+                        dimension: 3,
+                        width: 3840,
+                        height: 2160,
+                        depth_or_array_size: 1,
+                        mip_levels: 1,
+                        format: 28,
+                        sample_count: 1,
+                        ..ResourceDesc::default()
+                    },
+                },
+            );
+        let plan = super::write_tail_cell(dst.as_mut_ptr() as u64, words, true, true);
+        match plan {
+            super::HostCellPlan::SrvRecord(record) => assert_eq!(record.host, 0x1000),
+            other => panic!("expected an SRV-record plan, got {other:?}"),
+        }
     }
 
     #[test]
@@ -9509,7 +9624,7 @@ mod desc_translate_tests {
         assert!(!translate_mirrored_cell(
             &console,
             dst.as_mut_ptr() as u64,
-            0,
+            CellKind::Srv,
             0x100
         ));
         let after =
@@ -22674,14 +22789,13 @@ fn maybe_composite_probe(
                 )
             };
         }
-        let recorded = translated_cell(descriptor_key(&words));
-        let known = recorded.is_some_and(|entry| host_cell_known(entry.words));
-        let image = crate::hle::rdna_desc::decode_image(words);
-        let buffer = if image.is_none() {
-            crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]])
-        } else {
-            None
+        // Report exactly what the real paths would do, not a separate decode.
+        let plan = translate_console_cell(&words, CellKind::Srv);
+        let recorded = match plan {
+            HostCellPlan::Copy(entry) => Some(entry.words),
+            _ => None,
         };
+        let known = recorded.is_some_and(host_cell_known);
         let located = |base: u64| {
             resource_containing_gpu(base).map(|(host, offset, gpu, size)| {
                 let title = resource_by_host(host as usize)
@@ -22692,8 +22806,18 @@ fn maybe_composite_probe(
                 )
             })
         };
-        let decoded = match (image, buffer) {
-            (Some(image), _) => format!(
+        let decoded = match plan {
+            HostCellPlan::Copy(entry) => format!("copy host={:08x?}", entry.words),
+            HostCellPlan::SrvRecord(record) => format!(
+                "srv-record host={:#x} title={:#x} desc={}x{} fmt={} dim={}",
+                record.host,
+                record.title,
+                record.desc.width,
+                record.desc.height,
+                record.desc.format,
+                record.desc.dimension
+            ),
+            HostCellPlan::Image(image) => format!(
                 "T# base={:#x} {}x{} fmt={} type={} {}",
                 image.base,
                 image.width,
@@ -22702,7 +22826,16 @@ fn maybe_composite_probe(
                 image.image_type,
                 located(image.base).unwrap_or_else(|| "unresolved".to_owned())
             ),
-            (None, Some(buffer)) => format!(
+            HostCellPlan::XboxImage(image) => format!(
+                "xbox-T# base={:#x} {}x{} dxgi={:?} type={} {}",
+                image.base,
+                image.width,
+                image.height,
+                image.dxgi,
+                image.image_type,
+                located(image.base).unwrap_or_else(|| "unresolved".to_owned())
+            ),
+            HostCellPlan::Buffer(buffer) => format!(
                 "V# base={:#x} stride={} records={} fmt={} {}",
                 buffer.base,
                 buffer.stride,
@@ -22710,12 +22843,13 @@ fn maybe_composite_probe(
                 buffer.format,
                 located(buffer.base).unwrap_or_else(|| "unresolved".to_owned())
             ),
-            (None, None) => "none".to_owned(),
+            HostCellPlan::Null => "none".to_owned(),
         };
         eprintln!(
-            "COMPOSITE-PROBE n={index} cell={cell} title_at={title_at:#x} readable={readable} title_words={words:08x?} record={} known={known} {decoded}",
+            "COMPOSITE-PROBE n={index} cell={cell} title_at={title_at:#x} readable={readable} title_words={words:08x?} plan={} record={} known={known} {decoded}",
+            plan.label(),
             recorded
-                .map(|entry| format!("{:08x?}", entry.words))
+                .map(|words| format!("{words:08x?}"))
                 .unwrap_or_else(|| "none".to_owned())
         );
     }
@@ -23304,6 +23438,7 @@ fn maybe_draw_check(
                         host_words =
                             unsafe { std::ptr::read_unaligned(host_at as *const [u32; 8]) };
                     }
+                    let plan = translate_console_cell(&title_words, CellKind::Srv);
                     let image = crate::hle::rdna_desc::decode_image(title_words)
                         .map(|image| (image.base, image.width, image.height, image.format));
                     let buffer = crate::hle::rdna_desc::decode_buffer([
@@ -23332,7 +23467,8 @@ fn maybe_draw_check(
                         .get(&host_words)
                         .copied();
                     eprintln!(
-                        "UI-TABLE-PROBE frame={frame} cell={cell} title={title_at:#x} title_words={title_words:08x?} image={image:?} buffer={buffer:?} gpu_resource={located:?} host={host_at:#x} host_words={host_words:08x?} mapped={mapped:?}"
+                        "UI-TABLE-PROBE frame={frame} cell={cell} title={title_at:#x} title_words={title_words:08x?} plan={} image={image:?} buffer={buffer:?} gpu_resource={located:?} host={host_at:#x} host_words={host_words:08x?} mapped={mapped:?}",
+                        plan.label()
                     );
                 }
             }
