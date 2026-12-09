@@ -6829,7 +6829,7 @@ fn sync_tail_binds() {
             if desc_readable(at as usize, 32) {
                 // SAFETY: the host cell was checked readable; a zero cell is
                 // the null descriptor.
-                unsafe { std::ptr::write_bytes(at as *mut u8, 0, 32) };
+                with_descriptor_write(|| unsafe { std::ptr::write_bytes(at as *mut u8, 0, 32) });
             }
         }
     }
@@ -6945,8 +6945,13 @@ fn sync_tail_page(record: HeapRecord, offset: u64, srv_cells: Option<&[u16]>) {
 
 /// Translate one title-written tail cell into the host cell: a V# is a CBV
 /// when the root range is not SRV, a T# an SRV, and a rejected cell a null of
-/// the same kind.
+/// the same kind. The host view create is a write into the shared visible heap,
+/// so it runs under the same critical section as the direct cell writes.
 fn write_tail_cell(host_cell: u64, words: [u32; 8], prefer_cbv: bool) {
+    with_descriptor_write(|| write_tail_cell_locked(host_cell, words, prefer_cbv));
+}
+
+fn write_tail_cell_locked(host_cell: u64, words: [u32; 8], prefer_cbv: bool) {
     let device = desc_host_device() as *mut c_void;
     if device.is_null() || !desc_readable(host_cell as usize, 32) {
         return;
@@ -7732,7 +7737,7 @@ fn null_cells_naming(host: usize) -> u64 {
             continue;
         };
         // SAFETY: the same 32-byte cell, now the null descriptor.
-        unsafe { std::ptr::write_unaligned(cell as *mut [u32; 8], null) };
+        with_descriptor_write(|| unsafe { std::ptr::write_unaligned(cell as *mut [u32; 8], null) });
         nulled += 1;
     }
     if nulled > 0 {
@@ -8226,6 +8231,18 @@ fn resource_width_cache() -> &'static Mutex<HashMap<usize, u64>> {
     RESOURCE_WIDTH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Forget a released host resource's cached width. Its pointer can be reused by
+/// a different resource; a stale width would let an over-range view through.
+fn invalidate_resource_width(resource: *mut c_void) {
+    if resource.is_null() {
+        return;
+    }
+    resource_width_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&(resource as usize));
+}
+
 /// The real `D3D12_RESOURCE_DESC.Width` of a host resource (cached by pointer).
 fn host_resource_width(resource: *mut c_void) -> Option<u64> {
     if resource.is_null() {
@@ -8537,14 +8554,30 @@ fn translated_cell(key: DescKey) -> Option<HostDescriptor> {
         .copied()
 }
 
+/// Serialize every CPU write into the shader-visible descriptor heap. The
+/// canonical staging cell is one shared 32-byte buffer, and a write followed by
+/// a copy must not interleave with another thread's: the copy would carry the
+/// other thread's descriptor. The title's own writes cannot take this lock; it
+/// serializes ours, and the host's copy API is the only source we use.
+static DESC_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn with_descriptor_write<T>(work: impl FnOnce() -> T) -> T {
+    let _guard = DESC_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    work()
+}
+
 /// Write one host descriptor cell. The host heap is CPU-visible, so the bytes
 /// are the descriptor.
 fn write_host_cell(dst: u64, entry: HostDescriptor) {
     if !desc_readable(dst as usize, 32) {
         return;
     }
-    // SAFETY: the destination cell was checked readable for 32 bytes.
-    unsafe { std::ptr::write_unaligned(dst as *mut [u32; 8], entry.words) };
+    with_descriptor_write(|| {
+        // SAFETY: the destination cell was checked readable for 32 bytes.
+        unsafe { std::ptr::write_unaligned(dst as *mut [u32; 8], entry.words) };
+    });
     let resource_host = srv_descriptors()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -8587,17 +8620,19 @@ fn translate_mirrored_cell(console: &[u32], dst: u64, kind: u32, offset: u64) ->
     if entry.device != 0 && entry.kind == kind {
         let device = entry.device as *mut c_void;
         if let Some(staging) = canonical_staging_cell(device, kind) {
-            // SAFETY: the staging cell is one 32-byte descriptor, CPU-writable.
-            unsafe { std::ptr::write_unaligned(staging as *mut [u32; 8], entry.words) };
-            let copy = unsafe {
-                host_method::<HostCopyDescriptorsSimple>(
-                    device,
-                    pc::device::COPY_DESCRIPTORS_SIMPLE,
-                )
-            };
-            // SAFETY: a live device, one descriptor, and a non-shader-visible
-            // source heap of the same kind.
-            unsafe { copy(device, 1, dst, staging, kind) };
+            with_descriptor_write(|| {
+                // SAFETY: the staging cell is one 32-byte descriptor, CPU-writable.
+                unsafe { std::ptr::write_unaligned(staging as *mut [u32; 8], entry.words) };
+                let copy = unsafe {
+                    host_method::<HostCopyDescriptorsSimple>(
+                        device,
+                        pc::device::COPY_DESCRIPTORS_SIMPLE,
+                    )
+                };
+                // SAFETY: a live device, one descriptor, and a non-shader-visible
+                // source heap of the same kind.
+                unsafe { copy(device, 1, dst, staging, kind) };
+            });
             crate::hle::cpu_profile::note_desc_translate_hit();
             return true;
         }
@@ -10910,6 +10945,10 @@ impl ConstantUploadBook {
 
 static CONSTANT_UPLOADS: OnceLock<Mutex<ConstantUploadBook>> = OnceLock::new();
 
+/// Serializes `refresh_constant_upload`: a decoded-CBV create on one thread and
+/// the submit pass on another must not write the same upload buffer at once.
+static CONSTANT_REFRESH: Mutex<()> = Mutex::new(());
+
 fn constant_uploads() -> &'static Mutex<ConstantUploadBook> {
     CONSTANT_UPLOADS.get_or_init(|| Mutex::new(ConstantUploadBook::default()))
 }
@@ -11190,6 +11229,9 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
         {
             drop(book);
             let _title_map = crate::hle::title_map::title_map().read();
+            let _refresh = CONSTANT_REFRESH
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let mut regions = RegionAnswers::default();
             return refresh_constant_upload(&upload, &mut regions).then_some(upload.gpu);
         }
@@ -11285,11 +11327,16 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
         gpu,
     };
     let mut regions = RegionAnswers::default();
-    let _title_map = crate::hle::title_map::title_map().read();
-    if !refresh_constant_upload(&upload, &mut regions) {
-        // SAFETY: the resource we just created and mapped.
-        unsafe { host_release(resource) };
-        return None;
+    {
+        let _title_map = crate::hle::title_map::title_map().read();
+        let _refresh = CONSTANT_REFRESH
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !refresh_constant_upload(&upload, &mut regions) {
+            // SAFETY: the resource we just created and mapped.
+            unsafe { host_release(resource) };
+            return None;
+        }
     }
     constant_uploads()
         .lock()
@@ -11328,6 +11375,9 @@ fn refresh_constant_uploads() {
     // decommit on another thread must wait for the pass to end: RegionAnswers
     // is only sound while no title page changes under it.
     let _title_map = crate::hle::title_map::title_map().read();
+    let _refresh = CONSTANT_REFRESH
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let mut book = constant_uploads()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -43071,5 +43121,62 @@ mod removal_trace_tests {
         assert!(removal_stack_requested("D3D12 CORRUPTION: bad", true));
         assert!(!removal_stack_requested("ordinary message", true));
         assert!(!removal_stack_requested("ordinary message", false));
+    }
+}
+
+#[cfg(test)]
+mod descriptor_race_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The one-cell canonical staging buffer is shared; without a critical
+    /// section two threads write it and copy from it interleaved. A non-atomic
+    /// read-yield-store makes the interleaving visible: a serialized helper
+    /// returns every value exactly once.
+    #[test]
+    fn concurrent_descriptor_writes_are_serialized() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        const THREADS: u64 = 8;
+        const PER_THREAD: u64 = 500;
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let mut seen = Vec::with_capacity(PER_THREAD as usize);
+                    for _ in 0..PER_THREAD {
+                        seen.push(with_descriptor_write(|| {
+                            let value = COUNTER.load(Ordering::Relaxed);
+                            std::thread::yield_now();
+                            COUNTER.store(value + 1, Ordering::Relaxed);
+                            value
+                        }));
+                    }
+                    seen
+                })
+            })
+            .collect();
+        let mut values: Vec<u64> = handles
+            .into_iter()
+            .flat_map(|thread| thread.join().expect("writer thread"))
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, (0..THREADS * PER_THREAD).collect::<Vec<u64>>());
+    }
+
+    /// A released host resource's pointer can be reused by a new resource; the
+    /// width cache must not answer for the new one with the old width.
+    #[test]
+    fn releasing_a_host_resource_forgets_its_cached_width() {
+        let pointer = 0x1234_5678usize as *mut c_void;
+        resource_width_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(pointer as usize, 64);
+        invalidate_resource_width(pointer);
+        assert!(
+            !resource_width_cache()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(&(pointer as usize))
+        );
     }
 }

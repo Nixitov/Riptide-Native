@@ -321,6 +321,9 @@ pub(super) unsafe fn host_release(object: *mut c_void) {
     if object.is_null() {
         return;
     }
+    // A released resource's pointer can be reused by a new resource; its cached
+    // GetDesc width must not answer for the new one.
+    super::invalidate_resource_width(object);
     if std::env::var_os("RIPTIDE_LEAK_HOST_OBJECTS").is_some() {
         // Diagnostic: never free a host object, so a use-after-free on the GPU
         // or in the descriptor writes cannot happen. A run that still removes
