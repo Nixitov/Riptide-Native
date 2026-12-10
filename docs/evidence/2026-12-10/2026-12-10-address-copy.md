@@ -367,3 +367,15 @@ So the measured 0.38-0.57 GB live and 0.38-0.68 GB VRAM saving is almost all
 lazy backing, not release: the release itself frees ~12 MB. The 1.05 GB marked
 for retirement is still live. The next lever for the streaming phase is making
 those views rebuildable (or the retirement independent of them), not more runs.
+
+### Nulling unrebuilt views is unsafe (3934f4a1, reverted in 4f2e205d)
+
+WARP B, 1500, debug off: device removed at frame 3, presents 2,
+DXGI_ERROR_DEVICE_REMOVED from submit, right after 10 releases and 4
+etire-view-nulled groups. RETIRED-VIEW-BOUND=0 (no new bind) and
+RELEASE-VIOLATION=0, so the reader was a command list recorded before the
+elease: it reads the descriptor heap at execution and finds the zeroed RTV.
+Nulling must wait until no list that may bind the handle can run, i.e. per-view
+last-use tracking (record the handle against the list at bind, null after that
+list is submitted and its fence completes). Hold policy restored; 855 tests.
+
