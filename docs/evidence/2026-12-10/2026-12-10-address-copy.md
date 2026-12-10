@@ -92,3 +92,45 @@ the opposite: the copy belongs to the console range, and a re-placement finds
 the same host resource (`shadow.rs:3421-3434`, `lookup:4495`; note §2). Next
 slice is takeover at the same VA (`reusable_existing`, note §5.4/A), not
 retirement. Address copy stays default off.
+
+## 2026-12-10 (third pass): retire = redirect, free after the fence
+
+Per the review: LARP's cells hold records and the host view is made from the
+record at bind time (`descriptor.rs:185-206`), so a dead copy is never reachable
+from a cell. Ours wrote host bytes into cells, so retirement waited for cells to
+stop naming the host; b3 showed that never happens (404 480 retries, 1.28 GB
+held). Implemented (`f14e505f`, `b389b713`, `a7a0ca50`, `6b0c6920`):
+
+- `note_retired_words` records every cell that names the host and its console
+  home; `redirect_retired_words` moves those bytes to the newest resource at the
+  same address (VA in dwords 0/1, offset kept) at mirror and translate time;
+  only a range with no live backing stays null. Words are marked retired at
+  *retirement*, not release, and the mirror generation is bumped so an
+  unchanged title table is re-mirrored.
+- CPU views are rebuilt on the newest backing at release from the description
+  each RTV/DSV handle was created with (`view_descs`, `depth_resources`).
+- Release runs at present, after the frame's fence, and no longer consults
+  title cells. Title-owned cells are never written at release (an all-zero DSV
+  is an invalid call). Tests: verbatim-cell redirect keeps the offset; a CPU
+  view on a retired host targets the newest backing. 839 tests, clippy, fmt.
+
+Runs (both flags on, 2400 s): `screen-addr-b4`, `b5`, `b6`, `b7`. All remove the
+device with `DXGI_ERROR_INVALID_CALL` before any CPU-PROFILE report:
+
+| run | frame/presents | where raised |
+|---|---|---|
+| b4 | 1 / 0 | removal stack frame 11 `refresh_constant_uploads` (release at submit entry) |
+| b5 | 1 / 0 | same |
+| b6 | 1 / 0 | same (words retired at retirement) |
+| b7 | 2 / 2 | frame 11 `queue_present_x` (release at present) |
+
+b7 also logs `DESC-SRV-UPLOAD graphics table staging map failed hr=0x887a0005`
+after the removal. The first freed backing in each run is the 4 MB target at
+`0xd579e0000` (`gpu=0x0`, two recorded cells, no RTV map entry).
+
+**State:** redirection and view rebuild are in and unit-tested; the free itself
+still invalidates the device. The remaining question is why releasing that host
+is an invalid call: its cells were not written by us, and the removal is raised
+on the same call as our release. Next step is a release self-check (skip and
+log a host already released, and log refcount/host identity) before any further
+structural change. No B4 numbers exist: no run reached a CPU-PROFILE.
