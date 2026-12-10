@@ -34949,6 +34949,15 @@ const RETIRE_PER_SCAN: u64 = 512;
 
 static RETIRE_SCAN_FRAME: AtomicU64 = AtomicU64::new(0);
 
+/// `RIPTIDE_RETIRE=1`: enable the overlap retirement sweep. Off by default: a
+/// descriptor cell the loader never observed can still name a released host, and
+/// the revive it triggers while a list is recording fails that list's Close at
+/// present ~336. The machinery and tests stay; the default stays safe.
+fn retire_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RIPTIDE_RETIRE").is_some_and(|value| value == "1"))
+}
+
 /// `RIPTIDE_RETIRE_TARGETS=1`: also retire write-heavy targets. Off: a retired
 /// depth+UAV parent leaves its colour twins alive, and the measured overlap run
 /// crashed inside a host UAV create at present ~320 with targets included.
@@ -34963,6 +34972,9 @@ fn retire_targets_enabled() -> bool {
 /// (`null_cells_naming`), so the overlap set from the 3.47 GiB measurement is
 /// safe: a re-used cell translates to the current resource at its VA.
 fn retire_superseded_backings() {
+    if !retire_enabled() {
+        return;
+    }
     let frame = frame_count();
     if frame == 0 {
         return;
