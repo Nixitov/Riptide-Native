@@ -46,6 +46,7 @@ use riptide_render::pso::{
     ComputePipelineDesc, GraphicsPipelineDesc, PipelineDevice, RootSignatureDesc,
 };
 
+use super::descriptor_record;
 use super::fps::{FPS_WINDOW_FRAMES, FpsWindow, FrameReport};
 use super::{HleExport, HleModule};
 
@@ -6387,6 +6388,267 @@ fn desc_window_enabled() -> bool {
     *ON.get_or_init(|| desc_window_on(std::env::var("RIPTIDE_DESC_WINDOW").ok().as_deref()))
 }
 
+/// `RIPTIDE_DESC_RECORDS=1`: a descriptor cell holds our 32-byte record instead of
+/// host descriptor bytes, and the host view is made from it at the bind that reads
+/// it, from the resource that is current at the record's console address then
+/// (`docs/design/descriptor-records.md`). Off by default; slice 2 writes
+/// constant-buffer records only.
+fn desc_records_enabled() -> bool {
+    #[cfg(test)]
+    if RECORDS_TEST_ON.load(Ordering::Relaxed) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let records = std::env::var("RIPTIDE_DESC_RECORDS").ok();
+        let window = std::env::var("RIPTIDE_DESC_WINDOW").ok();
+        let on = desc_records_on(records.as_deref(), window.as_deref());
+        if records.as_deref() == Some("1") && !on {
+            eprintln!(
+                "D3D12-RECORD refused: RIPTIDE_DESC_RECORDS=1 needs RIPTIDE_DESC_WINDOW=0 (the reserved window copies title cells into the host heap, where the GPU would read a record as a descriptor)"
+            );
+        }
+        on
+    })
+}
+
+/// Test seam: unit tests need the record path on without setting the process's
+/// environment for every other test.
+#[cfg(test)]
+static RECORDS_TEST_ON: AtomicBool = AtomicBool::new(false);
+
+/// The switch's rule, testable: on only for `1`, and never together with the
+/// reserved-window path, which copies title cells verbatim into the host heap and
+/// would hand the GPU a record where it reads a descriptor (slice 4 makes the
+/// window record-aware).
+fn desc_records_on(records: Option<&str>, window: Option<&str>) -> bool {
+    records == Some("1") && !desc_window_on(window)
+}
+
+/// Console addresses to the host resource that now covers them. A record's
+/// resolution probes this instead of scanning the resource registry, and a
+/// placement that lands on a named address bumps [`PLACEMENT_EPOCH`].
+static PLACEMENTS: OnceLock<Mutex<descriptor_record::Placements>> = OnceLock::new();
+
+fn placements() -> &'static Mutex<descriptor_record::Placements> {
+    PLACEMENTS.get_or_init(|| Mutex::new(descriptor_record::Placements::default()))
+}
+
+/// Bumped when a re-placement covers an address some descriptor cell names: the
+/// page and range caches compare it, so the next bind resolves the record again.
+static PLACEMENT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Each host cell's last resolution: which record it shows, as which kind, of
+/// which host resource. The hot path is one probe and one epoch compare.
+static RECORD_CELL_KEYS: OnceLock<Mutex<HashMap<u64, descriptor_record::CellKey>>> =
+    OnceLock::new();
+
+fn record_cell_keys() -> &'static Mutex<HashMap<u64, descriptor_record::CellKey>> {
+    RECORD_CELL_KEYS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A host resource now covers `[address, address + bytes)`. When it replaces one
+/// at an address a descriptor cell names, every cell that named the old resource
+/// must resolve again: the epoch makes its page and range caches miss once.
+fn note_placement(address: u64, bytes: u64, host: *mut c_void) {
+    if !desc_records_enabled() || address == 0 || host.is_null() {
+        return;
+    }
+    let end = address.saturating_add(bytes.max(1));
+    let mut state = placements()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.note(address, end, host as usize);
+    let named = state.names_in(address, end);
+    drop(state);
+    if named {
+        // A cell resolved against this address (to a host, or to nothing when the
+        // address was unbacked) must resolve again: a fresh placement can fill a
+        // hole a record named as well as replace a resource.
+        PLACEMENT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        // The page and range caches also key on the descriptor generation, so the
+        // re-placement is seen on the next bind without a hash of the title page
+        // (which did not change).
+        bump_desc_generation();
+    }
+}
+
+/// The host resource covering a record's console address *now*, remembered as a
+/// placement so the next probe is a hit. `None` when nothing covers the address
+/// (the record resolves to a null view).
+fn record_host(address: u64) -> Option<usize> {
+    {
+        let state = placements()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(host) = state.covering(address) {
+            return (host != 0).then_some(host);
+        }
+    }
+    let (pointer, _offset, _gpu, _size) = resource_for_console_gpu(address)?;
+    // SAFETY: the registry holds live resource wrappers.
+    let (host, title, bytes) = unsafe {
+        (
+            (*pointer).host,
+            (*pointer).title_address,
+            resource_range_bytes(&*pointer),
+        )
+    };
+    if host.is_null() || title == 0 {
+        return None;
+    }
+    let host = host as usize;
+    placements()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .note(title, title.saturating_add(bytes.max(1)), host);
+    Some(host)
+}
+
+/// The host view a record names: a constant buffer view is named whole, so its
+/// address and size are the whole plan. Table entries and placed views have no
+/// writer yet (slice 3).
+fn record_plan(
+    record: &descriptor_record::Record,
+    _kind: CellKind,
+    buffer_kind: Option<riptide_shader::emit::BufferKind>,
+) -> HostCellPlan {
+    match (
+        record.kind,
+        record.constant_address(),
+        record.constant_size(),
+    ) {
+        (descriptor_record::RecordKind::Constant, Some(address), Some(size)) => {
+            HostCellPlan::Constant {
+                address,
+                size,
+                buffer_kind,
+            }
+        }
+        _ => {
+            descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
+            HostCellPlan::Null
+        }
+    }
+}
+
+fn record_kind_byte(kind: CellKind) -> u8 {
+    match kind {
+        CellKind::Cbv => 0,
+        CellKind::Srv => 1,
+        CellKind::Other => 2,
+    }
+}
+
+/// What the record path did with a cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordCell {
+    /// Not one of our records: the caller keeps its own path.
+    NotOurs,
+    /// The cell already shows what the record names of the current resource.
+    Unchanged,
+    /// The cell was resolved from the record (written, or left null).
+    Rewritten,
+}
+
+/// Resolve a title cell that holds one of our records into its host cell. Returns
+/// [`RecordCell::NotOurs`] when the cell is anything else. The fast path is one
+/// key probe plus one epoch compare; a re-placement (epoch moved) costs a
+/// placement probe, and only a different host resource rebuilds the view.
+fn resolve_record_cell(
+    host_cell: u64,
+    title_words: [u32; 8],
+    kind: CellKind,
+    buffer_kind: Option<riptide_shader::emit::BufferKind>,
+) -> RecordCell {
+    if !desc_records_enabled() {
+        return RecordCell::NotOurs;
+    }
+    let Some(record) = descriptor_record::Record::decode(&title_words) else {
+        return RecordCell::NotOurs;
+    };
+    let started = Instant::now();
+    descriptor_record::RESOLVES.fetch_add(1, Ordering::Relaxed);
+    let epoch = PLACEMENT_EPOCH.load(Ordering::Relaxed);
+    let kind_byte = record_kind_byte(kind);
+    let previous = record_cell_keys()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&host_cell)
+        .copied();
+    if let Some(previous) = previous
+        && previous.record == record.key()
+        && previous.kind == kind_byte
+        && previous.epoch == epoch
+    {
+        descriptor_record::CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        descriptor_record::RESOLVE_NS.fetch_add(
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        return RecordCell::Unchanged;
+    }
+    let address = record.constant_address();
+    let host = address.and_then(record_host).unwrap_or(0);
+    if let Some(address) = address {
+        placements()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .name(address);
+    }
+    let next = descriptor_record::CellKey {
+        record: record.key(),
+        kind: kind_byte,
+        host,
+        epoch,
+    };
+    let recording = CURRENT_LIST.with(|cell| cell.get()) != 0;
+    match descriptor_record::rewrite(previous, next, recording) {
+        descriptor_record::CellRewrite::Unchanged => {
+            // The same view of the same resource: only the epoch moved.
+            note_record_cell(host_cell, next);
+            descriptor_record::CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            descriptor_record::RESOLVE_NS.fetch_add(
+                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            return RecordCell::Unchanged;
+        }
+        descriptor_record::CellRewrite::NeedsWindow => {
+            // Slice 2 writes in place and counts it: a list that is recording may
+            // still read this cell at execution (evidence: address-copy.md
+            // §"Nulling unrebuilt views"). Slice 4 gives it a per-list window.
+            descriptor_record::WINDOWS.fetch_add(1, Ordering::Relaxed);
+        }
+        descriptor_record::CellRewrite::InPlace => {}
+    }
+    let plan = record_plan(&record, kind, buffer_kind);
+    let wrote = with_descriptor_write(|| apply_console_plan(host_cell, plan, kind));
+    if wrote || matches!(plan, HostCellPlan::Null) {
+        // A view the device could not make is retried on the next bind (the title
+        // page may still be uncommitted); a null answer is final for this epoch.
+        note_record_cell(host_cell, next);
+    }
+    if wrote {
+        descriptor_record::REBUILDS.fetch_add(1, Ordering::Relaxed);
+    }
+    descriptor_record::RESOLVE_NS.fetch_add(
+        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    RecordCell::Rewritten
+}
+
+fn note_record_cell(host_cell: u64, key: descriptor_record::CellKey) {
+    let mut keys = record_cell_keys()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if keys.len() >= DESC_TRANSLATION_CAP && !keys.contains_key(&host_cell) {
+        keys.clear();
+    }
+    keys.insert(host_cell, key);
+}
+
 /// Serve a bound table whose range lies outside the host heap from the reserved
 /// tail window: copy exactly `range` cells from the title's CPU shadow
 /// (`record.start + offset`) into `record.host_start + window`, and return the
@@ -6722,6 +6984,30 @@ fn mirror_table_range_typed(
             skipped.push(cell);
             continue;
         }
+        // The bound pipeline's shaders say how they read this cell: a V# read
+        // with a raw dword load is a RAW view even when its format is typed, and
+        // a range read as a constant buffer is a CBV even when the range is SRV.
+        let buffer_kind = buffer_kinds
+            .iter()
+            .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
+            .map(|(_, kind)| *kind);
+        let cell_kind = cell_kind_for(record.kind, cell, srv_cells, buffer_kind);
+        if desc_records_enabled() {
+            // A record is not a console descriptor: it must never be copied into
+            // the host cell as bytes. The resolver writes the host view of the
+            // resource that is current at the record's address, or keeps the one
+            // it already made for the same record and resource.
+            let title_words = if runs_cover(&title_runs, from, from + 32) {
+                // SAFETY: the title cell is within a probed readable run.
+                unsafe { std::ptr::read_unaligned(from as *const [u32; 8]) }
+            } else {
+                [0u32; 8]
+            };
+            if resolve_record_cell(to, title_words, cell_kind, buffer_kind) != RecordCell::NotOurs {
+                mirrored += 1;
+                continue;
+            }
+        }
         // SAFETY: both ranges were probed readable and distinct; the title
         // cell is kept.
         unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, stride as usize) };
@@ -6801,32 +7087,21 @@ fn mirror_table_range_typed(
                     )
                 };
                 let words = console_len.div_ceil(4);
-                if console[..words].iter().any(|&word| word != 0) {
-                    // The bound pipeline's shaders say how they read this
-                    // cell: a V# read with a raw dword load is a RAW view even
-                    // when its format is typed, and a range read as a constant
-                    // buffer is a CBV even when the root range is SRV.
-                    let buffer_kind = buffer_kinds
-                        .iter()
-                        .find(|(at, _)| {
-                            *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX)
-                        })
-                        .map(|(_, kind)| *kind);
-                    let cell_kind = cell_kind_for(record.kind, cell, srv_cells, buffer_kind);
-                    if !translate_mirrored_cell(
+                if console[..words].iter().any(|&word| word != 0)
+                    && !translate_mirrored_cell(
                         &console[..words],
                         to,
                         cell_kind,
                         cell_offset,
                         buffer_kind,
-                    ) && record.kind == 0
-                        && cell >= declared
-                    {
-                        // SAFETY: the host cell was checked readable for 32
-                        // bytes; a widened cell that is not a descriptor must
-                        // not keep console bytes the GPU would misread.
-                        unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
-                    }
+                    )
+                    && record.kind == 0
+                    && cell >= declared
+                {
+                    // SAFETY: the host cell was checked readable for 32
+                    // bytes; a widened cell that is not a descriptor must
+                    // not keep console bytes the GPU would misread.
+                    unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
                 }
             } else {
                 crate::hle::cpu_profile::note_tail_skip_known();
@@ -7218,7 +7493,8 @@ fn tail_page_shadow() -> &'static Mutex<TailPageShadow> {
 
 /// Whether the title page is byte-identical to the last translated page *and*
 /// no descriptor map changed since. A new SRV record can change the plan for an
-/// unchanged cell, so the generation is part of the key. The comparison is done
+/// unchanged cell, and a re-placement changes what a record in it resolves to, so
+/// the generation (bumped by both) is part of the key. The comparison is done
 /// outside the shadow lock so an unchanged page costs one copy and one compare
 /// per submit, not a lock hold across every cell.
 fn tail_page_unchanged(previous: Option<&(u64, Vec<u8>)>, current: &[u8], generation: u64) -> bool {
@@ -7289,13 +7565,6 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
         if words.iter().all(|&word| word == 0) {
             continue;
         }
-        if previous
-            .as_ref()
-            .is_some_and(|(_, old)| old[at..at + 32] == bytes[at..at + 32])
-        {
-            crate::hle::cpu_profile::note_tail_skip_cell_unchanged();
-            continue;
-        }
         let cell_byte = page.saturating_sub(record.start) + cell * stride;
         let index = cell_byte / stride;
         // The table that contains this cell names its register type. The map
@@ -7315,13 +7584,29 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
                 !cells.contains(&u16::try_from(local).unwrap_or(u16::MAX))
             })
         });
+        let host_cell = host_page.saturating_add(cell * stride);
+        if desc_records_enabled() {
+            // A record resolves before the byte compare: its bytes do not change
+            // when the console resource is re-placed, only its answer does.
+            let kind = if prefer_cbv {
+                CellKind::Cbv
+            } else {
+                CellKind::Srv
+            };
+            if resolve_record_cell(host_cell, words, kind, None) != RecordCell::NotOurs {
+                translated += 1;
+                continue;
+            }
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|(_, old)| old[at..at + 32] == bytes[at..at + 32])
+        {
+            crate::hle::cpu_profile::note_tail_skip_cell_unchanged();
+            continue;
+        }
         crate::hle::cpu_profile::note_tail_cell_changed();
-        write_tail_cell(
-            host_page.saturating_add(cell * stride),
-            words,
-            prefer_cbv,
-            in_table,
-        );
+        write_tail_cell(host_cell, words, prefer_cbv, in_table);
         translated += 1;
     }
     let lock_start = Instant::now();
@@ -7392,6 +7677,7 @@ fn note_tail_plan(plan: HostCellPlan) {
         HostCellPlan::SrvRecord(_) => crate::hle::cpu_profile::note_tail_plan_srv_record(),
         HostCellPlan::Image(..) => crate::hle::cpu_profile::note_tail_plan_image(),
         HostCellPlan::Buffer(..) => crate::hle::cpu_profile::note_tail_plan_buffer(),
+        HostCellPlan::Constant { .. } => crate::hle::cpu_profile::note_tail_plan_buffer(),
         HostCellPlan::Null => crate::hle::cpu_profile::note_tail_plan_null(),
     }
 }
@@ -8100,6 +8386,176 @@ static SRV_DESCRIPTORS: OnceLock<Mutex<HashMap<[u32; 8], SrvRecord>>> = OnceLock
 
 fn srv_descriptors() -> &'static Mutex<HashMap<[u32; 8], SrvRecord>> {
     SRV_DESCRIPTORS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+mod descriptor_record_tests {
+    use super::*;
+    use crate::hle::descriptor_record::{Record, RecordKind};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn setup() -> std::sync::MutexGuard<'static, ()> {
+        let guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        RECORDS_TEST_ON.store(true, Ordering::Relaxed);
+        record_cell_keys()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        guard
+    }
+
+    fn heap(start: u64) -> HeapRecord {
+        HeapRecord {
+            start,
+            host_start: 0,
+            host_heap: 0,
+            kind: 0,
+            flags: 0,
+            host_count: 8,
+            shadow_count: 8,
+            logical_count: 8,
+            stride: 32,
+        }
+    }
+
+    #[test]
+    fn records_are_off_unless_asked_and_never_with_the_window() {
+        assert!(!desc_records_on(None, None));
+        assert!(!desc_records_on(Some("0"), Some("0")));
+        assert!(
+            desc_records_on(Some("1"), Some("0")),
+            "records need the window off"
+        );
+        assert!(
+            !desc_records_on(Some("1"), None),
+            "the reserved window is on by default, so an unset window blocks records"
+        );
+        assert!(
+            !desc_records_on(Some("1"), Some("1")),
+            "the window copies title cells verbatim into the host heap"
+        );
+    }
+
+    #[test]
+    fn a_constant_record_cell_resolves_to_its_cbv_not_to_console_bytes() {
+        let record = Record::constant(0x3_033c_e000, 0x100).expect("a constant record");
+        match translate_console_cell(&record.encode(), CellKind::Cbv, None) {
+            HostCellPlan::Constant {
+                address,
+                size,
+                buffer_kind,
+            } => {
+                assert_eq!(address, 0x3_033c_e000);
+                assert_eq!(size, 0x100);
+                assert_eq!(buffer_kind, None);
+            }
+            other => panic!("not the record plan: {}", other.label()),
+        }
+    }
+
+    #[test]
+    fn a_record_read_as_a_raw_buffer_keeps_the_shader_kind() {
+        let record = Record::constant(0x1_0000, 0x80).expect("a constant record");
+        match translate_console_cell(
+            &record.encode(),
+            CellKind::Srv,
+            Some(riptide_shader::emit::BufferKind::Raw),
+        ) {
+            HostCellPlan::Constant { buffer_kind, .. } => {
+                assert_eq!(buffer_kind, Some(riptide_shader::emit::BufferKind::Raw));
+            }
+            other => panic!("not the record plan: {}", other.label()),
+        }
+    }
+
+    #[test]
+    fn a_reserved_record_kind_resolves_to_null() {
+        let mut record = Record::entry(0x10, 3).expect("an entry record");
+        record.kind = RecordKind::Mip;
+        assert!(matches!(
+            translate_console_cell(&record.encode(), CellKind::Srv, None),
+            HostCellPlan::Null
+        ));
+    }
+
+    #[test]
+    fn a_record_cell_resolves_once_and_then_hits_its_key() {
+        let _guard = setup();
+        let host: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        let record = Record::entry(0x10, 3).expect("an entry record");
+        let words = record.encode();
+        // An entry record has no writer yet: it resolves to null, and the key is
+        // kept so the next bind does not resolve it again.
+        assert_eq!(
+            resolve_record_cell(host as u64, words, CellKind::Srv, None),
+            RecordCell::Rewritten
+        );
+        assert_eq!(
+            resolve_record_cell(host as u64, words, CellKind::Srv, None),
+            RecordCell::Unchanged
+        );
+        RECORDS_TEST_ON.store(false, Ordering::Relaxed);
+        assert_eq!(
+            resolve_record_cell(host as u64, words, CellKind::Srv, None),
+            RecordCell::NotOurs,
+            "the switch is off"
+        );
+    }
+
+    #[test]
+    fn a_console_cell_and_a_foreign_cell_are_not_records() {
+        let _guard = setup();
+        let host: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        // The composite's Xbox image.
+        let composite = [
+            0xf6a0_0000u32,
+            0x0000_0002,
+            0x0007_0020,
+            0x3008_0b1a,
+            0x1542_0eff,
+            0x0000_086f,
+            0x0300_0000,
+            0,
+        ];
+        assert_eq!(
+            resolve_record_cell(host as u64, composite, CellKind::Srv, None),
+            RecordCell::NotOurs
+        );
+    }
+
+    #[test]
+    fn a_copy_carries_the_record_bytes_into_the_destination_cell() {
+        let src: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        let dst: *mut [u32; 8] = Box::leak(Box::new([0xabu32; 8]));
+        let record = Record::entry(5, 2).expect("an entry record");
+        // SAFETY: both cells are leaked 32-byte boxes in this test process.
+        unsafe { std::ptr::write_unaligned(src, record.encode()) };
+        copy_record_cells(
+            src as u64,
+            dst as u64,
+            1,
+            heap(src as u64),
+            heap(dst as u64),
+        );
+        // SAFETY: as above.
+        let copied = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
+        assert_eq!(copied, record.encode());
+    }
+
+    #[test]
+    fn a_sampler_stride_copy_is_left_alone() {
+        let src: *mut [u32; 4] = Box::leak(Box::new([0x11u32; 4]));
+        let dst: *mut [u32; 4] = Box::leak(Box::new([0xabu32; 4]));
+        let mut sampler = heap(src as u64);
+        sampler.stride = 16;
+        let mut destination = heap(dst as u64);
+        destination.stride = 16;
+        copy_record_cells(src as u64, dst as u64, 1, sampler, destination);
+        // SAFETY: as above.
+        let copied = unsafe { std::ptr::read_unaligned(dst as *const [u32; 4]) };
+        assert_eq!(copied, [0xabu32; 4], "16-byte heaps hold no records yet");
+    }
 }
 
 #[cfg(test)]
@@ -10040,6 +10496,104 @@ fn resource_is_mapped_shadow(resource: *mut ResourceObject) -> bool {
         .contains_key(&(resource as usize))
 }
 
+/// Build the host CBV a constant record names, against the resource that covers
+/// its address *now*; the caller holds `DESC_WRITE_LOCK`. This is the same create
+/// the view API path makes, so a record and a host descriptor render identically.
+fn create_constant_record_view(dst: u64, address: u64, size: u32) -> bool {
+    let device = desc_host_device();
+    if device == 0 || !desc_readable(dst as usize, 32) {
+        return false;
+    }
+    let Some(location) = constant_upload(device as *mut c_void, address, size, dst) else {
+        crate::hle::cpu_profile::note_tail_fail_no_resource();
+        return false;
+    };
+    let desc = ConstantBufferViewDesc {
+        buffer_location: location,
+        size_in_bytes: constant_bytes(size),
+        _pad: 0,
+    };
+    if create_host_view_staged(
+        device as *mut c_void,
+        HostViewKind::Cbv,
+        std::ptr::null_mut(),
+        &desc as *const _ as *const c_void,
+        dst,
+        u64::from(desc.size_in_bytes),
+        "record-cbv",
+    )
+    .is_none()
+    {
+        crate::hle::cpu_profile::note_tail_fail_validator();
+        return false;
+    }
+    // The cell names this resource for the list that reads it, so a release waits
+    // for that list's fence.
+    if let Some((pointer, _offset, _gpu, _size)) = resource_for_console_gpu(address) {
+        // SAFETY: the registry holds live resource wrappers.
+        let (host, title, resource_desc) =
+            unsafe { ((*pointer).host, (*pointer).title_address, (*pointer).desc) };
+        if !host.is_null() {
+            // SAFETY: the destination cell was checked readable for 32 bytes.
+            let words = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
+            note_host_cell(
+                words,
+                SrvRecord {
+                    host: host as usize,
+                    title,
+                    desc: resource_desc,
+                    view: None,
+                },
+            );
+            note_named_cell(dst, words, host as usize);
+        }
+    }
+    crate::hle::cpu_profile::note_tail_cbv();
+    true
+}
+
+/// Replace the title's 32-byte host descriptor with our record of this constant
+/// buffer view. A view with no address (a null view) keeps the null descriptor.
+fn write_constant_record(record: HeapRecord, handle: u64, address: u64, size: u32) {
+    let Some(encoded) = descriptor_record::Record::constant(address, size) else {
+        return;
+    };
+    if record.stride != 32 || !desc_readable(handle as usize, 32) {
+        return;
+    }
+    // SAFETY: the title cell is the handle the title passed, committed for its
+    // stride; a record is one whole cell.
+    unsafe { std::ptr::write_unaligned(handle as *mut [u32; 8], encoded.encode()) };
+}
+
+/// `CopyDescriptors` copies source cells into the destination heap. With records,
+/// the destination's *title* cells must hold the same records, or the next mirror
+/// of that range translates stale bytes over the copied host descriptor. This is
+/// the per-cell byte copy the console API performs, on the title's own memory.
+fn copy_record_cells(
+    src: u64,
+    dst: u64,
+    count: u64,
+    src_record: HeapRecord,
+    dst_record: HeapRecord,
+) {
+    // Views are 32 bytes; a sampler heap's cells are 16 and hold no records yet.
+    if src_record.stride != 32 || dst_record.stride != 32 {
+        return;
+    }
+    let src_stride = u64::from(src_record.stride);
+    let dst_stride = u64::from(dst_record.stride);
+    for index in 0..count {
+        let from = src.saturating_add(index.saturating_mul(src_stride));
+        let to = dst.saturating_add(index.saturating_mul(dst_stride));
+        if !desc_readable(from as usize, 32) || !desc_readable(to as usize, 32) {
+            continue;
+        }
+        // SAFETY: both cells were checked readable for 32 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, 32) };
+    }
+}
+
 fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc) -> bool {
     let device = desc_host_device();
     if device == 0 || !desc_readable(dst as usize, 32) {
@@ -10354,6 +10908,15 @@ enum HostCellPlan {
         crate::hle::rdna_desc::BufferDesc,
         Option<riptide_shader::emit::BufferKind>,
     ),
+    /// A constant buffer record: the view named whole, resolved against the
+    /// resource that covers its address at this bind.
+    Constant {
+        address: u64,
+        size: u32,
+        /// How the bound shader reads it, when it is not a CBV: a raw dword load
+        /// through the cell is a raw buffer view over the same bytes.
+        buffer_kind: Option<riptide_shader::emit::BufferKind>,
+    },
     /// Nothing matched.
     Null,
 }
@@ -10367,6 +10930,7 @@ impl HostCellPlan {
             Self::SrvRecord(_) => "srv-record",
             Self::Image(..) => "image",
             Self::Buffer(..) => "buffer",
+            Self::Constant { .. } => "constant",
             Self::Null => "null",
         }
     }
@@ -10496,6 +11060,12 @@ fn translate_console_cell_inner(
     }
     if kind_hint == CellKind::Other {
         return HostCellPlan::Null;
+    }
+    // A cell of ours is a description, not a console descriptor: resolve it and
+    // stop. The layout makes this arm unreachable from an RDNA V#/T# (see
+    // `descriptor_record`), so the order here is only for speed.
+    if let Some(record) = descriptor_record::Record::decode(&words) {
+        return record_plan(&record, kind_hint, buffer_kind);
     }
     let first = descriptor_key(console);
     let prefix = descriptor_key(&console[..console.len().min(8)]);
@@ -10727,6 +11297,26 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
             ),
             CellKind::Other => false,
         },
+        HostCellPlan::Constant {
+            address,
+            size,
+            buffer_kind,
+        } => match kind {
+            CellKind::Cbv => create_constant_record_view(dst, address, size),
+            // The cell's bytes read as a raw/structured/typed buffer: the record's
+            // address and size are the range, whatever the view was created as.
+            CellKind::Srv => create_decoded_buffer_view(
+                dst,
+                &crate::hle::rdna_desc::BufferDesc {
+                    base: address,
+                    stride: 0,
+                    num_records: size.max(4) / 4,
+                    format: 39,
+                },
+                buffer_kind,
+            ),
+            CellKind::Other => false,
+        },
         HostCellPlan::Null => false,
     };
     if !wrote {
@@ -10736,7 +11326,9 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
             HostCellPlan::Rebuild(..) => crate::hle::cpu_profile::note_tail_fail_buffer(),
             HostCellPlan::SrvRecord(_) => crate::hle::cpu_profile::note_tail_fail_srv_record(),
             HostCellPlan::Image(..) => crate::hle::cpu_profile::note_tail_fail_image(),
-            HostCellPlan::Buffer(..) => crate::hle::cpu_profile::note_tail_fail_buffer(),
+            HostCellPlan::Buffer(..) | HostCellPlan::Constant { .. } => {
+                crate::hle::cpu_profile::note_tail_fail_buffer();
+            }
             HostCellPlan::Null => crate::hle::cpu_profile::note_tail_fail_null(),
         }
     }
@@ -10820,6 +11412,21 @@ fn translate_mirrored_cell(
             log_decoded_descriptor(format_args!(
                 "kind=buffer base={:#x} stride={} records={} fmt={} gpu_resource={located:?}",
                 buffer.base, buffer.stride, buffer.num_records, buffer.format
+            ));
+            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            if !wrote {
+                crate::hle::cpu_profile::note_desc_decode_no_resource();
+            }
+            wrote
+        }
+        HostCellPlan::Constant {
+            address,
+            size,
+            buffer_kind,
+        } => {
+            crate::hle::cpu_profile::note_desc_decode_buffer();
+            log_decoded_descriptor(format_args!(
+                "kind=constant base={address:#x} size={size} shader={buffer_kind:?}"
             ));
             let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
             if !wrote {
@@ -15165,6 +15772,11 @@ extern "system" fn create_constant_buffer_view(
     fence_oracle("CBV");
     oracle_after_call(device.host, "Device.CreateConstantBufferView");
     copy_view_to_shadow(record, host_handle, handle);
+    // Slice 2: the cell holds a description of the view, not the host descriptor,
+    // so a re-placement is found by address at the bind that reads it.
+    if desc_records_enabled() {
+        write_constant_record(record, handle, title_location, title_size);
+    }
     // Console CBV words -> the host descriptor we built.
     note_console_descriptor(
         descriptor_key(&words),
@@ -15748,6 +16360,29 @@ extern "system" fn copy_descriptors(
             describe_caller()
         );
     }
+    if desc_records_enabled() {
+        for range in 0..dst_starts.len() {
+            let (Some(dst_record), Some(src_record)) =
+                (dst_records.get(range), src_records.get(range))
+            else {
+                continue;
+            };
+            let stride = u64::from(dst_record.stride.max(1));
+            let index = dst_starts[range].saturating_sub(dst_record.start) / stride;
+            let count = if dst_sizes[range] == u32::MAX {
+                u64::from(dst_record.logical_count).saturating_sub(index)
+            } else {
+                u64::from(dst_sizes[range])
+            };
+            copy_record_cells(
+                src_starts[range],
+                dst_starts[range],
+                count,
+                *src_record,
+                *dst_record,
+            );
+        }
+    }
     // The destination cells now name the source cells' uploads (or none).
     for range in 0..dst_host.len() {
         let Some(dst_record) = dst_records.get(range) else {
@@ -15878,6 +16513,15 @@ extern "system" fn copy_descriptors_simple(
     // The destination cells now name the source cells' uploads (or none).
     let copy_stride = u64::from(dst_record.stride.max(1));
     let src_stride = u64::from(src_record.stride.max(1));
+    if desc_records_enabled() {
+        copy_record_cells(
+            src as u64,
+            dst as u64,
+            u64::from(count),
+            src_record,
+            dst_record,
+        );
+    }
     for index in 0..u64::from(count) {
         carry_upload_cell(
             src_host.saturating_add(index.saturating_mul(src_stride)),
@@ -25866,6 +26510,10 @@ fn maybe_composite_probe(
                 buffer.num_records,
                 buffer.format,
                 located(buffer.base).unwrap_or_else(|| "unresolved".to_owned())
+            ),
+            HostCellPlan::Constant { address, size, .. } => format!(
+                "record base={address:#x} size={size} {}",
+                located(address).unwrap_or_else(|| "unresolved".to_owned())
             ),
             HostCellPlan::Null => "none".to_owned(),
         };
@@ -36264,6 +36912,12 @@ pub(crate) fn host_backing_counters() -> (u64, u64, u64, u64) {
     )
 }
 
+/// The record path's counters, when `RIPTIDE_DESC_RECORDS=1`; `None` otherwise so
+/// the report stays quiet for a run that does not use records.
+pub(crate) fn desc_record_counters() -> Option<(u64, u64, u64, u64, u64, u64)> {
+    desc_records_enabled().then(descriptor_record::counters)
+}
+
 /// Recreate a retired wrapper's backing from its stored description. The content
 /// is not restored: on the console the newer placement already overwrote the
 /// bytes. Returns whether a new host resource was created.
@@ -40275,6 +40929,12 @@ fn finish_resource(
         register_depth_twin(pointer, twin);
     }
     register_resource(pointer);
+    // A record naming this console address must resolve to this host from now on;
+    // a re-placement at an address a cell names invalidates that cell's page. A
+    // pooled wrapper has no host of its own: its page does.
+    if page_key == 0 {
+        note_placement(address, host_bytes, host_resource);
+    }
     // A pooled wrapper holds no host resource of its own; only the page does.
     // A borrowed buffer's bytes are counted by its owner.
     if page_key == 0 && count_bytes {

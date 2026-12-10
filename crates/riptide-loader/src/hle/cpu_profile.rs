@@ -1416,6 +1416,13 @@ fn report_at(frame: u64, due: bool) {
     eprintln!(
         "ADDRESS-COPY reused={reused} retired={addr_retired} retired_bytes={addr_bytes} newest_redirects={redirects} revived_in_list={in_list}"
     );
+    if let Some((resolves, cache_hits, rebuilds, stale, windows, ns)) =
+        crate::hle::d3d12_xs::desc_record_counters()
+    {
+        eprintln!(
+            "DESC-RECORD resolves={resolves} cache_hits={cache_hits} rebuilds={rebuilds} stale={stale} window={windows} ns={ns}"
+        );
+    }
     let (eligible, count) = crate::hle::d3d12_xs::gpu_only_counters();
     let (
         decommits,

@@ -284,10 +284,174 @@ pub(crate) fn classify(words: &[u32]) -> CellForm {
     CellForm::Foreign
 }
 
+/// The console address a cell names, so resolution can ask which resource covers it
+/// *now*. A constant buffer view (the last arm) has no console layout of its own:
+/// its first two words are the address and its third the size.
+pub(crate) fn cell_address(words: &[u32]) -> Option<u64> {
+    let mut cell = [0u32; VIEW_WORDS];
+    for (slot, word) in cell.iter_mut().zip(words.iter()) {
+        *slot = *word;
+    }
+    if let Some(image) = decode_image(cell) {
+        return Some(image.base);
+    }
+    if let Some(image) = decode_xbox_image(cell) {
+        return Some(image.base);
+    }
+    if let Some(buffer) = decode_buffer([cell[0], cell[1], cell[2], cell[3]]) {
+        return Some(buffer.base);
+    }
+    let address = u64::from(cell[0]) | u64::from(cell[1]) << 32;
+    (address != 0).then_some(address)
+}
+
+/// One host cell's resolution key: which record it shows, how the bound shader
+/// reads it, and which host resource that record resolved to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CellKey {
+    /// [`Record::key`] of the record the title cell holds.
+    pub(crate) record: u64,
+    /// The shader-declared kind (`CellKind` as a byte; the loader's own).
+    pub(crate) kind: u8,
+    /// The host resource the record's address resolved to.
+    pub(crate) host: usize,
+    /// The placement epoch that host was resolved in.
+    pub(crate) epoch: u64,
+}
+
+/// What to do with a host cell whose record resolved to `next`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CellRewrite {
+    /// The cell already shows this record's view of this resource: nothing to do.
+    Unchanged,
+    /// The cell's bytes change and no list is recording through it: rewrite now.
+    InPlace,
+    /// The cell's bytes change while a list records: the list may still be read at
+    /// execution, so the change needs a per-list window
+    /// (`docs/design/descriptor-records.md` §5). Until slice 4 writes it in place
+    /// and counts the race.
+    NeedsWindow,
+}
+
+/// Whether a host cell must be rewritten for `next`.
+///
+/// The failure modes this encodes, both of which need a window:
+/// - a table bound twice in one list, with a re-placement between the binds: the
+///   second bind's `next` differs and a list is recording;
+/// - two lists recorded with different generations: the second one's bind sees a
+///   different `next` while its own list is recording.
+///
+/// A cell that has never been resolved has no reader that could have seen it, so
+/// its first resolution is always in place.
+pub(crate) fn rewrite(previous: Option<CellKey>, next: CellKey, recording: bool) -> CellRewrite {
+    match previous {
+        Some(previous) if previous == next => CellRewrite::Unchanged,
+        None => CellRewrite::InPlace,
+        Some(_) if recording => CellRewrite::NeedsWindow,
+        Some(_) => CellRewrite::InPlace,
+    }
+}
+
+/// The host resource a console address resolved to, and the end of the range it
+/// answered for. A placement at an address that another placement covered
+/// replaces it: that is what a re-placement is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Placement {
+    end: u64,
+    host: usize,
+}
+
+/// Console addresses to the host resource that owns them now, so a record's
+/// resolution is a probe rather than a registry scan. `note` is what a placement
+/// does; a range it covers replaces the ones it overlaps.
+#[derive(Default)]
+pub(crate) struct Placements {
+    bases: std::collections::BTreeMap<u64, Placement>,
+    /// Addresses a descriptor cell currently names. A placement that covers none
+    /// of them changes no cell, so it invalidates nothing.
+    named: std::collections::BTreeSet<u64>,
+}
+
+impl Placements {
+    /// A host resource now covers `[base, end)`. Removes the placements it
+    /// overlaps; true when it replaced one (a re-placement, not a fresh range).
+    pub(crate) fn note(&mut self, base: u64, end: u64, host: usize) -> bool {
+        if base == 0 || end <= base {
+            return false;
+        }
+        let mut replaced = false;
+        // A placement starting at or below `base` may run into the new range.
+        if let Some((&start, placed)) = self.bases.range(..=base).next_back()
+            && placed.end > base
+        {
+            self.bases.remove(&start);
+            replaced = true;
+        } // Every placement starting inside the new range.
+        while let Some((&start, _)) = self.bases.range(base..end).next() {
+            self.bases.remove(&start);
+            replaced = true;
+        }
+        self.bases.insert(base, Placement { end, host });
+        replaced
+    }
+
+    /// One descriptor cell now names `address`.
+    pub(crate) fn name(&mut self, address: u64) {
+        if address != 0 {
+            self.named.insert(address);
+        }
+    }
+
+    /// Whether any address a descriptor cell names lies in `[base, end)`: only then
+    /// does a placement there change a cell.
+    pub(crate) fn names_in(&self, base: u64, end: u64) -> bool {
+        self.named.range(base..end).next().is_some()
+    }
+
+    /// The host resource covering `address`, if a placement there is known.
+    pub(crate) fn covering(&self, address: u64) -> Option<usize> {
+        let (_start, placed) = self.bases.range(..=address).next_back()?;
+        (address < placed.end).then_some(placed.host)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.bases.clear();
+        self.named.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.bases.len()
+    }
+}
+
+/// Counters of the record path, read and reset by the periodic report.
+pub(crate) static RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static REBUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static RESOLVE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The record path's counters, reset by the read: resolves, cache hits, rebuilds,
+/// stale records, rewrites that a window would own, and nanoseconds spent
+/// resolving.
+pub(crate) fn counters() -> (u64, u64, u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        RESOLVES.swap(0, Relaxed),
+        CACHE_HITS.swap(0, Relaxed),
+        REBUILDS.swap(0, Relaxed),
+        STALE.swap(0, Relaxed),
+        WINDOWS.swap(0, Relaxed),
+        RESOLVE_NS.swap(0, Relaxed),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CellForm, GENERATIONS, Record, RecordKind, SAMPLER_WORDS, TAG, VIEW_WORDS, classify,
+        CellForm, CellKey, CellRewrite, GENERATIONS, Placements, Record, RecordKind, SAMPLER_WORDS,
+        TAG, VIEW_WORDS, cell_address, classify, rewrite,
     };
     use crate::hle::rdna_desc::{decode_buffer, decode_image, decode_xbox_image};
 
@@ -490,5 +654,132 @@ mod tests {
     fn only_a_constant_record_has_an_address_and_size() {
         assert_eq!(entry(4, 1).constant_address(), None);
         assert_eq!(entry(4, 1).constant_size(), None);
+    }
+
+    fn cell_key(record: u64, host: usize) -> CellKey {
+        CellKey {
+            record,
+            kind: 1,
+            host,
+            epoch: 7,
+        }
+    }
+
+    #[test]
+    fn a_cell_resolved_to_the_same_key_is_unchanged() {
+        let key = cell_key(0x1000_0002, 0xabc0);
+        assert_eq!(rewrite(Some(key), key, true), CellRewrite::Unchanged);
+        assert_eq!(rewrite(Some(key), key, false), CellRewrite::Unchanged);
+    }
+
+    #[test]
+    fn a_changed_key_while_recording_needs_a_window() {
+        // A table bound twice in one list, with a re-placement between the binds.
+        let first = cell_key(0x1000_0002, 0xabc0);
+        let second = cell_key(0x1000_0002, 0xdef0);
+        assert_eq!(
+            rewrite(Some(first), second, true),
+            CellRewrite::NeedsWindow,
+            "a re-placement under a recording list"
+        );
+        // Two lists with different generations of the same entry.
+        let stale = cell_key(0x1000_0002, 0xabc0);
+        let fresh = cell_key(0x2000_0002, 0xabc0);
+        assert_eq!(rewrite(Some(stale), fresh, true), CellRewrite::NeedsWindow);
+        // Another shader kind for the same record is also a content change.
+        let mut other_kind = first;
+        other_kind.kind = 0;
+        assert_eq!(
+            rewrite(Some(first), other_kind, true),
+            CellRewrite::NeedsWindow
+        );
+    }
+
+    #[test]
+    fn a_changed_key_outside_recording_is_rewritten_in_place() {
+        let first = cell_key(0x1000_0002, 0xabc0);
+        let second = cell_key(0x1000_0002, 0xdef0);
+        assert_eq!(rewrite(Some(first), second, false), CellRewrite::InPlace);
+    }
+
+    #[test]
+    fn a_first_resolution_is_in_place() {
+        assert_eq!(
+            rewrite(None, cell_key(1, 0xabc0), true),
+            CellRewrite::InPlace
+        );
+    }
+
+    #[test]
+    fn a_placement_replaces_only_the_ranges_it_overlaps() {
+        let mut placements = Placements::default();
+        assert!(!placements.note(0x1000, 0x2000, 0xa1), "a fresh range");
+        assert!(!placements.note(0x3000, 0x4000, 0xa2), "a second range");
+        assert_eq!(placements.covering(0x1fff), Some(0xa1));
+        assert_eq!(placements.covering(0x2000), None, "past the end");
+        // A re-placement that overlaps the first range only.
+        assert!(
+            placements.note(0x1800, 0x2800, 0xa3),
+            "the first was replaced"
+        );
+        assert_eq!(placements.covering(0x1900), Some(0xa3));
+        assert_eq!(placements.covering(0x1000), None, "the old range is gone");
+        assert_eq!(placements.covering(0x3000), Some(0xa2), "untouched");
+        // A placement that covers the second range replaces it too.
+        assert!(placements.note(0x2800, 0x5000, 0xa4));
+        assert_eq!(placements.covering(0x3000), Some(0xa4));
+        assert_eq!(placements.len(), 2);
+    }
+
+    #[test]
+    fn a_fresh_placement_reports_no_replacement() {
+        let mut placements = Placements::default();
+        assert!(!placements.note(0x1000, 0x2000, 0xa1));
+        assert!(
+            !placements.note(0x2000, 0x3000, 0xa2),
+            "adjacent, not overlapping"
+        );
+        placements.clear();
+        assert_eq!(placements.covering(0x1800), None);
+    }
+
+    #[test]
+    fn only_a_replacement_under_a_named_address_changes_a_cell() {
+        let mut placements = Placements::default();
+        assert!(!placements.names_in(0x1000, 0x2000), "nothing names it yet");
+        placements.name(0x1800);
+        assert!(placements.names_in(0x1000, 0x2000));
+        assert!(
+            !placements.names_in(0x2000, 0x3000),
+            "past the named address"
+        );
+        // A placement elsewhere does not invalidate the cell at 0x1800.
+        placements.note(0x4000, 0x5000, 0xa1);
+        assert!(placements.names_in(0x1000, 0x2000), "still named");
+    }
+
+    #[test]
+    fn a_constant_cell_names_its_address() {
+        // The 16-byte CBV description: address low, address high, size, pad.
+        let cell = [0x033c_e000u32, 0x3, 0x100, 0];
+        assert_eq!(cell_address(&cell), Some(0x3_033c_e000));
+        assert_eq!(cell_address(&[0u32; 4]), None);
+    }
+
+    #[test]
+    fn a_title_image_and_buffer_cell_name_their_base() {
+        let composite = [
+            0xf6a0_0000u32,
+            0x0000_0002,
+            0x0007_0020,
+            0x3008_0b1a,
+            0x1542_0eff,
+            0x0000_086f,
+            0x0300_0000,
+            0,
+        ];
+        assert_eq!(cell_address(&composite), Some(0x2_f6a0_0000));
+        let vertex = [0x1f9b_b000u32, 0, 0x100, 0x1bcb_6b7d, 0, 0, 0, 0];
+        assert_eq!(cell_address(&vertex), Some(0x1f9b_b000));
     }
 }
