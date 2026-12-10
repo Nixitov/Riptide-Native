@@ -8559,6 +8559,8 @@ fn redirect_views_naming(host: usize, address: u64) -> bool {
     };
     // SAFETY: the registry holds live wrappers.
     let (new_host, new_flags) = unsafe { ((*newest).host, (*newest).desc.flags) };
+    // SAFETY: same wrapper.
+    let new_format = host_resource_desc(unsafe { &(*newest).desc }).format;
     if new_host.is_null() {
         return false;
     }
@@ -8576,12 +8578,14 @@ fn redirect_views_naming(host: usize, address: u64) -> bool {
         else {
             return false;
         };
-        if !view_target_allows(depth, new_flags) {
+        if !view_target_allows(depth, new_flags) || !view_format_allowed(view.words[0], new_format)
+        {
             static INCOMPATIBLE: AtomicU64 = AtomicU64::new(0);
             let n = INCOMPATIBLE.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_multiple_of(1024) {
                 eprintln!(
-                    "D3D12-RESOURCE retire-view-incompatible n={n} handle={handle:#x} depth={depth} flags={new_flags:#x} va={address:#x} (host kept)"
+                    "D3D12-RESOURCE retire-view-incompatible n={n} handle={handle:#x} depth={depth} flags={new_flags:#x} view_fmt={:#x} res_fmt={new_format:#x} va={address:#x} (host kept)",
+                    view.words[0]
                 );
             }
             return false;
@@ -35307,6 +35311,74 @@ fn retirement_release_refusal(
     }
 }
 
+/// Whether a view with `view_format` may be created over a resource whose host
+/// format is `resource_format`. D3D12 only allows the same family (and only
+/// same-sized members); without a family table the safe rule is an exact match.
+/// A view the rule refuses keeps its old host alive instead of creating an
+/// invalid view (id=38 removed the device on WARP).
+fn view_format_allowed(view_format: u32, resource_format: u32) -> bool {
+    view_format == resource_format
+}
+
+#[cfg(test)]
+mod view_format_tests {
+    use super::view_format_allowed;
+
+    #[test]
+    fn an_rtv_format_from_another_family_is_refused() {
+        // screen warpD-b: R8G8B8A8_UNORM (0x1c) over R32G32B32A32_FLOAT (0x2).
+        assert!(!view_format_allowed(0x1c, 0x2));
+        assert!(view_format_allowed(0x1c, 0x1c));
+        assert!(!view_format_allowed(0x2, 0x1c));
+    }
+}
+
+/// Remove every wrapper mapping to `host` and mark those wrappers retired, so a
+/// later stamp redirects or revives instead of naming the freed resource. The
+/// registry can hold more than one wrapper for a host (re-placement, reuse).
+fn unmap_host_everywhere(host: usize) {
+    if host == 0 {
+        return;
+    }
+    let victims: Vec<*mut ResourceObject> = {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry
+            .iter()
+            .filter_map(|&entry| {
+                let pointer = entry as *mut ResourceObject;
+                if pointer.is_null() {
+                    return None;
+                }
+                // SAFETY: the registry holds live wrappers.
+                (unsafe { (*pointer).host as usize } == host).then_some(pointer)
+            })
+            .collect()
+    };
+    for pointer in victims {
+        // SAFETY: the registry says the wrapper is live.
+        let (bytes, address, desc) = unsafe {
+            (
+                (*pointer).host_bytes,
+                (*pointer).title_address,
+                (*pointer).desc,
+            )
+        };
+        mark_retired(
+            pointer,
+            RetiredBacking {
+                host,
+                bytes,
+                address,
+                desc,
+            },
+        );
+        // SAFETY: same wrapper, still registered.
+        unsafe { (*pointer).host = std::ptr::null_mut() };
+    }
+}
+
 /// Release what has been superseded for two submit boundaries. Called at a
 /// submit start, so the submit that could still name it has had its fence wait.
 fn release_superseded_resources() {
@@ -35438,6 +35510,11 @@ fn release_superseded_resources() {
         } else {
             retire_cells_naming(item.host);
         }
+        // Every wrapper still mapping to this host is marked retired and loses
+        // the pointer before the memory goes: one host can have several wrappers
+        // (re-placement, reuse), and a stale mapping is a use-after-free
+        // (18 D3D12-RELEASE-VIOLATION at stamp_use).
+        unmap_host_everywhere(item.host);
         // SAFETY: the host resource of an unregistered loader-owned wrapper;
         // both submit boundaries that could name it have passed.
         unsafe { host_release(item.host as *mut c_void) };
@@ -35596,6 +35673,7 @@ where
 
 static RETIREMENT: OnceLock<Mutex<RetirementState>> = OnceLock::new();
 static HOST_BACKING_RETIRED: AtomicU64 = AtomicU64::new(0);
+static HOST_BACKING_RETIRED_DUP: AtomicU64 = AtomicU64::new(0);
 static HOST_BACKING_RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
 static HOST_BACKING_REVIVED: AtomicU64 = AtomicU64::new(0);
 static LAZY_DEFERRED: AtomicU64 = AtomicU64::new(0);
@@ -35701,7 +35779,16 @@ fn stamp_use(resource: *mut ResourceObject, frame: u64) {
     if !retired && !deferred {
         // SAFETY: the registry holds live wrappers.
         let host = unsafe { (*resource).host as usize };
-        note_released_reference(host, "stamp_use");
+        if released_hosts_contains(host) {
+            // A released pointer is not a resource. Outside a recording list
+            // revive from the stored description; inside one, the caller's
+            // redirect decision substitutes the newest at the VA.
+            note_released_reference(host, "stamp_use");
+            if !in_list_recording() {
+                revive_backing(resource);
+            }
+            return;
+        }
         if host != 0 {
             let list = CURRENT_LIST.with(|cell| cell.get());
             if list != 0 {
@@ -35958,6 +36045,27 @@ fn retire_title_backing(resource: *mut ResourceObject) -> bool {
     // a dead descriptor (screen-addr-b/b2 title erase walk, screen-addr-iso
     // OMSetRenderTargets). Mark for redirection only, and remember the bytes
     // that name this host so a mirror moves them to the newest backing.
+    // One host, one retirement: a second item for the same host would double the
+    // bookkeeping and the release (7 `already-released` refusals on WARP).
+    {
+        let queue = superseded_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if queue
+            .retired
+            .iter()
+            .chain(queue.aging.iter())
+            .any(|item| item.host == host as usize)
+        {
+            let n = HOST_BACKING_RETIRED_DUP.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 {
+                eprintln!(
+                    "D3D12-RESOURCE retire-duplicate n={n} va={address:#x} host={host:p} (already queued)"
+                );
+            }
+            return false;
+        }
+    }
     note_retired_words(host as usize, gpu, address, bytes);
     mark_retired(
         resource,
@@ -36587,9 +36695,25 @@ mod address_copy_tests {
     }
 
     #[test]
+    fn releasing_a_host_unmaps_every_wrapper_that_points_at_it() {
+        let pointer = wrapper(0x0fff_3000, 0x000b_9000_3000, 0, 0x1000);
+        register_resource(pointer);
+        unmap_host_everywhere(0x0fff_3000);
+        // The old wrapper never yields the released host again: stamp_use sees
+        // a null host and a retired wrapper, and redirects or revives.
+        assert!(unsafe { (*pointer).host }.is_null());
+        assert!(resource_retired(pointer));
+        retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take_retired(pointer as usize);
+        unregister_resource(pointer);
+        // SAFETY: the Box came from `Box::into_raw` in `wrapper`.
+        unsafe { drop(Box::from_raw(pointer)) };
+    }
+
+    #[test]
     fn a_deferred_placement_retires_by_dropping_its_record_only() {
-        // A deferred placement has host null / GPU 0 by design (0fb2af5b):
-        // retiring it must not release anything, only drop the record.
         let wrapper = Box::new(ResourceObject {
             vtable: std::ptr::null(),
             bits: 0,
