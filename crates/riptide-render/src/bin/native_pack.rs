@@ -736,7 +736,7 @@ fn fingerprint(
     node_mask: u32,
     pso_flags: u32,
 ) -> Result<(), String> {
-    if riptide_render::host::configure_default().is_none() {
+    if apply_default_profile().is_none() {
         eprintln!("NATIVE-PACK host unknown; fingerprint keeps no host wave limit");
     }
     let fingerprint = riptide_shader::emit::translation_fingerprint();
@@ -793,6 +793,14 @@ fn merge_packs(output: PathBuf, existing: PathBuf, containers: Vec<String>) {
 /// The default adapter's wave profile, or the translator's unknown-host default
 /// (wave 0) when there is no adapter. A wave-0 pack matches neither a 32-lane
 /// nor a 64-lane host, so the caller still warns instead of assuming one.
+fn apply_default_profile() -> Option<HostWaves> {
+    if let Some(profile) = caps_profile(std::env::var("RIPTIDE_PACK_CAPS").ok().as_deref()) {
+        riptide_render::host::apply(profile);
+        return Some(profile);
+    }
+    riptide_render::host::configure_default()
+}
+
 fn caps_profile(setting: Option<&str>) -> Option<HostWaves> {
     (setting == Some("warp")).then_some(HostWaves {
         vendor: 0x1414,
@@ -808,7 +816,7 @@ fn default_profile() -> HostWaves {
         eprintln!("NATIVE-PACK caps=warp profile vendor=0x1414 wave=0");
         return profile;
     }
-    match riptide_render::host::configure_default() {
+    match apply_default_profile() {
         Some(profile) => profile,
         None => {
             eprintln!("NATIVE-PACK host unknown; translator keeps no host wave limit");
@@ -1359,7 +1367,7 @@ fn merge_manifest_with_profile(
 }
 
 fn single_pack(input: PathBuf, output: PathBuf, node_mask: u32, pso_flags: u32) {
-    if riptide_render::host::configure_default().is_none() {
+    if apply_default_profile().is_none() {
         eprintln!("NATIVE-PACK host unknown; translator keeps no host wave limit");
     }
     let container = match std::fs::read(&input) {
@@ -2008,7 +2016,7 @@ mod tests {
         let (empty, _) = riptide_pack::PackBuilder::default().build().unwrap();
         std::fs::write(&existing, empty).unwrap();
         // The CLI configures the host before it derives the fingerprint.
-        riptide_render::host::configure_default();
+        super::apply_default_profile();
         std::fs::write(
             super::fingerprint_path(&existing),
             format!(
@@ -2125,7 +2133,7 @@ mod tests {
         let _host = HostGuard::new();
         let dir = merge_dir("manifest-sidecar");
         let existing = existing_empty_pack(&dir);
-        riptide_render::host::configure_default();
+        super::apply_default_profile();
         std::fs::write(
             super::fingerprint_path(&existing),
             format!(
@@ -2236,7 +2244,7 @@ mod tests {
         let _host = HostGuard::new();
         let dir = merge_dir("manifest-malformed");
         let existing = existing_empty_pack(&dir);
-        riptide_render::host::configure_default();
+        super::apply_default_profile();
         std::fs::write(
             super::fingerprint_path(&existing),
             format!(
