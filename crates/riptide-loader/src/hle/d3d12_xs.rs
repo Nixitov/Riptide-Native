@@ -34914,6 +34914,14 @@ const RETIRE_PER_SCAN: u64 = 512;
 
 static RETIRE_SCAN_FRAME: AtomicU64 = AtomicU64::new(0);
 
+/// `RIPTIDE_RETIRE_TARGETS=1`: also retire write-heavy targets. Off: a retired
+/// depth+UAV parent leaves its colour twins alive, and the measured overlap run
+/// crashed inside a host UAV create at present ~320 with targets included.
+fn retire_targets_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RIPTIDE_RETIRE_TARGETS").is_some())
+}
+
 /// One bounded overlap sweep per frame. A Fenwick tree over registration order
 /// answers "does a newer live placement overlap this console range" in
 /// `O(n log n)`. Retirement removes every descriptor cell naming the host first
@@ -34996,6 +35004,9 @@ fn retire_superseded_backings() {
         // SAFETY: the snapshot entry is a live registered wrapper.
         let object = unsafe { &*pointer };
         if object.loader_owned || object.page_key != 0 || object.host.is_null() {
+            continue;
+        }
+        if is_target(&object.desc) && !retire_targets_enabled() {
             continue;
         }
         let last_use = retirement()
