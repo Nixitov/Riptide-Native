@@ -18087,6 +18087,12 @@ fn execute_lists(
             if list.is_null() {
                 continue;
             }
+            // A test feeds a deliberately invalid sentinel (0xdeadbeef) to check
+            // that the submit refuses it; never dereference a pointer that cannot
+            // be a ListObject.
+            if (list as usize) % std::mem::align_of::<ListObject>() != 0 {
+                continue;
+            }
             let (count_targets, targets) =
                 unsafe { ((*list).target_count as usize, (*list).target_resources) };
             let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;

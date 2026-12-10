@@ -9,8 +9,8 @@ use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualAlloc, VirtualProtect,
-    FILE_MAP_ALL_ACCESS, MEM_RESET, PAGE_NOACCESS, PAGE_READWRITE,
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_RESET, MapViewOfFile, PAGE_NOACCESS,
+    PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualProtect,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -53,12 +53,18 @@ fn main() {
         )
     };
     if mapping.is_null() || mapping == INVALID_HANDLE_VALUE {
-        println!("SLICE-SECTION create-mapping failed err={}", std::io::Error::last_os_error());
+        println!(
+            "SLICE-SECTION create-mapping failed err={}",
+            std::io::Error::last_os_error()
+        );
         return;
     }
     let mapped = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, SIZE) };
     if mapped.Value.is_null() {
-        println!("SLICE-SECTION map-view failed err={}", std::io::Error::last_os_error());
+        println!(
+            "SLICE-SECTION map-view failed err={}",
+            std::io::Error::last_os_error()
+        );
         return;
     }
     let view = mapped.Value as *mut u8;
@@ -80,7 +86,11 @@ fn main() {
 
     let reset = unsafe { VirtualAlloc(view as *const c_void, SIZE, MEM_RESET, PAGE_READWRITE) };
     let avail3 = avail();
-    let reset_result = format!("ok={} avail_delta={}", !reset.is_null(), avail3 as i64 - avail1 as i64);
+    let reset_result = format!(
+        "ok={} avail_delta={}",
+        !reset.is_null(),
+        avail3 as i64 - avail1 as i64
+    );
 
     let mut offer_result = "absent".to_string();
     if let Some(call) = offer {
@@ -91,7 +101,8 @@ fn main() {
     }
 
     let mut protect = 0u32;
-    let noaccess = unsafe { VirtualProtect(view as *const c_void, SIZE, PAGE_NOACCESS, &mut protect) };
+    let noaccess =
+        unsafe { VirtualProtect(view as *const c_void, SIZE, PAGE_NOACCESS, &mut protect) };
     let protect_result = format!("ok={} old={protect:#x}", noaccess != 0);
 
     println!(

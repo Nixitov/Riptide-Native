@@ -406,6 +406,12 @@ pub(crate) fn mark_gpu_written(address: usize) {
 pub(crate) static REDISCARDS: AtomicU64 = AtomicU64::new(0);
 
 fn install_handler() {
+    // A test process is shared with tests that deliberately fault and abort:
+    // a process-wide first-chance handler there turns an unrelated fault into a
+    // fast-fail. The tests drive `handle_fault_for_test` instead.
+    if cfg!(test) {
+        return;
+    }
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| unsafe {
         AddVectoredExceptionHandler(1, Some(handler));
