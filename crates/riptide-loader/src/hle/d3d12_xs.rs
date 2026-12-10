@@ -14155,8 +14155,9 @@ fn refresh_constant_uploads() {
     let _title_map = crate::hle::title_map::title_map().read();
     // Host resources are released before the constant locks: nulling their
     // cells takes DESC_WRITE_LOCK (rank 20), which must come before
-    // CONSTANT_REFRESH (30) and the book (40).
-    release_superseded_resources();
+    // CONSTANT_REFRESH (30) and the book (40). The release itself runs at
+    // present (after the frame's fence): a list recorded before a retirement and
+    // submitted after it must not outlive its host (screen-addr-b4/b5/b6).
     retire_superseded_backings();
     let _order = crate::hle::lock_order::enter(crate::hle::lock_order::CONSTANT_REFRESH);
     let _refresh = CONSTANT_REFRESH
@@ -21220,6 +21221,9 @@ extern "system" fn queue_present_x(
     }
     probe_device_removed(device, "Queue.PresentX");
     oracle_after_call(host, "Queue.PresentX");
+    // One frame is submitted and fenced: releasing a superseded host now cannot
+    // invalidate a list the title recorded before the retirement.
+    release_superseded_resources();
     status
 }
 
