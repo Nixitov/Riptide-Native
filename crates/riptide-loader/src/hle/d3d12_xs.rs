@@ -35248,6 +35248,19 @@ fn mark_released_host(host: usize) {
     set.insert(host);
 }
 
+/// A new host resource now lives at `host`: COM reuses freed addresses, so the
+/// released-pointer set must forget it or every later reference looks like a
+/// use-after-free (the control run showed 416 such false positives).
+fn mark_live_host(host: usize) {
+    if host == 0 {
+        return;
+    }
+    released_hosts()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&host);
+}
+
 /// A released host is still being referenced: the release scheduler let it go
 /// too early (or a path bypassed it). Loud, never silent.
 fn note_released_reference(host: usize, site: &'static str) {
@@ -36695,6 +36708,15 @@ mod address_copy_tests {
     }
 
     #[test]
+    fn a_new_host_at_a_reused_address_is_not_released() {
+        mark_released_host(0x0fff_4000);
+        assert!(released_hosts_contains(0x0fff_4000));
+        // COM reuses freed addresses: a new resource there clears the flag.
+        mark_live_host(0x0fff_4000);
+        assert!(!released_hosts_contains(0x0fff_4000));
+    }
+
+    #[test]
     fn releasing_a_host_unmaps_every_wrapper_that_points_at_it() {
         let pointer = wrapper(0x0fff_3000, 0x000b_9000_3000, 0, 0x1000);
         register_resource(pointer);
@@ -37048,6 +37070,7 @@ fn page_backing_acquire(
             page_key * PAGE_BYTES
         );
     }
+    mark_live_host(host as usize);
     Some((host as usize, gpu))
 }
 
@@ -40295,6 +40318,7 @@ fn create_host_backing(
     };
     // SAFETY: a host resource.
     let gpu_address = unsafe { gpu(host_resource) };
+    mark_live_host(host_resource as usize);
     Some((
         host_resource,
         gpu_address,
