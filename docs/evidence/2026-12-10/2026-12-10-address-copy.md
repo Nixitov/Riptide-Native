@@ -379,3 +379,21 @@ Nulling must wait until no list that may bind the handle can run, i.e. per-view
 last-use tracking (record the handle against the list at bind, null after that
 list is submitted and its fence completes). Hold policy restored; 855 tests.
 
+
+### View/bind stamping and the 1500 pair (abbc0a45)
+
+Depth binds (OMSetRenderTargets) and every injected ResourceBarrier now name the
+host for the current list (stamp_host/stamp_host_for_view); RTV binds and ClearRTV
+already did via stamp_use. Nulling of unrebuilt views stays reverted (the frame-3
+removal). Pair on WARP, debug off, DRED on, STOP 1500:
+
+| live GB @600/@1020/@1380 | VRAM GB | wall |
+|---|---|---|
+| control 5.63/6.04/6.63 | 6.69/7.61/8.89 | 37.6 ms/frame |
+| B 5.25/5.55/6.21 | 6.30/7.07/8.45 | 44.1 ms/frame |
+
+Both STOP-AT-FRAME 1500, no guard, no removal. B: 6 released, 0
+D3D12-RELEASE-VIOLATION, 20 retire-view-incompatible (held),
+D3D12-RETIRED-VIEW-BOUND 0. Saving 0.38-0.49 GB live, 0.39-0.54 GB VRAM,
+all from lazy backing; release still frees ~12 MB because the views are held.
+
