@@ -1405,6 +1405,8 @@ fn report_at(frame: u64, due: bool) {
     let window = now.window(*earlier);
     *earlier = now;
     eprintln!("{}", render(frame, window));
+    let (retired, bytes, revived, pending) = crate::hle::d3d12_xs::host_backing_counters();
+    eprintln!("HOST-BACKING retired={retired} bytes={bytes} revived={revived} pending={pending}");
     let (eligible, count) = crate::hle::d3d12_xs::gpu_only_counters();
     let (
         decommits,

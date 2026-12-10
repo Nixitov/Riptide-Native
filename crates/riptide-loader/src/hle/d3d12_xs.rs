@@ -6191,16 +6191,27 @@ fn host_view_resource(label: &'static str, resource: *mut ResourceObject) -> Opt
     }
     // SAFETY: `title_pointer` checked the whole wrapper is a readable committed
     // range and the vtable check below proves it is ours.
-    let object = unsafe { &*resource };
+    let (vtable, initial_host) = unsafe { ((*resource).vtable, (*resource).host) };
     let expected = resource_vtable().0.as_ptr();
-    if object.vtable != expected || object.host.is_null() {
+    if vtable != expected {
         readback_note(format_args!(
-            "D3D12-VIEW {label} reject resource={resource:p} vtable={:p} expected={expected:p} host={:#x}",
-            object.vtable, object.host as usize
+            "D3D12-VIEW {label} reject resource={resource:p} vtable={vtable:p} expected={expected:p} host={:#x}",
+            initial_host as usize
         ));
         return None;
     }
-    Some(object.host)
+    // Every view creation (SRV/UAV/RTV/DSV) and the copy src/dst resolve through
+    // here: record the use, which also revives a retired backing.
+    stamp_use(resource, frame_count());
+    // SAFETY: the wrapper is live; a revival above may have just written `host`.
+    let host = unsafe { (*resource).host };
+    if host.is_null() {
+        readback_note(format_args!(
+            "D3D12-VIEW {label} reject resource={resource:p} vtable={vtable:p} expected={expected:p} host=0x0"
+        ));
+        return None;
+    }
+    Some(host)
 }
 
 /// Translate a title CPU handle to the host heap and enforce the **shadow**
@@ -13675,6 +13686,7 @@ fn refresh_constant_uploads() {
     // cells takes DESC_WRITE_LOCK (rank 20), which must come before
     // CONSTANT_REFRESH (30) and the book (40).
     release_superseded_resources();
+    retire_superseded_backings();
     let _order = crate::hle::lock_order::enter(crate::hle::lock_order::CONSTANT_REFRESH);
     let _refresh = CONSTANT_REFRESH
         .lock()
@@ -24092,12 +24104,21 @@ extern "system" fn list_targets(
                 return E_INVALIDARG as u32 as u64;
             };
             converted[index] = HostCpuDescriptorHandle { ptr: host_handle };
-            let resource = rtv_resources()
+            let mut resource = rtv_resources()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .get(&title)
                 .copied()
                 .unwrap_or(0);
+            // A bound target is a use: refresh its idle clock and revive a
+            // retired backing (the target map then names the new host).
+            if resource != 0
+                && let Some(pointer) = resource_pointer_by_host(resource)
+            {
+                stamp_use(pointer, frame_count());
+                // SAFETY: the registry holds live wrappers.
+                resource = unsafe { (*pointer).host as usize };
+            }
             // SAFETY: checked non-null; the list lives for the call.
             unsafe {
                 (*this).target_handles[index] = title;
@@ -34418,6 +34439,474 @@ fn release_superseded_resources() {
     }
 }
 
+/// A title-owned backing the retirement scan released. The console
+/// `ResourceObject` wrapper survives (the title still holds its pointer), so a
+/// later reference can recreate the backing from the stored description.
+#[derive(Clone, Copy)]
+struct RetiredBacking {
+    /// The host `ID3D12Resource` pointer at retirement, for remapping the
+    /// target map a view created earlier still names.
+    host: usize,
+    /// Its allocation size, for the revive gauge and the log.
+    bytes: u64,
+    /// The console VA it backed.
+    address: u64,
+    /// The console description a revival recreates the backing from.
+    desc: ResourceDesc,
+}
+
+#[derive(Default)]
+struct RetirementState {
+    /// `ResourceObject` pointer -> (last frame that named it, completed submits
+    /// at that moment). `SUBMITS` advances only after a submit fence completes.
+    last_use: HashMap<usize, (u64, u64)>,
+    /// Retired wrappers whose backing is gone, waiting for a later reference.
+    retired: HashMap<usize, RetiredBacking>,
+}
+
+impl RetirementState {
+    fn stamp(&mut self, key: usize, frame: u64, submits: u64) {
+        let entry = self.last_use.entry(key).or_insert((frame, submits));
+        entry.0 = frame;
+        entry.1 = submits;
+    }
+
+    fn retire(&mut self, key: usize, backing: RetiredBacking) {
+        self.retired.insert(key, backing);
+    }
+
+    fn is_retired(&self, key: usize) -> bool {
+        self.retired.contains_key(&key)
+    }
+
+    fn take_retired(&mut self, key: usize) -> Option<RetiredBacking> {
+        self.retired.remove(&key)
+    }
+
+    fn pending(&self) -> u64 {
+        self.retired.len() as u64
+    }
+}
+
+static RETIREMENT: OnceLock<Mutex<RetirementState>> = OnceLock::new();
+static HOST_BACKING_RETIRED: AtomicU64 = AtomicU64::new(0);
+static HOST_BACKING_RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
+static HOST_BACKING_REVIVED: AtomicU64 = AtomicU64::new(0);
+
+fn retirement() -> &'static Mutex<RetirementState> {
+    RETIREMENT.get_or_init(|| Mutex::new(RetirementState::default()))
+}
+
+/// `RIPTIDE_RETIRE_FRAMES` (default 120): how many frames a covered backing
+/// must go unnamed before it is released. `0` disables retirement.
+fn retire_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        match std::env::var("RIPTIDE_RETIRE_FRAMES")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+        {
+            Some(0) => u64::MAX,
+            Some(frames) => frames,
+            None => 120,
+        }
+    })
+}
+
+/// The retirement rule for one backing. A resource that was never named stays:
+/// its use is unknown, so the safe answer is to keep its backing.
+fn retirement_due(last_use: Option<(u64, u64)>, frame: u64, frames: u64, submits_now: u64) -> bool {
+    match last_use {
+        Some((last_frame, last_submit)) => {
+            frame.saturating_sub(last_frame) >= frames && submits_now > last_submit
+        }
+        None => false,
+    }
+}
+
+fn retirement_eligible(
+    covered: bool,
+    last_use: Option<(u64, u64)>,
+    frame: u64,
+    frames: u64,
+    submits_now: u64,
+) -> bool {
+    covered && retirement_due(last_use, frame, frames, submits_now)
+}
+
+/// Whether `[new_start, new_end)` fully contains `[old_start, old_end)`. The
+/// sweep enforces the same start rule with its sorted order; this names the rule
+/// the tests pin.
+#[cfg(test)]
+fn range_covered(new_start: u64, new_end: u64, old_start: u64, old_end: u64) -> bool {
+    new_end > new_start && new_start <= old_start && new_end >= old_end
+}
+
+/// The console range a registered backing covers. A texture's console
+/// description carries no allocation, so its host allocation size stands in.
+fn resource_range_bytes(object: &ResourceObject) -> u64 {
+    if object.host_bytes != 0 {
+        object.host_bytes
+    } else if object.desc.dimension == 1 {
+        object.desc.width
+    } else {
+        0
+    }
+}
+
+/// Record that `resource` was named in `frame` at the current completed-submit
+/// count. A retired wrapper is recreated here, before the caller reads its host.
+fn stamp_use(resource: *mut ResourceObject, frame: u64) {
+    if resource.is_null() {
+        return;
+    }
+    let key = resource as usize;
+    let submits = SUBMITS.load(Ordering::Relaxed);
+    let retired = {
+        let mut state = retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.stamp(key, frame, submits);
+        state.is_retired(key)
+    };
+    if retired {
+        revive_backing(resource);
+    }
+}
+
+/// The counters of the retirement pass, `(retired, bytes, revived, pending)`.
+pub(crate) fn host_backing_counters() -> (u64, u64, u64, u64) {
+    let pending = retirement()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .pending();
+    (
+        HOST_BACKING_RETIRED.load(Ordering::Relaxed),
+        HOST_BACKING_RETIRED_BYTES.load(Ordering::Relaxed),
+        HOST_BACKING_REVIVED.load(Ordering::Relaxed),
+        pending,
+    )
+}
+
+/// Recreate a retired wrapper's backing from its stored description. The content
+/// is not restored: on the console the newer placement already overwrote the
+/// bytes. Returns whether a new host resource was created.
+fn revive_backing(resource: *mut ResourceObject) -> bool {
+    if resource.is_null() {
+        return false;
+    }
+    let key = resource as usize;
+    let record = {
+        let mut state = retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.take_retired(key)
+    };
+    let Some(record) = record else {
+        return false;
+    };
+    // SAFETY: the pointer is a live registered wrapper; every caller resolves it
+    // from the resource registry.
+    let (device, page_key) = unsafe { ((*resource).device, (*resource).page_key) };
+    if page_key != 0 || device.is_null() {
+        retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retire(key, record);
+        return false;
+    }
+    // SAFETY: the device lives with its resources.
+    let host_device = unsafe { (*device).host };
+    if host_device.is_null() {
+        retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retire(key, record);
+        return false;
+    }
+    let desc = record.desc;
+    let layout = if desc.dimension == 1 { 1 } else { 0 };
+    // SAFETY: a live device wrapper. A fresh backing starts COMMON; the title's
+    // barriers after the reference move it to the state it needs.
+    let Some((host, gpu, bytes, _alignment, _heap)) =
+        create_host_backing(unsafe { &*device }, &desc, layout, std::ptr::null())
+    else {
+        retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retire(key, record);
+        return false;
+    };
+    // SAFETY: no other borrow of this wrapper is live at this point.
+    unsafe {
+        (*resource).host = host;
+        (*resource).gpu_address = gpu;
+        (*resource).host_bytes = bytes;
+    }
+    crate::hle::cpu_profile::note_host_resource_created(bytes);
+    // A target view created before retirement still names the old host
+    // resource; point it at the new one so a later bind uses the revival.
+    if record.host != 0 {
+        let mut targets = rtv_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for value in targets.values_mut() {
+            if *value == record.host {
+                *value = host as usize;
+            }
+        }
+    }
+    let n = HOST_BACKING_REVIVED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 {
+        eprintln!(
+            "D3D12-RESOURCE host-backing revived n={n} va={:#x} host={host:p} gpu={gpu:#x} bytes={bytes} was={} from={}",
+            record.address,
+            record.bytes,
+            crate::boot::describe(crate::thunks::caller())
+        );
+    }
+    true
+}
+
+/// Release one title-owned backing whose console range a newer placement now
+/// covers. The wrapper stays registered so a later reference can revive it.
+fn retire_title_backing(resource: *mut ResourceObject) -> bool {
+    if resource.is_null() {
+        return false;
+    }
+    // SAFETY: the caller found this pointer in the registry, which holds live
+    // wrappers, on the thread that owns the device.
+    let (host, bytes, address, desc, page_key, loader_owned) = unsafe {
+        (
+            (*resource).host,
+            (*resource).host_bytes,
+            (*resource).title_address,
+            (*resource).desc,
+            (*resource).page_key,
+            (*resource).loader_owned,
+        )
+    };
+    if loader_owned || page_key != 0 || host.is_null() {
+        return false;
+    }
+    // A live descriptor cell may still name this host resource. Null those
+    // cells before the memory goes away.
+    null_cells_naming(host as usize);
+    // SAFETY: clear the host pointer so nothing can release it twice; the
+    // wrapper stays registered and is marked retired for revival.
+    unsafe { (*resource).host = std::ptr::null_mut() };
+    retirement()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retire(
+            resource as usize,
+            RetiredBacking {
+                host: host as usize,
+                bytes,
+                address,
+                desc,
+            },
+        );
+    // The same two-submit-boundary aging the superseded queue gives loader
+    // resources: any submitted list that still names the old host has had its
+    // fence wait before the release runs.
+    superseded_resources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retired
+        .push(SupersededResource {
+            host: host as usize,
+            bytes,
+            address,
+            kind: "title-superseded",
+        });
+    let n = HOST_BACKING_RETIRED.fetch_add(1, Ordering::Relaxed) + 1;
+    HOST_BACKING_RETIRED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    if n <= 16 || n.is_multiple_of(1024) {
+        eprintln!("D3D12-RESOURCE host-backing retired n={n} va={address:#x} bytes={bytes}");
+    }
+    true
+}
+
+/// Fenwick tree prefix-max helpers for the coverage sweep: `raise` stores a
+/// value at a point, `max` answers the maximum over a prefix.
+fn fenwick_raise(tree: &mut [u64], mut index: usize, value: u64) {
+    while index < tree.len() {
+        tree[index] = tree[index].max(value);
+        index += index & index.wrapping_neg();
+    }
+}
+
+fn fenwick_max(tree: &[u64], mut index: usize) -> u64 {
+    let mut best = 0u64;
+    while index > 0 {
+        best = best.max(tree[index]);
+        index -= index & index.wrapping_neg();
+    }
+    best
+}
+
+/// A registry bigger than this is not swept: the pass must stay bounded.
+const RETIRE_SCAN_LIMIT: usize = 65_536;
+/// At most this many backings are released per frame.
+const RETIRE_PER_SCAN: u64 = 512;
+
+static RETIRE_SCAN_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// One bounded coverage sweep per frame. Walking the registry newest-to-oldest
+/// through a Fenwick tree answers "is this range inside a newer live placement"
+/// in `O(n log n)` for the whole registry.
+fn retire_superseded_backings() {
+    let frame = frame_count();
+    if frame == 0 {
+        return;
+    }
+    if RETIRE_SCAN_FRAME.swap(frame, Ordering::Relaxed) == frame {
+        return;
+    }
+    let pointers: Vec<usize> = resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if pointers.len() > RETIRE_SCAN_LIMIT {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            eprintln!(
+                "D3D12-RESOURCE retire scan skipped: registry {} > {RETIRE_SCAN_LIMIT}",
+                pointers.len()
+            );
+        });
+        return;
+    }
+    let len = pointers.len();
+    let mut placements: Vec<(u64, u64, usize)> = Vec::new();
+    for (order, &entry) in pointers.iter().enumerate() {
+        let pointer = entry as *mut ResourceObject;
+        if pointer.is_null() {
+            continue;
+        }
+        // SAFETY: the registry holds live wrappers.
+        let object = unsafe { &*pointer };
+        if object.title_address == 0 || object.host.is_null() || object.page_key != 0 {
+            continue;
+        }
+        let size = resource_range_bytes(object);
+        if size == 0 {
+            continue;
+        }
+        placements.push((
+            object.title_address,
+            object.title_address.saturating_add(size),
+            order,
+        ));
+    }
+    if placements.len() < 2 {
+        return;
+    }
+    placements.sort_unstable_by_key(|placement| placement.0);
+    let frames = retire_frames();
+    let submits_now = SUBMITS.load(Ordering::Relaxed);
+    let mut tree = vec![0u64; len + 1];
+    let mut retired = 0u64;
+    let mut index = 0usize;
+    while index < placements.len() && retired < RETIRE_PER_SCAN {
+        let start = placements[index].0;
+        let mut group_end = index;
+        while group_end < placements.len() && placements[group_end].0 == start {
+            let (_, range_end, order) = placements[group_end];
+            fenwick_raise(&mut tree, len - order, range_end);
+            group_end += 1;
+        }
+        for placement in &placements[index..group_end] {
+            if retired >= RETIRE_PER_SCAN {
+                break;
+            }
+            let (_, range_end, order) = *placement;
+            let covered = fenwick_max(&tree, len - order - 1) >= range_end;
+            if !covered {
+                continue;
+            }
+            let pointer = pointers[order] as *mut ResourceObject;
+            // SAFETY: the snapshot entry is a live registered wrapper.
+            let object = unsafe { &*pointer };
+            if object.loader_owned || object.page_key != 0 || object.host.is_null() {
+                continue;
+            }
+            let last_use = retirement()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .last_use
+                .get(&(pointer as usize))
+                .copied();
+            if retirement_eligible(true, last_use, frame, frames, submits_now)
+                && retire_title_backing(pointer)
+            {
+                retired += 1;
+            }
+        }
+        index = group_end;
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    fn backing() -> RetiredBacking {
+        RetiredBacking {
+            host: 0x1000,
+            bytes: 4096,
+            address: 0x000b_4380_0000,
+            desc: ResourceDesc::default(),
+        }
+    }
+
+    #[test]
+    fn a_covered_idle_backing_whose_last_fence_completed_is_retired() {
+        assert!(retirement_eligible(true, Some((100, 5)), 220, 120, 6));
+    }
+
+    #[test]
+    fn a_covered_backing_used_within_the_window_is_kept() {
+        assert!(!retirement_eligible(true, Some((150, 5)), 220, 120, 6));
+    }
+
+    #[test]
+    fn a_backing_whose_last_submit_fence_has_not_completed_is_kept() {
+        assert!(!retirement_eligible(true, Some((100, 5)), 300, 120, 5));
+    }
+
+    #[test]
+    fn an_uncovered_backing_is_kept_even_when_idle() {
+        assert!(!retirement_eligible(false, Some((100, 5)), 300, 120, 9));
+    }
+
+    #[test]
+    fn a_backing_with_no_recorded_use_is_kept() {
+        assert!(!retirement_eligible(true, None, 300, 120, 9));
+    }
+
+    #[test]
+    fn only_a_newer_range_that_contains_the_old_one_covers_it() {
+        assert!(range_covered(0x1000, 0x3000, 0x1800, 0x2800));
+        assert!(!range_covered(0x2000, 0x3000, 0x1000, 0x2800));
+        assert!(!range_covered(0x1000, 0x2000, 0x1800, 0x2800));
+    }
+
+    #[test]
+    fn a_retired_backing_is_pending_until_it_is_taken_for_revival() {
+        let mut state = RetirementState::default();
+        state.stamp(7, 300, 9);
+        assert_eq!(state.last_use.get(&7), Some(&(300, 9)));
+        state.retire(7, backing());
+        assert!(state.is_retired(7));
+        assert_eq!(state.pending(), 1);
+        assert!(state.take_retired(7).is_some());
+        assert!(!state.is_retired(7));
+        assert_eq!(state.pending(), 0);
+    }
+}
+
 /// `RIPTIDE_PAGE_POOL=1`: every buffer placement that fits in one console
 /// 64 KiB page shares that page's single host backing, with the placement's
 /// page offset carried by its GPU address. Off by default.
@@ -35096,9 +35585,19 @@ fn existing_placement(
             continue;
         }
         // SAFETY: the registry only holds live resource objects.
-        let (placed, owner, have) =
-            unsafe { ((*pointer).title_address, (*pointer).device, (*pointer).desc) };
-        if std::ptr::eq(owner, device) && reusable_existing(placed, address, want, &have) {
+        let (placed, owner, have, host) = unsafe {
+            (
+                (*pointer).title_address,
+                (*pointer).device,
+                (*pointer).desc,
+                (*pointer).host,
+            )
+        };
+        // A retired wrapper has no backing: a new placement must not reuse it.
+        if !host.is_null()
+            && std::ptr::eq(owner, device)
+            && reusable_existing(placed, address, want, &have)
+        {
             return Some(pointer);
         }
     }
@@ -35510,23 +36009,28 @@ fn resource_for_placed_view(
 }
 
 fn resource_at(title_address: u64) -> Option<*mut ResourceObject> {
-    let registry = resource_registry()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    for &entry in registry.iter() {
-        let pointer = entry as *mut ResourceObject;
-        if pointer.is_null() {
-            continue;
-        }
-        // SAFETY: the registry only holds live resource objects.
-        let placed = unsafe { (*pointer).title_address };
-        // A committed resource has no title address; it is not a key. Matching
-        // it for a zero address would hand a placed view the wrong resource.
-        if placed != 0 && placed == title_address {
-            return Some(pointer);
-        }
-    }
-    None
+    let found = {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry.iter().find_map(|&entry| {
+            let pointer = entry as *mut ResourceObject;
+            if pointer.is_null() {
+                return None;
+            }
+            // SAFETY: the registry only holds live resource objects.
+            let placed = unsafe { (*pointer).title_address };
+            // A committed resource has no title address; it is not a key.
+            // Matching it for a zero address would hand a placed view the wrong
+            // resource.
+            (placed != 0 && placed == title_address).then_some(pointer)
+        })
+    };
+    let pointer = found?;
+    // An exact VA lookup is a use: refresh the idle clock and revive a retired
+    // backing before the caller reads its host resource.
+    stamp_use(pointer, frame_count());
+    Some(pointer)
 }
 
 /// The registered resource whose title range contains `address`, with the
@@ -35534,71 +36038,81 @@ fn resource_at(title_address: u64) -> Option<*mut ResourceObject> {
 /// byte inside a buffer, not the buffer's first byte, so an exact
 /// `resource_at` lookup is not enough.
 fn resource_containing(address: u64) -> Option<(*mut ResourceObject, u64, u64, u64)> {
-    let registry = resource_registry()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    for &entry in registry.iter() {
-        let pointer = entry as *mut ResourceObject;
-        if pointer.is_null() {
-            continue;
-        }
-        // SAFETY: the registry only holds live resource objects.
-        let object = unsafe { &*pointer };
-        if object.title_address == 0 || address < object.title_address {
-            continue;
-        }
-        let size = if object.desc.dimension == 1 {
-            object.desc.width
-        } else {
-            0
-        };
-        let offset = address - object.title_address;
-        if size != 0 && offset < size {
-            return Some((pointer, offset, object.gpu_address, size));
-        }
-    }
-    None
+    let found = {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry.iter().find_map(|&entry| {
+            let pointer = entry as *mut ResourceObject;
+            if pointer.is_null() {
+                return None;
+            }
+            // SAFETY: the registry only holds live resource objects.
+            let object = unsafe { &*pointer };
+            if object.title_address == 0 || address < object.title_address {
+                return None;
+            }
+            let size = if object.desc.dimension == 1 {
+                object.desc.width
+            } else {
+                0
+            };
+            let offset = address - object.title_address;
+            (size != 0 && offset < size).then_some((pointer, offset, size))
+        })
+    };
+    let (pointer, offset, size) = found?;
+    // A title-VA range lookup is a use: refresh the idle clock and revive a
+    // retired backing before the caller reads its GPU base.
+    stamp_use(pointer, frame_count());
+    // SAFETY: the registry holds live wrappers.
+    let gpu = unsafe { (*pointer).gpu_address };
+    Some((pointer, offset, gpu, size))
 }
 
 /// The registered resource whose **GPU** range contains `address`, with the
 /// offset into it, its GPU base and size. Decoded T#/V# bases are GPU virtual
 /// addresses, so `resource_containing` (title VAs) cannot answer this.
 fn resource_containing_gpu(address: u64) -> Option<(*mut ResourceObject, u64, u64, u64)> {
-    let registry = resource_registry()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let mut pointers = Vec::new();
-    let mut entries = Vec::new();
-    for &entry in registry.iter() {
-        let pointer = entry as *mut ResourceObject;
-        if pointer.is_null() {
-            continue;
+    let (pointer, offset) = {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut pointers = Vec::new();
+        let mut entries = Vec::new();
+        for &entry in registry.iter() {
+            let pointer = entry as *mut ResourceObject;
+            if pointer.is_null() {
+                continue;
+            }
+            // SAFETY: the registry only holds live resource objects.
+            let object = unsafe { &*pointer };
+            if object.gpu_address == 0 {
+                continue;
+            }
+            // The host resource's own byte size: the runtime validates a view
+            // against this, not the console width (a 104-byte placed view can
+            // carry a much larger console width). GetDesc is the authority; the
+            // record can pair a page's byte count with the small view's pointer.
+            // A retired wrapper keeps `host_bytes`, so it still resolves and is
+            // then revived by the stamp below.
+            let size = checked_resource_width(object.host, object.host_bytes);
+            if size == 0 {
+                continue;
+            }
+            pointers.push(pointer);
+            entries.push((object.gpu_address, size));
         }
-        // SAFETY: the registry only holds live resource objects.
-        let object = unsafe { &*pointer };
-        if object.gpu_address == 0 {
-            continue;
-        }
-        // The host resource's own byte size: the runtime validates a view
-        // against this, not the console width (a 104-byte placed view can
-        // carry a much larger console width). GetDesc is the authority; the
-        // record can pair a page's byte count with the small view's pointer.
-        let size = checked_resource_width(object.host, object.host_bytes);
-        if size == 0 {
-            continue;
-        }
-        pointers.push(pointer);
-        entries.push((object.gpu_address, size));
-    }
-    let (index, offset) = gpu_containing(&entries, address)?;
-    // SAFETY: the registry holds live wrappers; the index is from that list.
-    let object = unsafe { &*pointers[index] };
-    Some((
-        pointers[index],
-        offset,
-        object.gpu_address,
-        entries[index].1,
-    ))
+        let (index, offset) = gpu_containing(&entries, address)?;
+        (pointers[index], offset)
+    };
+    // A GPU-VA range lookup is a use: refresh the idle clock and revive a
+    // retired backing before the caller reads its host resource.
+    stamp_use(pointer, frame_count());
+    // SAFETY: the registry holds live wrappers.
+    let object = unsafe { &*pointer };
+    let size = checked_resource_width(object.host, object.host_bytes);
+    Some((pointer, offset, object.gpu_address, size))
 }
 
 /// The registered resource whose **GPU** range covers all of
@@ -35621,75 +36135,87 @@ fn resource_for_console_gpu(address: u64) -> Option<(*mut ResourceObject, u64, u
         return Some(found);
     }
     let (backing, offset) = crate::hle::xmem::query_backing(address)?;
-    let registry = resource_registry()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let mut best: Option<(*mut ResourceObject, u64, u64, u64)> = None;
-    let mut best_title = 0;
-    for &entry in registry.iter() {
-        let pointer = entry as *mut ResourceObject;
-        if pointer.is_null() {
-            continue;
+    let found = {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut best: Option<(*mut ResourceObject, u64)> = None;
+        let mut best_title = 0;
+        for &entry in registry.iter() {
+            let pointer = entry as *mut ResourceObject;
+            if pointer.is_null() {
+                continue;
+            }
+            // SAFETY: the registry holds live resource objects.
+            let object = unsafe { &*pointer };
+            if object.title_address == 0 || object.title_address < best_title {
+                continue;
+            }
+            let Some((resource_backing, resource_offset)) =
+                crate::hle::xmem::query_backing(object.title_address)
+            else {
+                continue;
+            };
+            if resource_backing != backing || offset < resource_offset {
+                continue;
+            }
+            let within = address & (riptide_mem::PAGE_SIZE - 1);
+            let resource_bytes = (offset - resource_offset) + within;
+            let size = checked_resource_width(object.host, object.host_bytes);
+            if size == 0 || resource_bytes >= size {
+                continue;
+            }
+            best = Some((pointer, resource_bytes));
+            best_title = object.title_address;
         }
-        // SAFETY: the registry holds live resource objects.
-        let object = unsafe { &*pointer };
-        if object.title_address == 0 || object.title_address < best_title {
-            continue;
-        }
-        let Some((resource_backing, resource_offset)) =
-            crate::hle::xmem::query_backing(object.title_address)
-        else {
-            continue;
-        };
-        if resource_backing != backing || offset < resource_offset {
-            continue;
-        }
-        let within = address & (riptide_mem::PAGE_SIZE - 1);
-        let resource_bytes = (offset - resource_offset) + within;
-        let size = checked_resource_width(object.host, object.host_bytes);
-        if size == 0 || resource_bytes >= size {
-            continue;
-        }
-        best = Some((pointer, resource_bytes, object.gpu_address, size));
-        best_title = object.title_address;
-    }
-    best
+        best
+    };
+    let (pointer, resource_bytes) = found?;
+    // A console-GPU-VA (page alias) resolution is a use: refresh the idle clock
+    // and revive a retired backing before the caller reads its GPU base.
+    stamp_use(pointer, frame_count());
+    // SAFETY: the registry holds live wrappers.
+    let object = unsafe { &*pointer };
+    let size = checked_resource_width(object.host, object.host_bytes);
+    Some((pointer, resource_bytes, object.gpu_address, size))
 }
 
 fn resource_covering_gpu(address: u64, size: u64) -> Option<(*mut ResourceObject, u64, u64, u64)> {
-    let registry = resource_registry()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let mut pointers = Vec::new();
-    let mut entries = Vec::new();
-    for &entry in registry.iter() {
-        let pointer = entry as *mut ResourceObject;
-        if pointer.is_null() {
-            continue;
+    let (pointer, offset) = {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut pointers = Vec::new();
+        let mut entries = Vec::new();
+        for &entry in registry.iter() {
+            let pointer = entry as *mut ResourceObject;
+            if pointer.is_null() {
+                continue;
+            }
+            // SAFETY: the registry only holds live resource objects.
+            let object = unsafe { &*pointer };
+            if object.gpu_address == 0 {
+                continue;
+            }
+            // The host resource's own byte size: the runtime validates a view
+            // against this, not the console width. GetDesc is the authority.
+            let size = checked_resource_width(object.host, object.host_bytes);
+            if size == 0 {
+                continue;
+            }
+            pointers.push(pointer);
+            entries.push((object.gpu_address, size));
         }
-        // SAFETY: the registry only holds live resource objects.
-        let object = unsafe { &*pointer };
-        if object.gpu_address == 0 {
-            continue;
-        }
-        // The host resource's own byte size: the runtime validates a view
-        // against this, not the console width. GetDesc is the authority.
-        let size = checked_resource_width(object.host, object.host_bytes);
-        if size == 0 {
-            continue;
-        }
-        pointers.push(pointer);
-        entries.push((object.gpu_address, size));
-    }
-    let (index, offset) = gpu_covering(&entries, address, size)?;
-    // SAFETY: the registry holds live wrappers; the index is from that list.
-    let object = unsafe { &*pointers[index] };
-    Some((
-        pointers[index],
-        offset,
-        object.gpu_address,
-        entries[index].1,
-    ))
+        let (index, offset) = gpu_covering(&entries, address, size)?;
+        (pointers[index], offset)
+    };
+    // A GPU-VA coverage lookup is a use: refresh the idle clock and revive a
+    // retired backing before the caller reads its host resource.
+    stamp_use(pointer, frame_count());
+    // SAFETY: the registry holds live wrappers.
+    let object = unsafe { &*pointer };
+    let size = checked_resource_width(object.host, object.host_bytes);
+    Some((pointer, offset, object.gpu_address, size))
 }
 
 /// Describe the registered resource whose title placement contains `address`,
@@ -36972,6 +37498,8 @@ extern "system" fn resource_map(
     }
     // SAFETY: checked non-null.
     unsafe { out.write(std::ptr::null_mut()) };
+    // A Map is a use: refresh the idle clock and revive a retired backing.
+    stamp_use(this, frame_count());
     // SAFETY: checked non-null.
     let host = unsafe { (*this).host };
     let title = unsafe { (*this).title_address };
