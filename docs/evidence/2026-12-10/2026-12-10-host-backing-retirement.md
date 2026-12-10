@@ -65,9 +65,29 @@ a later list still named. `revived=0`, so the later bind never reached a stamp
 site (a descriptor cell kept the old host pointer). `7f619abc` reverted to
 containment.
 
+## Overlap rule: cell nulling landed, sweep still crashes (2026-12-10, second pass)
+
+Commits `f00339e0`..`f57f2cf4` add: `note_console_descriptor` now registers
+every view kind (RTV/DSV/UAV included); retirement purges the content map,
+target map and retired words; the `HostCellPlan::Copy` path refuses retired
+words so a re-used cell decodes to the current resource at its VA; the CPU
+staging cell `copy_view_to_shadow` writes is registered and nulled too; a
+clear on a retired view is skipped.
+
+Measured `screen-long-e` (read-only overlap, targets opt-in, retirement on):
+retired=22 / 37 617 664 bytes by frame 300, revived=0, live 2.00/2.36 GB,
+vram 2.50/2.82 GB, then a D3D12Core `com_error` during a
+CreateCommittedResource and `List.Close hr=0x80070057` at present 336.
+Control with `RIPTIDE_RETIRE_FRAMES=0` reached STOP 600 with no fault.
+Dumps f.100/200/300 are all-zero. The remaining hole is a descriptor cell the
+loader never observed (never mirrored/translated), so it still names the
+released host.
+
 ## Next step
 
-Either make every descriptor-cell writer register the named host and revive it
-on re-reference, or refuse to retire any host a live cell still names; then
-re-enable the overlap rule behind a default-off flag and re-measure. Until then
-the safe rule frees 126.6 MiB, not 3.47 GiB.
+`RIPTIDE_RETIRE=1` gates the sweep; default is off so the shipped default
+cannot fault. To re-enable: scan every registered descriptor heap range for
+the retired host words before release (not only observed cells), or resolve a
+reference to the current placement at the VA without creating a resource while
+a list is recording. Until then the safe rule frees 126.6 MiB, not 3.47 GiB.
+
