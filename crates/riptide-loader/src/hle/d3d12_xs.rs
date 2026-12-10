@@ -8065,6 +8065,24 @@ mod desc_cell_lifetime_tests {
     }
 
     #[test]
+    fn retirement_nulls_a_shadow_cell_that_received_the_host_descriptor() {
+        let host_cell: *mut [u32; 8] = Box::leak(Box::new([0xabu32; 8]));
+        let shadow: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        // SAFETY: both boxes are leaked committed memory in this test process.
+        note_shadow_cell(shadow as u64, host_cell as u64, 0x77);
+        let taken = desc_named_cells()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take_for(0x77);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].0, shadow as u64);
+        assert_eq!(
+            null_cell_words(taken[0].1.words, taken[0].1.words),
+            Some([0u32; 8])
+        );
+    }
+
+    #[test]
     fn a_retired_resource_cell_becomes_the_null_descriptor() {
         let live = words(0xa);
         assert_eq!(null_cell_words(live, live), Some([0u32; 8]));
@@ -8200,6 +8218,20 @@ fn note_named_cell(cell: u64, words: [u32; 8], resource: usize) {
         cells.cells.clear();
     }
     cells.set(cell, words, resource);
+}
+
+/// Also record the title's CPU staging (shadow) cell that received the same
+/// host descriptor, so retirement nulls both copies. `copy_view_to_shadow`
+/// writes the host bytes there and the title can bind that handle directly.
+fn note_shadow_cell(shadow: u64, host_handle: u64, resource: usize) {
+    if shadow == 0 || host_handle == 0 || resource == 0 {
+        return;
+    }
+    // The caller just wrote this host cell (`copy_view_to_shadow`), so it is a
+    // live descriptor. Read it directly: a test heap or the host heap both work.
+    // SAFETY: `host_handle` is the descriptor cell the view call just filled.
+    let words = unsafe { std::ptr::read_unaligned(host_handle as *const [u32; 8]) };
+    note_named_cell(shadow, words, resource);
 }
 
 /// A live descriptor for these words exists again (a new resource at a reused
@@ -14385,6 +14417,7 @@ fn create_view_impl(
     }
     oracle_after_call(device.host, label);
     copy_view_to_shadow(record, host_handle, handle);
+    note_shadow_cell(handle, host_handle, host_resource as usize);
     // The console description that produced this host descriptor, so a table
     // cell the title later writes itself can be translated by content.
     let record_view = if resource.is_null() {
@@ -14914,6 +14947,7 @@ extern "system" fn create_unordered_access_view(
     }
     oracle_after_call(device.host, "Device.CreateUnorderedAccessView");
     copy_view_to_shadow(record, host_handle, handle);
+    note_shadow_cell(handle, host_handle, host_resource as usize);
     // Console UAV words -> the host descriptor we built. The record must name
     // the host the descriptor actually uses (the parent or its depth twin), or
     // retirement cannot null this cell.
@@ -15890,6 +15924,7 @@ fn create_placed_view_impl(
     }
     oracle_after_call(device.host, label);
     copy_view_to_shadow(record, host_handle, handle);
+    note_shadow_cell(handle, host_handle, object.host as usize);
     let record_view = buffer_view_from_words(&host_view_words[..9], object.gpu_address);
     register_srv_descriptor_view(resource, object.host, host_handle, record_view);
     // The full 64-byte console view description is what the title memcpys into
