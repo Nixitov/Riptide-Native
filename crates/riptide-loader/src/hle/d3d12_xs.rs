@@ -6760,6 +6760,7 @@ fn mirror_table_range_typed(
             // The table cell names this host for the current list: the release
             // scheduler must keep it until this list's submit fence completes.
             if let Some(host) = mapped_host.filter(|&host| host != 0) {
+                note_released_reference(host, "table-mirror");
                 let list = CURRENT_LIST.with(|cell| cell.get());
                 if list != 0 {
                     crate::hle::release_scheduler::note_reference(list, host);
@@ -18971,6 +18972,14 @@ fn execute_lists(
             PLANE_WRITER_VALUE.store(submit_value, Ordering::Relaxed);
         }
     }
+    // A released host still named by a submitted list's target is a violation.
+    for &list in &submitted {
+        // SAFETY: the registry holds live lists for the call.
+        let (count, targets) = unsafe { ((*list).target_count, (*list).target_resources) };
+        for &target in targets.iter().take((count as usize).min(targets.len())) {
+            note_released_reference(target, "submit-target");
+        }
+    }
     if list_trace_enabled() {
         let mut traces = list_trace()
             .lock()
@@ -24717,6 +24726,7 @@ extern "system" fn list_targets(
                 // SAFETY: the registry holds live wrappers.
                 resource = unsafe { (*pointer).host as usize };
             }
+            note_released_reference(resource, "OMSetRenderTargets");
             // SAFETY: checked non-null; the list lives for the call.
             unsafe {
                 (*this).target_handles[index] = title;
@@ -35234,6 +35244,19 @@ fn mark_released_host(host: usize) {
     set.insert(host);
 }
 
+/// A released host is still being referenced: the release scheduler let it go
+/// too early (or a path bypassed it). Loud, never silent.
+fn note_released_reference(host: usize, site: &'static str) {
+    if host == 0 || !released_hosts_contains(host) {
+        return;
+    }
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    eprintln!(
+        "D3D12-RELEASE-VIOLATION n={n} site={site} host={host:#x} (a released host is still referenced)"
+    );
+}
+
 /// Whether `host` is a depth twin's depth or stencil resource: the wrapper owns
 /// it (`resource_release` frees it), so retirement must not.
 fn host_is_a_twin(host: usize) -> bool {
@@ -35678,6 +35701,7 @@ fn stamp_use(resource: *mut ResourceObject, frame: u64) {
     if !retired && !deferred {
         // SAFETY: the registry holds live wrappers.
         let host = unsafe { (*resource).host as usize };
+        note_released_reference(host, "stamp_use");
         if host != 0 {
             let list = CURRENT_LIST.with(|cell| cell.get());
             if list != 0 {
@@ -43876,6 +43900,51 @@ const IID_IDXGI_FACTORY4: Guid = Guid {
 type HostEnumWarpAdapter =
     unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
 
+type HostGetAdapterDesc = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+
+/// WARP's adapter VendorId (Microsoft). The description is "Microsoft Basic
+/// Render Driver".
+const WARP_VENDOR_ID: u32 = 0x1414;
+
+fn adapter_is_warp(vendor: u32) -> bool {
+    vendor == WARP_VENDOR_ID
+}
+
+#[cfg(test)]
+mod warp_adapter_tests {
+    use super::adapter_is_warp;
+
+    #[test]
+    fn only_vendor_1414_is_warp() {
+        assert!(adapter_is_warp(0x1414), "Microsoft Basic Render Driver");
+        assert!(!adapter_is_warp(0x10de), "NVIDIA");
+        assert!(!adapter_is_warp(0x1002), "AMD");
+        assert!(!adapter_is_warp(0x8086), "Intel");
+        assert!(!adapter_is_warp(0));
+    }
+}
+
+/// The adapter description and VendorId (`IDXGIAdapter::GetDesc`, slot 9).
+fn adapter_desc(adapter: *mut c_void) -> Option<(String, u32)> {
+    if adapter.is_null() {
+        return None;
+    }
+    // DXGI_ADAPTER_DESC is 0x2A8 bytes: WCHAR Description[128], then VendorId.
+    let mut bytes = [0u8; 0x2A8];
+    // SAFETY: a live adapter; GetDesc is slot 9 and fills the struct.
+    let get = unsafe { host_method::<HostGetAdapterDesc>(adapter, 9) };
+    let hr = unsafe { get(adapter, bytes.as_mut_ptr().cast()) };
+    if hr < 0 {
+        return None;
+    }
+    let name: Vec<u16> = (0..128)
+        .map(|index| u16::from_le_bytes([bytes[index * 2], bytes[index * 2 + 1]]))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    let vendor = u32::from_le_bytes([bytes[256], bytes[257], bytes[258], bytes[259]]);
+    Some((String::from_utf16_lossy(&name), vendor))
+}
+
 /// `RIPTIDE_D3D12_WARP=1`: the host device is created on the WARP adapter
 /// (`IDXGIFactory4::EnumWarpAdapter`) instead of the default GPU adapter. WARP
 /// is CPU-only, so a wrong descriptor or a freed resource cannot hang the
@@ -43952,18 +44021,42 @@ fn create_device_with(
     // them there. Off unless `RIPTIDE_DRED` is set.
     enable_dred();
     let mut host: *mut c_void = std::ptr::null_mut();
-    // WARP: create on the WARP adapter explicitly. Real: let the host pick.
-    let adapter = if real {
-        std::ptr::null_mut()
-    } else {
+    // WARP: create on the WARP adapter explicitly, even on the real boot path.
+    // Real: let the host pick.
+    let adapter = if warp_device_enabled() {
         match warp_adapter() {
             Some(adapter) => adapter,
             None => {
-                eprintln!("D3D12-DEVICE mode=warp no WARP adapter (EnumWarpAdapter failed)");
+                eprintln!(
+                    "D3D12-DEVICE WARP-ASSERT FAILED: no WARP adapter (EnumWarpAdapter failed)"
+                );
                 return E_FAIL;
             }
         }
+    } else {
+        std::ptr::null_mut()
     };
+    if warp_device_enabled() {
+        match adapter_desc(adapter) {
+            Some((name, vendor)) => {
+                eprintln!("D3D12-DEVICE adapter_desc=\"{name}\" vendor={vendor:#06x}");
+                if !adapter_is_warp(vendor) {
+                    eprintln!(
+                        "D3D12-DEVICE WARP-ASSERT FAILED: -Warp requested, adapter vendor={vendor:#06x} is not 0x1414"
+                    );
+                    // SAFETY: our reference from warp_adapter.
+                    unsafe { host_release(adapter) };
+                    return E_FAIL;
+                }
+            }
+            None => {
+                eprintln!("D3D12-DEVICE WARP-ASSERT FAILED: WARP adapter description unreadable");
+                // SAFETY: our reference from warp_adapter.
+                unsafe { host_release(adapter) };
+                return E_FAIL;
+            }
+        }
+    }
     // SAFETY: the adapter (or null) is valid for the call; the out pointer is ours.
     let hr = unsafe {
         create(

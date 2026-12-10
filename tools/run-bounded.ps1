@@ -44,6 +44,11 @@ param(
     # RIPTIDE_NATIVE_PACK to name an existing pack file; the value is forwarded
     # to the runner.
     [switch]$RealDevice,
+    # Run the real boot path (`RIPTIDE_D3D12_REAL=1`, same arguments) on the
+    # WARP adapter (`RIPTIDE_D3D12_WARP=1`). CPU-only, so a wrong descriptor
+    # cannot hang the display driver. The runner refuses to continue unless the
+    # created device is really on WARP (VendorId 0x1414).
+    [switch]$Warp,
     # Minidumps: by default the newest one is kept for offline analysis and older
     # ones are removed (~21.8 MB each). -KeepDump keeps all; -DeleteDumps keeps none.
     [switch]$KeepDump,
@@ -250,7 +255,11 @@ if ($RealDevice -and [string]::IsNullOrWhiteSpace($env:RIPTIDE_NATIVE_PACK)) {
     Write-Output 'RIPTIDE_NATIVE_PACK MISSING: -RealDevice requires RIPTIDE_NATIVE_PACK; a run without it starts the title with no shader pack and makes zero draws'
     exit 9
 }
-if ($RealDevice -and -not (Test-Path -LiteralPath $nativePack -PathType Leaf)) {
+if ($Warp -and [string]::IsNullOrWhiteSpace($env:RIPTIDE_NATIVE_PACK)) {
+    Write-Output 'RIPTIDE_NATIVE_PACK MISSING: -Warp uses the real boot path and requires RIPTIDE_NATIVE_PACK'
+    exit 9
+}
+if (($RealDevice -or $Warp) -and -not (Test-Path -LiteralPath $nativePack -PathType Leaf)) {
     Write-Output "RIPTIDE_NATIVE_PACK not found: $($env:RIPTIDE_NATIVE_PACK)"
     exit 9
 }
@@ -378,10 +387,16 @@ try {
     }
 
     $realWas = $env:RIPTIDE_D3D12_REAL
-    if ($RealDevice) {
+    $warpWas = $env:RIPTIDE_D3D12_WARP
+    if ($RealDevice -or $Warp) {
         $env:RIPTIDE_D3D12_REAL = '1'
     } else {
         Remove-Item Env:RIPTIDE_D3D12_REAL -ErrorAction SilentlyContinue
+    }
+    if ($Warp) {
+        $env:RIPTIDE_D3D12_WARP = '1'
+    } else {
+        Remove-Item Env:RIPTIDE_D3D12_WARP -ErrorAction SilentlyContinue
     }
     # The guard resolved both paths against the repository root. Forward the
     # absolute values so the runner cannot resolve a relative path against a
@@ -397,6 +412,7 @@ try {
     $envLines.Add("runner=$runner")
     $envLines.Add("runner_sha256=$built")
     $envLines.Add("real_device=$([bool]$RealDevice)")
+    $envLines.Add("warp=$([bool]$Warp)")
     $envLines.Add("arguments=--exe `"$Exe`" --cache `"$cacheFull`" --runner-hash $built")
     Get-ChildItem Env: |
         Where-Object { $_.Name -like 'RIPTIDE_*' -or $_.Name -like 'VICTORY_*' } |
@@ -471,6 +487,11 @@ try {
         Remove-Item Env:RIPTIDE_D3D12_REAL -ErrorAction SilentlyContinue
     } else {
         $env:RIPTIDE_D3D12_REAL = $realWas
+    }
+    if ($null -eq $warpWas) {
+        Remove-Item Env:RIPTIDE_D3D12_WARP -ErrorAction SilentlyContinue
+    } else {
+        $env:RIPTIDE_D3D12_WARP = $warpWas
     }
     if ($null -eq $packWas) {
         Remove-Item Env:RIPTIDE_NATIVE_PACK -ErrorAction SilentlyContinue
