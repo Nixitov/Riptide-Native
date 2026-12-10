@@ -73,9 +73,9 @@ roughly half of the bounded runs end in an intermittent early fault before the m
 [good first issues](https://github.com/Nixitov/Riptide-Native/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 
 <!-- dashboard:start -->
-### Last 7 days (2026-12-02..2026-12-09)
+### Last 7 days (2026-12-03..2026-12-10)
 
-**Merged PRs: 496** · **Closed issues: 858**
+**Merged PRs: 395** · **Closed issues: 680**
 
 **Merged PRs**
 - [#1429 docs(live-runs): record the D3D12-STREAM counters](https://github.com/Nixitov/Riptide-Native/pull/1429)
@@ -88,7 +88,7 @@ roughly half of the bounded runs end in an intermittent early fault before the m
 - [#1422 feat(bind): add the XTaskQueue waiter signature claims](https://github.com/Nixitov/Riptide-Native/pull/1422)
 - [#1415 feat(loader): add allocator bucket-node predicates](https://github.com/Nixitov/Riptide-Native/pull/1415)
 - [#1410 docs(hle): update the XGameSave row after submit-async (#1408)](https://github.com/Nixitov/Riptide-Native/pull/1410)
-- _... and 486 more._
+- _... and 385 more._
 
 **Closed issues**
 - [#1428 \[claim\] document the D3D12-STREAM counters (#1254)](https://github.com/Nixitov/Riptide-Native/issues/1428)
@@ -101,7 +101,7 @@ roughly half of the bounded runs end in an intermittent early fault before the m
 - [#1413 docs(specs): re-anchor the instruction INDEX lowering links (27 of 29 rows are stale)](https://github.com/Nixitov/Riptide-Native/issues/1413)
 - [#1423 \[claim\] fix the XGameSave stub note (#1414)](https://github.com/Nixitov/Riptide-Native/issues/1423)
 - [#1414 docs(hle): fix the XGameSave stub note, which claims only async read slots are missing](https://github.com/Nixitov/Riptide-Native/issues/1414)
-- _... and 848 more._
+- _... and 670 more._
 <!-- dashboard:end -->
 
 ## The pipeline
