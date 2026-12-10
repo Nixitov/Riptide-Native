@@ -16,10 +16,22 @@ use riptide_shader::native::HwStage;
 /// offline builder and the runtime both call this, so a translator or settings
 /// change misses instead of serving an old translation.
 pub fn native_pack_flags(node_mask: u32, flags: u32) -> Vec<u8> {
+    native_pack_flags_with(
+        node_mask,
+        flags,
+        &riptide_shader::emit::translation_fingerprint(),
+    )
+}
+
+/// The same bytes under a caller-supplied fingerprint. The runtime looks a pack
+/// up under the fingerprint the pack was BUILT with (its sidecar), so a device
+/// whose caps differ from the builder's still finds the entries; the packer
+/// keeps using its own fingerprint, so existing packs keep their keys.
+pub fn native_pack_flags_with(node_mask: u32, flags: u32, fingerprint: &[u8]) -> Vec<u8> {
     let mut out = b"riptide-native-v1".to_vec();
     out.extend_from_slice(&node_mask.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&riptide_shader::emit::translation_fingerprint());
+    out.extend_from_slice(fingerprint);
     out
 }
 
@@ -42,11 +54,29 @@ pub fn native_pack_key(
     node_mask: u32,
     flags: u32,
 ) -> Option<PipelineKey> {
+    native_pack_key_with(
+        stage,
+        container,
+        node_mask,
+        flags,
+        &riptide_shader::emit::translation_fingerprint(),
+    )
+}
+
+/// The pack key under a caller-supplied build fingerprint (the pack's sidecar),
+/// so a runtime whose device caps differ still derives the builder's key.
+pub fn native_pack_key_with(
+    stage: HwStage,
+    container: &[u8],
+    node_mask: u32,
+    flags: u32,
+    fingerprint: &[u8],
+) -> Option<PipelineKey> {
     let stage = native_pack_stage(stage)?;
     Some(PipelineKey::derive(
         stage,
         container,
-        &native_pack_flags(node_mask, flags),
+        &native_pack_flags_with(node_mask, flags, fingerprint),
     ))
 }
 

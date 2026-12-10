@@ -134,6 +134,14 @@ fn stale_fingerprint_line(pack: &Path, sidecar: &Path, built: &[u8], current: &[
     )
 }
 
+static BUILD_FINGERPRINT: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// The fingerprint the loaded pack was built with (its sidecar), used to derive
+/// lookup keys so a device with different caps still finds the entries.
+fn build_fingerprint() -> Option<&'static [u8]> {
+    BUILD_FINGERPRINT.get().map(Vec::as_slice)
+}
+
 /// Reads `<pack>.fingerprint` when it exists and compares it with the
 /// translator's current fingerprint. A missing sidecar is unverified, not an
 /// error; an empty, malformed or stale one refuses the pack.
@@ -161,6 +169,7 @@ fn check_fingerprint(pack: &Path) -> Result<FingerprintCheck, String> {
     })?;
     let current = riptide_shader::emit::translation_fingerprint();
     if built == current {
+        let _ = BUILD_FINGERPRINT.set(built.clone());
         return Ok(FingerprintCheck::Verified);
     }
     if crate::hle::d3d12_xs::warp_requested() && warp_fingerprint_matches(&built, &current) {
@@ -176,6 +185,8 @@ fn check_fingerprint(pack: &Path) -> Result<FingerprintCheck, String> {
             hex(&built[first.min(built.len())..]),
             hex(&current[first.min(current.len())..])
         );
+        // Look the pack up under ITS build fingerprint, not the device's.
+        let _ = BUILD_FINGERPRINT.set(built.clone());
         return Ok(FingerprintCheck::Verified);
     }
     Err(stale_fingerprint_line(pack, &sidecar, &built, &current))
@@ -296,8 +307,21 @@ pub fn translated(container: &[u8], node_mask: u32, flags: u32) -> Result<HostSh
     } else {
         node_mask
     };
-    let key = native_pack_key(stage, container, node_mask, flags)
-        .ok_or_else(|| format!("native stage {stage:?} has no pack key"))?;
+    // Load (once) before deriving the key: the pack's sidecar fingerprint is
+    // what its entries were keyed with, and a device whose caps differ still
+    // must derive that same key.
+    let _ = pack();
+    let key = match build_fingerprint() {
+        Some(fingerprint) => riptide_render::roots::native_pack_key_with(
+            stage,
+            container,
+            node_mask,
+            flags,
+            fingerprint,
+        ),
+        None => native_pack_key(stage, container, node_mask, flags),
+    }
+    .ok_or_else(|| format!("native stage {stage:?} has no pack key"))?;
     // The dump manifest records exactly what this lookup asks for.
     dump_lookup_manifest(container, node_mask, flags);
     let key_hex: String = key.hash.iter().map(|byte| format!("{byte:02x}")).collect();
