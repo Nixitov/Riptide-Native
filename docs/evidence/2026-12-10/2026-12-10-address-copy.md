@@ -421,3 +421,17 @@ scheduler did not see remains. Switch stays default off; the next work is to
 find that reference (dump the call ring on title crash, not only on device
 removal) before another nulling attempt.
 
+
+### GBV names the missing stamp; the next crash is not a destroyed resource
+
+GBV id=921: an ID3D12Resource (0x...B90, lazily created 33 MB at
+ xd5cd70000) 'referenced in a command list was deleted prior to executing the
+command list'. Root cause: OMSetRenderTargets/root binds ran before
+CURRENT_LIST was set, so the list never named the host; stamping now uses the
+list object itself (60da640a), and the shader-visible cells are nulled with the
+switch (1faa3977). Re-run: id=921 count 0. The run still crashes at frame 23
+fter OMSetRenderTargets -> ExecuteCommandLists, with no GBV message and no new
+debug error id (only the pre-existing 646/527/822), so it is no longer a
+destroyed-resource read; a CPU-side nulling race or a null RTV still in a
+ecorded list is the remaining suspect. Switch stays off; no 1500 numbers.
+
