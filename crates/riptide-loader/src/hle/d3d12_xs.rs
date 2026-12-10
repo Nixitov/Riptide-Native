@@ -24898,6 +24898,9 @@ extern "system" fn list_targets(
                 // SAFETY: the registry holds live wrappers.
                 resource = unsafe { (*pointer).host as usize };
             }
+            // Name the host against this exact list object, not the thread-local:
+            // a target bound before the local was set was released in use.
+            stamp_list_host(this as usize, resource);
             note_released_reference(resource, "OMSetRenderTargets");
             // SAFETY: checked non-null; the list lives for the call.
             unsafe {
@@ -24951,7 +24954,7 @@ extern "system" fn list_targets(
             };
             // The list now targets this host: the release scheduler must keep it
             // until this list's fence completes (depth binds were not stamped).
-            stamp_host_for_view(title);
+            stamp_host_for_view(this as usize, title);
             depth_handle.ptr = host_handle;
             std::ptr::from_ref(&depth_handle)
         } else {
@@ -30323,7 +30326,8 @@ fn set_graphics_root_view(
     // (GBV id=921: deleted resource referenced by a recorded list).
     if let Some((pointer, _, _, _)) = resource_for_console_gpu(console_address) {
         // SAFETY: the registry holds live wrappers.
-        stamp_host(unsafe { (*pointer).host as usize });
+        let host = unsafe { (*pointer).host as usize };
+        stamp_list_host(this as usize, host);
     }
     if slot < 8 {
         // SAFETY: checked non-null; the list lives for the call.
@@ -35587,19 +35591,25 @@ fn unmap_host_everywhere(host: usize) {
 }
 
 fn stamp_host(host: usize) {
-    if host == 0 {
+    let list = CURRENT_LIST.with(|cell| cell.get());
+    stamp_list_host(list, host);
+}
+
+/// Stamp against the actual list object: `CURRENT_LIST` is a thread-local set by
+/// some entry points only, so a bind before that point was not named and its
+/// resource was released while a recorded list still used it (GBV id=921, the
+/// 33 MB target at 0xd5cd70000).
+fn stamp_list_host(list: usize, host: usize) {
+    if list == 0 || host == 0 {
         return;
     }
-    let list = CURRENT_LIST.with(|cell| cell.get());
-    if list != 0 {
-        crate::hle::release_scheduler::note_reference(list, host);
-    }
+    crate::hle::release_scheduler::note_reference(list, host);
 }
 
 /// The host behind an RTV/DSV handle names itself for the current list: every
 /// API that binds a view (OMSetRenderTargets, Clear*) makes that list target the
 /// resource, which outlives the descriptor-cell copy.
-fn stamp_host_for_view(handle: u64) {
+fn stamp_host_for_view(list: usize, handle: u64) {
     if handle == 0 {
         return;
     }
@@ -35616,7 +35626,7 @@ fn stamp_host_for_view(handle: u64) {
                 .copied()
         })
         .unwrap_or(0);
-    stamp_host(host);
+    stamp_list_host(list, host);
 }
 
 /// Revived hosts are never freed while this experiment runs: a cell may be
