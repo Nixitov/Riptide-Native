@@ -8420,13 +8420,25 @@ static CELL_REBUILD: [AtomicU64; 5] = [
 ];
 static CELL_REBUILD_LOG: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
 
-fn note_cell_rebuild(kind: Option<riptide_shader::emit::BufferKind>, view: Option<BufferView>) {
+fn note_cell_rebuild(
+    words: [u32; 8],
+    kind: Option<riptide_shader::emit::BufferKind>,
+    view: Option<BufferView>,
+) {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) < 4;
     match kind {
         None => {
             CELL_REBUILD[3].fetch_add(1, Ordering::Relaxed);
+            if sample {
+                eprintln!("CELL-REBUILD sample kind_missing words={words:08x?}");
+            }
         }
         Some(_) if view.is_none() => {
             CELL_REBUILD[4].fetch_add(1, Ordering::Relaxed);
+            if sample {
+                eprintln!("CELL-REBUILD sample view_missing kind={kind:?} words={words:08x?}");
+            }
         }
         Some(riptide_shader::emit::BufferKind::Cbv) => {
             CELL_REBUILD[0].fetch_add(1, Ordering::Relaxed);
@@ -8725,6 +8737,20 @@ fn buffer_view_from_words(words: &[u32], resource_gpu: u64) -> Option<BufferView
         stride,
         format,
         raw,
+    })
+}
+
+/// The buffer view a console constant-buffer view names. The title's CBV
+/// description carries the GPU location and the byte size, so a table cell the
+/// title later binds as an SRV-range V# still knows the range to rebuild a CBV.
+fn cbv_buffer_view(location: u64, size: u32) -> Option<BufferView> {
+    (location != 0 && size != 0).then_some(BufferView {
+        base: location,
+        count: size / 4,
+        element: 4,
+        stride: 0,
+        format: 39, // R32_TYPELESS: a CBV is scalar dwords, not a typed format
+        raw: false,
     })
 }
 
@@ -9788,6 +9814,17 @@ fn translate_console_cell(
     kind_hint: CellKind,
     buffer_kind: Option<riptide_shader::emit::BufferKind>,
 ) -> HostCellPlan {
+    translate_console_cell_inner(console, kind_hint, buffer_kind, true)
+}
+
+/// `note` is false for the composite probe: its report must not inflate the
+/// CELL-REBUILD counters that describe what the real mirror did.
+fn translate_console_cell_inner(
+    console: &[u32],
+    kind_hint: CellKind,
+    buffer_kind: Option<riptide_shader::emit::BufferKind>,
+    note: bool,
+) -> HostCellPlan {
     let mut words = [0u32; 8];
     for (slot, word) in words.iter_mut().zip(console.iter().take(8)) {
         *slot = *word;
@@ -9825,10 +9862,13 @@ fn translate_console_cell(
     if !host_words_retired(&words) {
         if let Some(record) = record() {
             if resource_pointer_by_host(record.host).is_some() || record.title == 0 {
-                if crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]])
+                if note
+                    && crate::hle::rdna_desc::decode_buffer([
+                        words[0], words[1], words[2], words[3],
+                    ])
                     .is_some()
                 {
-                    note_cell_rebuild(buffer_kind, record.view);
+                    note_cell_rebuild(words, buffer_kind, record.view);
                 }
                 if let Some(plan) = rebuild_buffer_plan(&record, buffer_kind) {
                     return plan;
@@ -9837,10 +9877,11 @@ fn translate_console_cell(
             }
             crate::hle::cpu_profile::note_tail_host_copy_dead();
         } else if let Some(record) = host_cell_known(words) {
-            if crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]])
-                .is_some()
+            if note
+                && crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]])
+                    .is_some()
             {
-                note_cell_rebuild(buffer_kind, record.view);
+                note_cell_rebuild(words, buffer_kind, record.view);
             }
             if let Some(plan) = rebuild_buffer_plan(&record, buffer_kind) {
                 return plan;
@@ -10491,10 +10532,29 @@ mod desc_translate_tests {
     }
 
     #[test]
-    fn the_live_composite_cell_rebuilds_from_the_titles_view_format() {
+    fn a_console_format_54_target_keeps_the_host_number_the_host_accepts() {
+        // screen-k's crash: a 32x16x64 3D target with console format 54 and
+        // ALLOW_RENDER_TARGET. screen-j created exactly this resource with the
+        // number unchanged; after the view-format map ran on the resource path
+        // the host refused 25 and the title int3'd. The resource description
+        // carries a DXGI code, so 54 must stay 54.
+        let target = ResourceDesc {
+            dimension: 4,
+            width: 32,
+            height: 16,
+            depth_or_array_size: 64,
+            format: 54,
+            flags: 0x0030_0004,
+            ..ResourceDesc::default()
+        };
+        assert_eq!(super::host_resource_desc(&target).format, 54);
+    }
+
+    #[test]
+    fn a_cbv_host_cell_rebuilds_from_its_console_location_and_size() {
         let _guard = setup();
-        // screen-j's cell 2 words: the title's typed buffer SRV over the
-        // composite's constant data. Its console view format is GFX10 54.
+        // screen-k's cell 2 words are the title's CBV description:
+        // location 0x2fc561000, size 0x200.
         let words = [
             0xfc56_1000u32,
             2,
@@ -10505,34 +10565,17 @@ mod desc_translate_tests {
             0x0bf1_5840,
             0x0100_0000,
         ];
-        let fake = fake_texture(0x0002_fc56_1000, 0x3d36_dee0);
-        // The host view format is the mapped DXGI one, not the console code.
-        let host_format = super::pc_format(54);
-        assert_eq!(host_format, 25, "GFX10 54 is R10G10B10A2_UINT");
-        let view = super::buffer_view_from_words(
-            &[host_format, 1, 0, 0, 0, 0, 0x200, 0, 0],
-            0x0002_fc56_1000,
-        )
-        .expect("the title's typed buffer view names a buffer element");
-        assert_eq!(view.format, 25);
-        assert_eq!(view.element, 4);
-        super::srv_descriptors()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                words,
-                super::SrvRecord {
-                    host: FAKE_HOST,
-                    title: 0x3d36_dee0,
-                    desc: ResourceDesc {
-                        dimension: 1,
-                        width: 0x8000,
-                        format: 25,
-                        ..ResourceDesc::default()
-                    },
-                    view: Some(view),
-                },
-            );
+        let view = super::cbv_buffer_view(0x0002_fc56_1000, 0x200)
+            .expect("a CBV names its location and size");
+        super::note_host_cell(
+            words,
+            super::SrvRecord {
+                host: 0,
+                title: 0,
+                desc: ResourceDesc::default(),
+                view: Some(view),
+            },
+        );
         match super::translate_console_cell(
             &words,
             CellKind::Cbv,
@@ -10541,9 +10584,8 @@ mod desc_translate_tests {
             super::HostCellPlan::Rebuild(got, riptide_shader::emit::BufferKind::Cbv) => {
                 assert_eq!(got, view)
             }
-            other => panic!("the live Cbv cell must rebuild, got {other:?}"),
+            other => panic!("the CBV host cell must rebuild, got {other:?}"),
         }
-        drop_fake_texture(fake);
     }
 
     #[test]
@@ -14340,7 +14382,7 @@ extern "system" fn create_constant_buffer_view(
         record.kind,
         device.host as usize,
         0,
-        None,
+        cbv_buffer_view(host_desc.buffer_location, host_desc.size_in_bytes),
     );
     let detail = format!("handle={handle:#x} host={host_handle:#x}");
     record_call("Device.CreateConstantBufferView", 0, detail);
@@ -24551,7 +24593,7 @@ fn maybe_composite_probe(
             .iter()
             .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
             .map(|(_, kind)| *kind);
-        let plan = translate_console_cell(&words, CellKind::Srv, kind);
+        let plan = translate_console_cell_inner(&words, CellKind::Srv, kind, false);
         let record_view = srv_descriptors()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -24622,14 +24664,21 @@ fn maybe_composite_probe(
             HostCellPlan::Null => "none".to_owned(),
         };
         let kind_text = kind.map_or_else(|| "none".to_owned(), |kind| format!("{kind:?}"));
-        eprintln!(
-            "COMPOSITE-PROBE n={index} cell={cell} title_at={title_at:#x} readable={readable} title_words={words:08x?} plan={} kind={kind_text} view={} src={} record={} known={known} {decoded}",
-            plan.label(),
-            if record_view.is_some() {
-                "some"
-            } else {
-                "none"
+        // `plan` is the post-rebuild decision: a cell the rebuild does not
+        // need (the recorded view already has the declared kind) is reported
+        // host-bytes, exactly what the mirror copies.
+        let view_kind = record_view.map_or_else(
+            || "none".to_owned(),
+            |view| match view.kind() {
+                riptide_shader::emit::BufferKind::Structured(stride) => {
+                    format!("structured({stride})")
+                }
+                kind => format!("{kind:?}"),
             },
+        );
+        eprintln!(
+            "COMPOSITE-PROBE n={index} cell={cell} title_at={title_at:#x} readable={readable} title_words={words:08x?} plan={} shader_kind={kind_text} view={view_kind} src={} record={} known={known} {decoded}",
+            plan.label(),
             host_bytes_source(words),
             recorded
                 .map(|words| format!("{words:08x?}"))
@@ -31351,9 +31400,11 @@ fn depth_stand_in(format: u32) -> Option<u32> {
 /// 24-bit depth formats stand in (the reference's `resource.rs:243-251`).
 fn pc_format(format: u32) -> u32 {
     match format {
-        // The title's view description names the console (GFX10) format. Map
-        // the buffer formats the composite uses; an already-DXGI value stays.
-        54 => 25, // GFX10 R10G10B10A2_UINT -> DXGI R10G10B10A2_UINT
+        // A resource description already carries a DXGI code (54 is a host
+        // texture format the host accepts); only the console-only depth
+        // formats need a number change. Mapping a GFX10 *view* code here
+        // rewrote the title's 3D format-54 target to 25 and the host refused
+        // the resource (screen-k: E_NOTIMPL, then the title's int3).
         118 => 45,
         119 => 46,
         120 => 47,
