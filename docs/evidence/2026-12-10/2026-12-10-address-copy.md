@@ -312,3 +312,23 @@ Scheduler: 6 released (`title-superseded-release`), 0 held, 7
 a wrapper still reaches a host after its release. The release is not safe yet;
 next fix the format check in the view rebuild and the stale wrapper->host at
 `stamp_use`.
+
+### Fixes `36f96442`, `bb3753e8` and the WARP acceptance pair
+
+- View rebuild requires the view format to equal the newest host format
+  (id=38); refused views keep the old host.
+- Release marks every wrapper mapping the host retired and clears it
+  (`unmap_host_everywhere`); one retirement per host (`retire-duplicate`).
+- A new host at a reused COM address clears the released flag (`mark_live_host`),
+  which removed the control run's false violations (416).
+
+Pair (`-Warp`, debug in both, STOP 200, vars=108): control 200, B 200; adapter
+`Microsoft Basic Render Driver` vendor=0x1414 in both. B: released 6, violations
+0, error ids identical to control (646, 527, 822) — no B-only error. Acceptance
+met at 200.
+
+Longer B (STOP 600): `DXGI_ERROR_INVALID_CALL` at frame 494, presents 493;
+zero violations, 6 released, no new debug error id (only 646/527/822). So the
+descriptor-use-after-release class is gone at this length; a different invalid
+call remains around frame 494, unnamed by the debug layer. Next: capture the
+last submit/call before 494 (list close and fence-watch path).
