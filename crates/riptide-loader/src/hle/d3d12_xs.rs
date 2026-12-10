@@ -8536,6 +8536,38 @@ fn null_views_on_setting(value: Option<&str>) -> bool {
     value.is_some_and(|setting| setting.trim() == "1")
 }
 
+/// A revived view must be legal on the fresh host: same flags and the same
+/// format family as at creation. WARP's CreateRenderTargetView12 null-stored on
+/// an inconsistent desc (`d3d10warp!UMDevice::CreateRenderTargetView12+0x15e`,
+/// called from revive_view_at_bind, frame 23).
+fn revive_view_allowed(
+    is_depth: bool,
+    resource_flags: u32,
+    view_format: u32,
+    resource_format: u32,
+) -> bool {
+    view_format != 0
+        && view_target_allows(is_depth, resource_flags)
+        && view_format_allowed(view_format, resource_format)
+}
+
+#[cfg(test)]
+mod revive_view_tests {
+    use super::revive_view_allowed;
+
+    #[test]
+    fn an_incompatible_or_flagless_revive_is_refused() {
+        // R8G8B8A8_UNORM over R32G32B32A32_FLOAT (the id=38 shape).
+        assert!(!revive_view_allowed(false, 0x1, 0x1c, 0x2));
+        // Same format, but the resource is not a render target.
+        assert!(!revive_view_allowed(false, 0x0, 0x1c, 0x1c));
+        // A zero view format is never valid.
+        assert!(!revive_view_allowed(false, 0x1, 0, 0));
+        assert!(revive_view_allowed(false, 0x1, 0x1c, 0x1c));
+        assert!(revive_view_allowed(true, 0x2, 0x2, 0x2));
+    }
+}
+
 /// `RIPTIDE_RETIRE_NULL_VIEWS=1` (default off): when a retired host's CPU view
 /// cannot be rebuilt, null the view and release the host together, only at a
 /// release point the scheduler approved (every list that named the host has
@@ -35660,6 +35692,23 @@ fn revive_view_at_bind(handle: u64) -> bool {
     };
     // SAFETY: the device wrapper lives as long as its views.
     let device = unsafe { &*(view.device_wrapper as *const DeviceObject) };
+    let resource_format = host_resource_desc(&view.resource).format;
+    if !revive_view_allowed(
+        view.slot == pc::device::CREATE_DEPTH_STENCIL_VIEW,
+        view.resource.flags,
+        view.words[0],
+        resource_format,
+    ) {
+        static REFUSED: AtomicU64 = AtomicU64::new(0);
+        let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 {
+            eprintln!(
+                "D3D12-REVIVE-REFUSED n={n} handle={handle:#x} view_fmt={:#x} res_fmt={resource_format:#x} flags={:#x}",
+                view.words[0], view.resource.flags
+            );
+        }
+        return false;
+    }
     let layout = if view.resource.dimension == 1 { 1 } else { 0 };
     let Some((host, _gpu, bytes, _alignment, _heap)) =
         create_host_backing(device, &view.resource, layout, std::ptr::null())
