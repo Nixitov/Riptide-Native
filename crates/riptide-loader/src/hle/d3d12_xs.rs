@@ -17580,6 +17580,7 @@ fn kill_on_device_removed(device: *mut c_void, reason: i32, source: &'static str
         PRESENTS.load(Ordering::Relaxed)
     );
     dump_dred(device, reason);
+    dump_call_ring();
     std::thread::sleep(Duration::from_millis(750));
     // SAFETY: terminating our own process; no destructor touches the removed
     // device on the way out.
@@ -21296,6 +21297,7 @@ extern "system" fn queue_execute_x(
 ) {
     refresh_constant_uploads();
     if !this.is_null() {
+        note_call_ring(this as usize, "ExecuteCommandLists");
         // SAFETY: checked non-null; the queue lives for the call.
         let host = unsafe { (*this).host };
         probe_device_removed(queue_device_host(this), "Queue.ExecuteCommandListsX");
@@ -23777,7 +23779,38 @@ mod trace_gate_tests {
     }
 }
 
+/// The last 128 D3D12 calls, printed when the device is removed: the debug layer
+/// does not name every invalid call (the WARP removal at frame 494 had no new
+/// message id).
+static CALL_RING: OnceLock<Mutex<std::collections::VecDeque<(usize, &'static str, u64)>>> =
+    OnceLock::new();
+
+fn call_ring() -> &'static Mutex<std::collections::VecDeque<(usize, &'static str, u64)>> {
+    CALL_RING.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn note_call_ring(object: usize, label: &'static str) {
+    let mut ring = call_ring()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if ring.len() >= 128 {
+        ring.pop_front();
+    }
+    ring.push_back((object, label, frame_count()));
+}
+
+fn dump_call_ring() {
+    let ring = call_ring()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for (object, label, frame) in ring.iter() {
+        eprintln!("CALL-RING frame={frame} obj={object:#x} call={label}");
+    }
+}
+
 fn list_call(this: *mut ListObject, name: &'static str) {
+    note_call_ring(this as usize, name);
+    note_call_ring(this as usize, name);
     crate::hle::census::note(name);
     if this.is_null() {
         return;
