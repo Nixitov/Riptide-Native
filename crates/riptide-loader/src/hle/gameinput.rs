@@ -2188,13 +2188,14 @@ mod tests {
             virtual_key: VK_RETURN,
             is_dead_key: 0,
         };
-        // SAFETY: reading the initialized fields of a plain repr(C) struct.
+        // SAFETY: the first ten bytes are the initialized fields of a plain
+        // repr(C) struct. Bytes 10..12 are padding: reading them is undefined
+        // behaviour, which the release build turned into an illegal instruction.
         let bytes =
-            unsafe { std::slice::from_raw_parts((&key as *const KeyState).cast::<u8>(), 12) };
+            unsafe { std::slice::from_raw_parts((&key as *const KeyState).cast::<u8>(), 10) };
         assert_eq!(&bytes[0..4], &HID_KEY_ENTER.to_le_bytes());
         assert_eq!(&bytes[4..8], &0x0Du32.to_le_bytes());
         assert_eq!(bytes[8], VK_RETURN);
         assert_eq!(bytes[9], 0);
-        assert_eq!(&bytes[10..12], &[0, 0]);
     }
 }
