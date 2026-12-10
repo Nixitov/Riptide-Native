@@ -8331,6 +8331,22 @@ fn host_cell_known(words: [u32; 8]) -> bool {
         .contains(&words)
 }
 
+/// Which host-bytes record a cell matched, for the composite probe.
+fn host_bytes_source(words: [u32; 8]) -> &'static str {
+    let srv = srv_descriptors()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&words)
+        .is_some_and(|record| resource_pointer_by_host(record.host).is_some());
+    if srv {
+        "srv-key"
+    } else if host_cell_known(words) {
+        "host-cell"
+    } else {
+        "none"
+    }
+}
+
 fn note_host_cell(words: [u32; 8]) {
     let mut cells = host_descriptor_cells()
         .lock()
@@ -8340,6 +8356,13 @@ fn note_host_cell(words: [u32; 8]) {
     }
     cells.insert(words);
     bump_desc_generation();
+}
+
+/// The descriptor words a `Create*View` actually produced, or `None` when the
+/// destination was left unchanged. A verbatim copy of title memory leaves the
+/// cell unchanged and must never enter the host-bytes record.
+fn host_cell_record(before: [u32; 8], after: [u32; 8]) -> Option<[u32; 8]> {
+    (after != before && after.iter().any(|&word| word != 0)).then_some(after)
 }
 
 /// The host device used to create a translated view from a decoded descriptor.
@@ -8529,7 +8552,7 @@ fn create_decoded_image_view(
         texture[4] = 0; // PlaneSlice
     }
     texture[5] = 0; // ResourceMinLODClamp
-    if !create_host_view_checked(
+    if create_host_view_staged(
         device as *mut c_void,
         HostViewKind::Srv,
         host_resource,
@@ -8537,7 +8560,9 @@ fn create_decoded_image_view(
         dst,
         host_bytes,
         "decoded-image",
-    ) {
+    )
+    .is_none()
+    {
         crate::hle::cpu_profile::note_tail_fail_validator();
         return false;
     }
@@ -8805,6 +8830,43 @@ fn checked_resource_width(resource: *mut c_void, recorded: u64) -> u64 {
     real
 }
 
+/// Create a host view at our CPU-only staging cell and copy the finished
+/// descriptor to the shader-visible `dst`. The staging cell is zeroed first,
+/// so the returned words are exactly what the host wrote; a create that failed
+/// leaves it zero and returns `None`. This keeps verbatim title bytes out of
+/// the host-cells record.
+fn create_host_view_staged(
+    device: *mut c_void,
+    kind: HostViewKind,
+    resource: *mut c_void,
+    desc: *const c_void,
+    dst: u64,
+    resource_width: u64,
+    site: &'static str,
+) -> Option<[u32; 8]> {
+    let staging = canonical_staging_cell(device, 0)?;
+    if !desc_readable(staging as usize, 32) {
+        return None;
+    }
+    // SAFETY: the staging cell is a committed CPU-only descriptor cell.
+    unsafe { std::ptr::write_unaligned(staging as *mut [u32; 8], [0u32; 8]) };
+    if !create_host_view_checked(device, kind, resource, desc, staging, resource_width, site) {
+        return None;
+    }
+    // SAFETY: the staging cell is committed; the host wrote it.
+    let after = unsafe { std::ptr::read_unaligned(staging as *const [u32; 8]) };
+    let words = host_cell_record([0u32; 8], after)?;
+    let copy = unsafe {
+        host_method::<HostCopyDescriptorsSimple>(device, pc::device::COPY_DESCRIPTORS_SIMPLE)
+    };
+    // SAFETY: a live device, one descriptor, a readable source and the same
+    // CBV/SRV/UAV heap kind at the destination.
+    unsafe { copy(device, 1, dst, staging, 0) };
+    // SAFETY: `dst` was checked readable by the caller.
+    let landed = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
+    (landed == words).then_some(words)
+}
+
 /// The one place a host `Create*View` is called with a view built from decoded
 /// or translated data: validate the final struct against the real host
 /// resource width, write nothing on failure, and (under the debug layer) name
@@ -9050,7 +9112,7 @@ fn create_decoded_buffer_view(
         crate::hle::cpu_profile::note_tail_fail_validator();
         return false;
     }
-    if !create_host_view_checked(
+    if create_host_view_staged(
         device as *mut c_void,
         HostViewKind::Srv,
         host_resource,
@@ -9058,7 +9120,9 @@ fn create_decoded_buffer_view(
         dst,
         resource_size,
         "decoded-buffer",
-    ) {
+    )
+    .is_none()
+    {
         crate::hle::cpu_profile::note_tail_fail_validator();
         return false;
     }
@@ -9196,7 +9260,7 @@ fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc)
         _pad: 0,
     };
     // Validate the exact struct the host will read.
-    if !create_host_view_checked(
+    if create_host_view_staged(
         device as *mut c_void,
         HostViewKind::Cbv,
         std::ptr::null_mut(),
@@ -9204,7 +9268,9 @@ fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc)
         dst,
         u64::from(desc.size_in_bytes),
         "decoded-cbv",
-    ) {
+    )
+    .is_none()
+    {
         crate::hle::cpu_profile::note_tail_fail_validator();
         return false;
     }
@@ -9595,7 +9661,7 @@ fn create_srv_record_view(dst: u64, record: &SrvRecord) -> bool {
     }
     // SAFETY: the registry holds live resource wrappers.
     let host_bytes = unsafe { (*resource).host_bytes.max(1) };
-    if !create_host_view_checked(
+    if create_host_view_staged(
         device as *mut c_void,
         HostViewKind::Srv,
         record.host as *mut c_void,
@@ -9603,7 +9669,9 @@ fn create_srv_record_view(dst: u64, record: &SrvRecord) -> bool {
         dst,
         host_bytes,
         "srv-record",
-    ) {
+    )
+    .is_none()
+    {
         crate::hle::cpu_profile::note_tail_fail_validator();
         return false;
     }
@@ -9794,6 +9862,10 @@ mod desc_translate_tests {
             .unwrap_or_else(|error| error.into_inner())
             .clear();
         super::srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        super::host_descriptor_cells()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
@@ -10001,6 +10073,36 @@ mod desc_translate_tests {
             super::cell_kind_for(0, 5, Some(&[0, 1, 2]), None),
             super::CellKind::Cbv
         );
+    }
+
+    #[test]
+    fn a_verbatim_console_copy_does_not_poison_the_host_cell_record() {
+        let _guard = setup();
+        let console = [
+            0xfc57_de20u32,
+            2,
+            0x1f,
+            0x504f_6c02,
+            0x8000_0000,
+            0x80,
+            0xfc57_de20,
+            2,
+        ];
+        // A create that wrote nothing leaves the staging bytes identical; the
+        // record helper must reject that, so the console V# still decodes.
+        if let Some(words) = super::host_cell_record(console, console) {
+            super::note_host_cell(words);
+        }
+        match super::translate_console_cell(
+            &console,
+            CellKind::Srv,
+            Some(riptide_shader::emit::BufferKind::Raw),
+        ) {
+            super::HostCellPlan::Buffer(buffer, _) => {
+                assert_eq!(buffer.base, 0x0002_fc57_de20)
+            }
+            other => panic!("a verbatim console copy must still decode as a V#, got {other:?}"),
+        }
     }
 
     #[test]
@@ -24003,7 +24105,9 @@ fn maybe_composite_probe(
         };
         let decoded = match plan {
             HostCellPlan::Copy(entry) => format!("copy host={:08x?}", entry.words),
-            HostCellPlan::HostBytes(words) => format!("host-bytes {words:08x?}"),
+            HostCellPlan::HostBytes(words) => {
+                format!("host-bytes {words:08x?} src={}", host_bytes_source(words))
+            }
             HostCellPlan::SrvRecord(record) => format!(
                 "srv-record host={:#x} title={:#x} desc={}x{} fmt={} dim={}",
                 record.host,
