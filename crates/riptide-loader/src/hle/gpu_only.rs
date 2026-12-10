@@ -27,7 +27,9 @@ use windows_sys::Win32::System::Memory::{
 };
 
 /// Highest lock rank: the tracked-range table is only ever taken by the vector
-/// handler, and the handler never blocks on a submit-path lock.
+/// handler, and the handler never blocks on a submit-path lock. The rank is
+/// documentation only: this table's mutex is not routed through the checker.
+#[allow(dead_code)]
 pub(crate) const RANK: u8 = 250;
 
 pub(crate) static DECOMMITS: AtomicU64 = AtomicU64::new(0);
@@ -174,6 +176,7 @@ pub(crate) fn enabled() -> bool {
 /// Register the readback provider (once). The provider runs on the faulting
 /// thread with no submit lock held and must fill `destination[..len]` from
 /// `host` or return false.
+#[cfg(test)]
 pub(crate) fn set_fill_provider(fill: Fill) {
     table().lock().unwrap_or_else(|e| e.into_inner()).fill = Some(fill);
 }
@@ -433,9 +436,9 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if count < 2 || unsafe { (*record).ExceptionInformation[1] } == 0 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    let address = unsafe { (*record).ExceptionInformation[1] } as usize;
+    let address = unsafe { (*record).ExceptionInformation[1] };
     let tracked = {
-        let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = table().lock().unwrap_or_else(|e| e.into_inner());
         let key = guard.ranges.range(..=address).next_back().map(|(k, _)| *k);
         match key {
             Some(k) => guard
@@ -547,6 +550,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 
 /// Handle one fault at `address` without Windows, for the tests: returns true
 /// when the range was tracked and rebuilt.
+#[cfg(test)]
 pub(crate) fn handle_fault_for_test(address: usize) -> bool {
     let tracked = {
         let guard = table().lock().unwrap_or_else(|e| e.into_inner());
@@ -591,6 +595,90 @@ pub(crate) fn handle_fault_for_test(address: usize) -> bool {
     untrack(start, end);
     FAULTBACKS.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// View handle -> title VA, recorded when a view is created.
+static VIEW_VAS: OnceLock<Mutex<std::collections::HashMap<u64, usize>>> = OnceLock::new();
+/// Per list, the title VAs its write binds name since the last submit.
+static WRITERS: OnceLock<Mutex<std::collections::HashMap<usize, Vec<u64>>>> = OnceLock::new();
+
+/// The writer set's lock rank: above the list/heap locks taken while a bind is
+/// recorded, below the GPU-only range table (250).
+#[allow(dead_code)]
+/// Documented rank for the writer set.
+pub(crate) const WRITER_RANK: u8 = 240;
+
+fn view_vas() -> &'static Mutex<std::collections::HashMap<u64, usize>> {
+    VIEW_VAS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn writers() -> &'static Mutex<std::collections::HashMap<usize, Vec<u64>>> {
+    WRITERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Remember which title resource a view handle names, at view creation.
+pub(crate) fn note_view(handle: u64, address: usize) {
+    if handle == 0 || address == 0 {
+        return;
+    }
+    view_vas()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, address);
+}
+
+/// The title VA a view handle names, if it was created for one.
+pub(crate) fn view_title_va(handle: u64) -> Option<u64> {
+    view_vas()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .map(|address| *address as u64)
+}
+
+/// Record that `list` bound a write view naming `title_va`.
+pub(crate) fn note_writer(list: usize, title_va: u64) {
+    if list == 0 || title_va == 0 {
+        return;
+    }
+    let mut writers = writers().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = writers.entry(list).or_default();
+    if !entry.contains(&title_va) {
+        entry.push(title_va);
+    }
+}
+
+/// At submit: promote every armed range the list wrote, then clear.
+pub(crate) fn promote_writers(list: usize) -> usize {
+    let written = writers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&list)
+        .unwrap_or_default();
+    let mut promoted = 0;
+    for address in written {
+        if armed_contains(address as usize) {
+            mark_gpu_written(address as usize);
+            promoted += 1;
+        }
+    }
+    promoted
+}
+
+/// Reset: forget what the list wrote without promoting it.
+pub(crate) fn clear_writers(list: usize) {
+    writers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&list);
+}
+
+/// Whether an armed range contains `address`.
+pub(crate) fn armed_contains(address: usize) -> bool {
+    let table = table().lock().unwrap_or_else(|e| e.into_inner());
+    let key = table.ranges.range(..=address).next_back().map(|(k, _)| *k);
+    key.and_then(|k| table.ranges.get(&k))
+        .is_some_and(|t| address < t.end)
 }
 
 #[cfg(test)]
@@ -657,6 +745,26 @@ mod tests {
         // Writable again, and no longer tracked.
         unsafe { std::ptr::write_bytes(page, 0x33, PAGE) };
         assert!(!handle_fault_for_test(page as usize));
+    }
+
+    #[test]
+    fn a_writer_is_promoted_once_and_cleared_on_reset() {
+        let page = scratch();
+        let list = 0x1234_5000usize;
+        assert!(track(
+            page as usize,
+            page as usize + PAGE,
+            0,
+            PAGE_READWRITE
+        ));
+        note_writer(list, page as usize as u64);
+        assert_eq!(promote_writers(list), 1, "armed range promoted once");
+        assert_eq!(promote_writers(list), 0, "cleared after the submit");
+
+        let other = 0x1234_6000usize;
+        note_writer(other, page as usize as u64);
+        clear_writers(other);
+        assert_eq!(promote_writers(other), 0, "Reset clears without promoting");
     }
 
     #[test]

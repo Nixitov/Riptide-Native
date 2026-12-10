@@ -13957,6 +13957,13 @@ fn create_view_impl(
         );
         return E_INVALIDARG as u32 as u64;
     }
+    // Remember which title resource this view handle names, so a write bind can
+    // be promoted at submit.
+    if !resource.is_null() {
+        // SAFETY: the title owns a live wrapper for the call.
+        let address = unsafe { (*resource).title_address };
+        crate::hle::gpu_only::note_view(handle, address as usize);
+    }
     // SAFETY: checked non-null; the title owns the wrapper for the call.
     let device = unsafe { &*this };
     if device.host.is_null() {
@@ -18081,7 +18088,6 @@ fn execute_lists(
     // title's CPU init). UAV and copy-destination writers are not recorded yet.
     if !lists.is_null() {
         static LOGGED: AtomicU64 = AtomicU64::new(0);
-        let mut logged = 0u32;
         for index in 0..count as usize {
             let list = unsafe { *lists.add(index) } as *mut ListObject;
             if list.is_null() {
@@ -18090,14 +18096,14 @@ fn execute_lists(
             // A test feeds a deliberately invalid sentinel (0xdeadbeef) to check
             // that the submit refuses it; never dereference a pointer that cannot
             // be a ListObject.
-            if (list as usize) % std::mem::align_of::<ListObject>() != 0 {
+            if !(list as usize).is_multiple_of(std::mem::align_of::<ListObject>()) {
                 continue;
             }
+            crate::hle::gpu_only::promote_writers(list as usize);
             let (count_targets, targets) =
                 unsafe { ((*list).target_count as usize, (*list).target_resources) };
             let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
             if count_targets > 0 && (n <= 5 || n.is_multiple_of(100)) {
-                logged += 1;
                 let mut entries = String::new();
                 for target in targets.iter().take(count_targets.min(8)) {
                     let (containing, nearest) = crate::hle::gpu_only::armed_range(*target);
@@ -23293,6 +23299,7 @@ extern "system" fn list_reset(
         return E_INVALIDARG;
     }
     list_call(this, "Reset");
+    crate::hle::gpu_only::clear_writers(this as usize);
     // The reference leaves a reset list open and empty, and its next reset
     // finds nothing to undo (`host.rs:7927-7931`). The host refuses to reset an
     // open list, so skip when no call has been recorded since the last reset.
@@ -24034,6 +24041,9 @@ extern "system" fn list_targets(
                 RTV_BIND_FAILS.fetch_add(1, Ordering::Relaxed);
                 eprintln!("D3D12-LIST OMSetRenderTargets handle {index} is null -> E_INVALIDARG");
                 return E_INVALIDARG as u32 as u64;
+            }
+            if let Some(va) = crate::hle::gpu_only::view_title_va(title) {
+                crate::hle::gpu_only::note_writer(this as usize, va);
             }
             let Some((host_handle, _record)) = view_handle("OMSetRenderTargets", title) else {
                 RTV_BIND_FAILS.fetch_add(1, Ordering::Relaxed);
@@ -37376,7 +37386,7 @@ fn create_gpu_local_resource(
         );
     }
     let created = RESOURCES_GPU_LOCAL.fetch_add(1, Ordering::Relaxed) + 1;
-    if gpu_only_eligible(&requested, &page) {
+    if gpu_only_eligible(requested, &page) {
         note_gpu_only_eligible(info_size);
         crate::hle::gpu_only::note_pending(
             address as usize,
