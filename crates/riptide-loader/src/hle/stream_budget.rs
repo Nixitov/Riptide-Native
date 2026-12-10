@@ -103,7 +103,11 @@ pub fn apply(base: usize, physical: u64, process: u64) {
     }
     // SAFETY: the entry bytes are in the mapped image.
     let entry = unsafe { std::slice::from_raw_parts((base + PAGER_INIT_RVA) as *const u8, 8) };
-    if entry != PAGER_INIT_ENTRY {
+    // The hook byte is still the installed `int3` when the handler runs, so
+    // the rest of the entry is what the signature check can compare.
+    let entry_ok =
+        entry == PAGER_INIT_ENTRY || (entry[0] == 0xCC && entry[1..] == PAGER_INIT_ENTRY[1..]);
+    if !entry_ok {
         eprintln!("STREAM-BUDGET off reason=entry");
         return;
     }
