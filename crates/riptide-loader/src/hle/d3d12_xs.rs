@@ -6617,7 +6617,7 @@ fn resolve_record_cell(
         descriptor_record::CellRewrite::NeedsWindow => {
             // Slice 2 writes in place and counts it: a list that is recording may
             // still read this cell at execution (evidence: address-copy.md
-            // §"Nulling unrebuilt views"). Slice 4 gives it a per-list window.
+            // Â§"Nulling unrebuilt views"). Slice 4 gives it a per-list window.
             descriptor_record::WINDOWS.fetch_add(1, Ordering::Relaxed);
         }
         descriptor_record::CellRewrite::InPlace => {}
@@ -8500,6 +8500,101 @@ mod descriptor_record_tests {
             resolve_record_cell(host as u64, words, CellKind::Srv, None),
             RecordCell::NotOurs,
             "the switch is off"
+        );
+    }
+
+    #[test]
+    fn a_record_is_written_into_a_heap_with_a_console_shadow() {
+        let _guard = setup();
+        let cell: *mut [u32; 8] = Box::leak(Box::new([0xabu32; 8]));
+        let mut shadowed = heap(cell as u64);
+        shadowed.host_start = 0x1000;
+        assert_eq!(
+            write_constant_record(shadowed, cell as u64, 0x3_033c_e000, 0x100),
+            RecordWrite::Written
+        );
+        // SAFETY: the cell is a leaked 32-byte box in this test process.
+        let written = unsafe { std::ptr::read_unaligned(cell as *const [u32; 8]) };
+        let record = Record::decode(&written).expect("the cell holds a record");
+        assert_eq!(record.constant_address(), Some(0x3_033c_e000));
+        assert_eq!(record.constant_size(), Some(0x100));
+    }
+
+    #[test]
+    fn a_record_in_an_in_place_heap_is_written_but_a_visible_one_is_refused() {
+        let _guard = setup();
+        let cell: *mut [u32; 8] = Box::leak(Box::new([0xabu32; 8]));
+        // start == host_start on a non-visible heap: the cells are consumed by
+        // CopyDescriptors, which resolves a record source (see below).
+        let mut in_place = heap(cell as u64);
+        in_place.host_start = cell as u64;
+        assert_eq!(
+            write_constant_record(in_place, cell as u64, 0x3_033c_e000, 0x100),
+            RecordWrite::Inline
+        );
+        // The same heap shader-visible would hand the GPU the record itself.
+        let visible_cell: *mut [u32; 8] = Box::leak(Box::new([0xabu32; 8]));
+        let mut visible = in_place;
+        visible.flags = DESCRIPTOR_HEAP_SHADER_VISIBLE;
+        assert_eq!(
+            write_constant_record(visible, visible_cell as u64, 0x3_033c_e000, 0x100),
+            RecordWrite::NoShadow
+        );
+        // SAFETY: a leaked 32-byte box in this test process.
+        let untouched = unsafe { std::ptr::read_unaligned(visible_cell as *const [u32; 8]) };
+        assert_eq!(untouched, [0xabu32; 8], "the host descriptor is left alone");
+    }
+
+    #[test]
+    fn a_copied_record_is_resolved_into_the_destination_or_nulled() {
+        let _guard = setup();
+        let src: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        let dst: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        let record = Record::constant(0x3_033c_e000, 0x100).expect("a constant record");
+        // The copy has carried the record bytes into the destination.
+        // SAFETY: both are leaked 32-byte boxes in this test process.
+        unsafe {
+            std::ptr::write_unaligned(src, record.encode());
+            std::ptr::write_unaligned(dst, record.encode());
+        }
+        // No device in this test: the view cannot be made, so the destination
+        // must end up null rather than holding a record the GPU would read.
+        resolve_copied_records(src as u64, dst as u64, 1, 32, 32);
+        // SAFETY: as above.
+        let resolved = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
+        assert_eq!(resolved, [0u32; 8]);
+        assert!(Record::decode(&resolved).is_none());
+    }
+
+    #[test]
+    fn a_sixty_four_byte_cell_takes_a_record_in_its_low_half() {
+        let _guard = setup();
+        let cell: *mut [u32; 8] = Box::leak(Box::new([0xabu32; 8]));
+        let mut wide = heap(cell as u64);
+        wide.host_start = 0x1000;
+        wide.stride = 64;
+        assert_eq!(
+            write_constant_record(wide, cell as u64, 0x3_033c_e000, 0x100),
+            RecordWrite::Written
+        );
+    }
+
+    #[test]
+    fn a_null_constant_or_a_sampler_stride_is_refused() {
+        let _guard = setup();
+        let cell: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        let mut shadowed = heap(cell as u64);
+        shadowed.host_start = 0x1000;
+        assert_eq!(
+            write_constant_record(shadowed, cell as u64, 0, 0x100),
+            RecordWrite::Refused,
+            "a null view has no address to name"
+        );
+        let mut sampler = shadowed;
+        sampler.stride = 16;
+        assert_eq!(
+            write_constant_record(sampler, cell as u64, 0x1000, 0x100),
+            RecordWrite::Refused
         );
     }
 
@@ -10552,18 +10647,106 @@ fn create_constant_record_view(dst: u64, address: u64, size: u32) -> bool {
     true
 }
 
+/// What writing a constant record into a title cell did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordWrite {
+    /// The cell now holds the record, in a heap with a console shadow.
+    Written,
+    /// The cell now holds the record in a heap whose cells *are* the host heap
+    /// (`start == host_start`). Safe only because the heap is not shader-visible:
+    /// its cells are consumed by `CopyDescriptors`, which resolves a record source
+    /// into the destination instead of copying its bytes.
+    Inline,
+    /// An in-place *shader-visible* heap: the GPU would read the record itself.
+    NoShadow,
+    /// Nothing to write: an unencodable view, a 16-byte stride, or an unreadable cell.
+    Refused,
+}
+
 /// Replace the title's 32-byte host descriptor with our record of this constant
 /// buffer view. A view with no address (a null view) keeps the null descriptor.
-fn write_constant_record(record: HeapRecord, handle: u64, address: u64, size: u32) {
+fn write_constant_record(record: HeapRecord, handle: u64, address: u64, size: u32) -> RecordWrite {
     let Some(encoded) = descriptor_record::Record::constant(address, size) else {
-        return;
+        descriptor_record::REFUSED_ENCODE.fetch_add(1, Ordering::Relaxed);
+        log_record_refusal(address, size, &record, handle, false);
+        return RecordWrite::Refused;
     };
-    if record.stride != 32 || !desc_readable(handle as usize, 32) {
-        return;
+    let in_place = record.start == record.host_start;
+    if in_place && record.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0 {
+        return RecordWrite::NoShadow;
+    }
+    if record.stride < 32 {
+        descriptor_record::REFUSED_STRIDE.fetch_add(1, Ordering::Relaxed);
+        log_record_refusal(address, size, &record, handle, false);
+        return RecordWrite::Refused;
+    }
+    if !desc_readable(handle as usize, 32) {
+        descriptor_record::REFUSED_UNREADABLE.fetch_add(1, Ordering::Relaxed);
+        log_record_refusal(address, size, &record, handle, false);
+        return RecordWrite::Refused;
     }
     // SAFETY: the title cell is the handle the title passed, committed for its
     // stride; a record is one whole cell.
     unsafe { std::ptr::write_unaligned(handle as *mut [u32; 8], encoded.encode()) };
+    if in_place {
+        RecordWrite::Inline
+    } else {
+        RecordWrite::Written
+    }
+}
+
+/// One line for the first refusal: the fields that decide it.
+fn log_record_refusal(address: u64, size: u32, record: &HeapRecord, handle: u64, readable: bool) {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+        eprintln!(
+            "DESC-RECORD-REFUSE address={address:#x} size={size:#x} handle={handle:#x} start={:#x} host_start={:#x} stride={} flags={:#x} readable={readable}",
+            record.start, record.host_start, record.stride, record.flags
+        );
+    }
+}
+
+/// Resolve the record cells among `count` copied source cells into their
+/// destination cells, after a `CopyDescriptors` has copied the range.
+///
+/// An in-place heap's cells are host descriptors: its records reach the
+/// destination as record bytes, and the GPU would read one as a descriptor. Each
+/// such cell is resolved here; a view that cannot be made leaves a null cell, never
+/// a record.
+fn resolve_copied_records(
+    src_host: u64,
+    dst_host: u64,
+    count: u64,
+    src_stride: u64,
+    dst_stride: u64,
+) {
+    if !desc_records_enabled() {
+        return;
+    }
+    for index in 0..count {
+        let from = src_host.saturating_add(index.saturating_mul(src_stride));
+        let to = dst_host.saturating_add(index.saturating_mul(dst_stride));
+        if !desc_readable(from as usize, 32) || !desc_readable(to as usize, 32) {
+            continue;
+        }
+        // SAFETY: the source cell was checked readable for 32 bytes.
+        let words = unsafe { std::ptr::read_unaligned(from as *const [u32; 8]) };
+        let Some(record) = descriptor_record::Record::decode(&words) else {
+            continue;
+        };
+        descriptor_record::RESOLVES.fetch_add(1, Ordering::Relaxed);
+        let kind = CellKind::Cbv;
+        let plan = record_plan(&record, kind, None);
+        let wrote = with_descriptor_write(|| apply_console_plan(to, plan, kind));
+        if wrote {
+            descriptor_record::REBUILDS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            // Never leave a record where the GPU reads a descriptor.
+            // SAFETY: the destination cell was checked readable for 32 bytes.
+            unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
+            descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// `CopyDescriptors` copies source cells into the destination heap. With records,
@@ -10577,8 +10760,10 @@ fn copy_record_cells(
     src_record: HeapRecord,
     dst_record: HeapRecord,
 ) {
-    // Views are 32 bytes; a sampler heap's cells are 16 and hold no records yet.
-    if src_record.stride != 32 || dst_record.stride != 32 {
+    // Views are at least 32 bytes (the host increment is 64 in some heaps; the
+    // record occupies the low 32 of the cell). A sampler heap's 16-byte cells hold
+    // no records yet.
+    if src_record.stride < 32 || dst_record.stride < 32 {
         return;
     }
     let src_stride = u64::from(src_record.stride);
@@ -13318,7 +13503,7 @@ fn ia_bytes_summary(bytes: &[u8]) -> (usize, String) {
 
 /// The bytes an IA buffer actually holds, and which source supplied them. The
 /// title writes the host mapping at the bind VA; the model shadow behind the
-/// page table can be stale or zero (Run 540: host `20202cffâ€¦`, shadow zero).
+/// page table can be stale or zero (Run 540: host `20202cffÃ¢â‚¬Â¦`, shadow zero).
 /// Prefer the host range when it is a readable committed span; fall back to the
 /// page-table read only when the VA is not directly readable. A zero-length or
 /// unreadable range returns `None` without a dereference.
@@ -15773,9 +15958,25 @@ extern "system" fn create_constant_buffer_view(
     oracle_after_call(device.host, "Device.CreateConstantBufferView");
     copy_view_to_shadow(record, host_handle, handle);
     // Slice 2: the cell holds a description of the view, not the host descriptor,
-    // so a re-placement is found by address at the bind that reads it.
+    // so a re-placement is found by address at the bind that reads it. A heap with
+    // no console shadow is refused: its cells are the descriptors a copy or the GPU
+    // reads (counted, not silently written).
     if desc_records_enabled() {
-        write_constant_record(record, handle, title_location, title_size);
+        match write_constant_record(record, handle, title_location, title_size) {
+            RecordWrite::Written => {
+                descriptor_record::WRITES.fetch_add(1, Ordering::Relaxed);
+            }
+            RecordWrite::Inline => {
+                descriptor_record::WRITES.fetch_add(1, Ordering::Relaxed);
+                descriptor_record::INLINE.fetch_add(1, Ordering::Relaxed);
+            }
+            RecordWrite::NoShadow => {
+                descriptor_record::NO_SHADOW.fetch_add(1, Ordering::Relaxed);
+            }
+            RecordWrite::Refused => {
+                descriptor_record::REFUSED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
     // Console CBV words -> the host descriptor we built.
     note_console_descriptor(
@@ -16381,6 +16582,14 @@ extern "system" fn copy_descriptors(
                 *src_record,
                 *dst_record,
             );
+            // A record source (an in-place heap) is resolved into the destination.
+            resolve_copied_records(
+                src_host[range],
+                dst_host[range],
+                count,
+                u64::from(src_record.stride.max(1)),
+                u64::from(dst_record.stride.max(1)),
+            );
         }
     }
     // The destination cells now name the source cells' uploads (or none).
@@ -16520,6 +16729,15 @@ extern "system" fn copy_descriptors_simple(
             u64::from(count),
             src_record,
             dst_record,
+        );
+        // An in-place source heap holds records in its cells; the copy above
+        // carried their bytes, so resolve them into the destination.
+        resolve_copied_records(
+            src_host,
+            dst_host,
+            u64::from(count),
+            src_stride,
+            copy_stride,
         );
     }
     for index in 0..u64::from(count) {
@@ -26333,7 +26551,7 @@ fn resolve_tint_descriptor(this: *mut ListObject, native: &crate::hle::native_bi
 }
 
 /// `RIPTIDE_SCENE_RESOLVE=<vs dxil length>`: once per run, dump the first draw
-/// of that VS â€” its transform root CBV, the heap cell and CBV it indexes, the
+/// of that VS Ã¢â‚¬â€ its transform root CBV, the heap cell and CBV it indexes, the
 /// IA vertex/index data, and the PSO/blend state. Read-only, off by default.
 fn maybe_scene_probe(
     this: *mut ListObject,
@@ -36914,7 +37132,27 @@ pub(crate) fn host_backing_counters() -> (u64, u64, u64, u64) {
 
 /// The record path's counters, when `RIPTIDE_DESC_RECORDS=1`; `None` otherwise so
 /// the report stays quiet for a run that does not use records.
-pub(crate) fn desc_record_counters() -> Option<(u64, u64, u64, u64, u64, u64)> {
+/// The record path's counters, when `RIPTIDE_DESC_RECORDS=1`: records written, of
+/// those into an in-place heap, refused for an in-place visible heap, refused for
+/// another reason, resolves, cache hits, rebuilds, stale records, window rewrites,
+/// and nanoseconds spent resolving. `None` when the switch is off.
+pub(crate) type DescRecordCounters = (
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+);
+
+pub(crate) fn desc_record_counters() -> Option<DescRecordCounters> {
     desc_records_enabled().then(descriptor_record::counters)
 }
 

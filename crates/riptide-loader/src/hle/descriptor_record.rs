@@ -425,6 +425,18 @@ impl Placements {
 }
 
 /// Counters of the record path, read and reset by the periodic report.
+pub(crate) static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static INLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static NO_SHADOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Why a record was refused: the view has no encodable address/size, the heap's
+/// stride is not a view's, or the cell is not readable.
+pub(crate) static REFUSED_ENCODE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static REFUSED_STRIDE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static REFUSED_UNREADABLE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 pub(crate) static RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static REBUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -432,12 +444,37 @@ pub(crate) static STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub(crate) static WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static RESOLVE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The record path's counters, reset by the read: resolves, cache hits, rebuilds,
-/// stale records, rewrites that a window would own, and nanoseconds spent
-/// resolving.
-pub(crate) fn counters() -> (u64, u64, u64, u64, u64, u64) {
+/// The record path's counters, reset by the read: records written, of those into an
+/// in-place heap, refused for an in-place shader-visible heap, refused in total and
+/// by reason (no encodable address/size, a stride that is not a view's, an
+/// unreadable cell), resolves, cache hits, rebuilds, stale records, rewrites a
+/// window would own, and nanoseconds spent resolving.
+pub(crate) type Counters = (
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+);
+
+pub(crate) fn counters() -> Counters {
     use std::sync::atomic::Ordering::Relaxed;
     (
+        WRITES.swap(0, Relaxed),
+        INLINE.swap(0, Relaxed),
+        NO_SHADOW.swap(0, Relaxed),
+        REFUSED.swap(0, Relaxed),
+        REFUSED_ENCODE.swap(0, Relaxed),
+        REFUSED_STRIDE.swap(0, Relaxed),
+        REFUSED_UNREADABLE.swap(0, Relaxed),
         RESOLVES.swap(0, Relaxed),
         CACHE_HITS.swap(0, Relaxed),
         REBUILDS.swap(0, Relaxed),

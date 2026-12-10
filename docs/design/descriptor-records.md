@@ -136,6 +136,11 @@ of the console layouts we do decode), which is exactly today's behaviour.
   reads descriptors", `docs/glossary.md:413`, issue #1087). Slice 2 does this for
   `CreateConstantBufferView` (`write_constant_record`, `:10278`); the host view it also
   creates stays as today's fallback for consumers that still read host bytes.
+  **A heap with no console shadow (`start == host_start`) is refused and counted**
+  (`no_shadow`): its cells *are* the host descriptors a `CopyDescriptors` hands to the GPU,
+  so a record there would be read as a descriptor. The measured boot path has 11 such heaps
+  of 3,128 cells and one shadowed shader-visible heap of 802,816
+  (`docs/evidence/2026-12-10/2026-12-10-address-copy.md`, "Why those counters are zero").
 - **`CopyDescriptors` / `CopyDescriptorsSimple`** (`:15597`, `:15812`) keep their host-side
   copy and additionally copy the **records** title to title (`copy_record_cells`), exactly
   what the console API does and what `larp descriptor.rs:1758-1781` does. Without that, a
@@ -304,12 +309,35 @@ correctness fix.
 
 ### 5.6 What slice 2 measures
 
-`DESC-RECORD resolves= cache_hits= rebuilds= stale= window= ns=` per report
-(`cpu_profile::report`), printed only when the switch is on. `ns` is the time in the record
-path, so `ns / resolves` is the hot-path cost; `cache_hits / resolves` is what the per-cell
-key saves. Target: `resolves` proportional to bound cells, `cache_hits` the overwhelming
-majority, `rebuilds` proportional to real re-placements, `window=0` if the title re-creates
-its views.
+`DESC-RECORD writes= no_shadow= refused= resolves= cache_hits= rebuilds= stale= window= ns=`
+per report (`cpu_profile::report`), printed only when the switch is on.
+
+- `writes` and `no_shadow` answer "is the class here, and in which heap": a record written
+  into a shadowed heap will be resolved when a table is bound; a `no_shadow` cell is one the
+  title copies to the GPU and needs slice 4.
+- `resolves / cache_hits / rebuilds` are the resolution side; `ns / resolves` is the
+  hot-path cost. Target: `cache_hits` the overwhelming majority, `rebuilds` proportional to
+  real re-placements, `window=0` if the title re-creates its views.
+
+The first pair read all zeros because the bench binds nothing; `writes` was missing from the
+line, which is why it could not be told from "the switch did nothing". It now can.
+
+**Measured on the WARP bench (2026-12-11, `slice2b4-records600`).** With the switch on,
+`writes=578 inline=578 refused=0` over the last 60 frames, boot parity at STOP 600 and the
+same 62,857 misses. Two things that measurement settled:
+
+- **The host descriptor stride is 64 in these heaps, not 32.** The record occupies the low
+  32 bytes of the cell; the guard that required exactly 32 refused every view until it was
+  widened (`refuse_stride` is the counter that named it).
+- **Almost every constant view is created into a heap with `start == host_start`**
+  (`inline`): its cells are the host descriptors `CopyDescriptors` hands to the GPU. Those
+  heaps now hold records too, and `CopyDescriptors` must resolve a record source into the
+  destination (`resolve_copied_records`); a view it cannot make leaves a null cell, never a
+  record.
+
+`resolves` stays 0 on this bench because no table is bound (see the evidence note), so the
+copy path and the bind path are still unproven; boot parity at 600 with records in the
+in-place heaps is the part this pair does show.
 
 ---
 
@@ -344,7 +372,8 @@ there), then a real GPU **with the user present**; no real-GPU run while the use
 | slice | switch | content | acceptance |
 |---|---|---|---|
 | **1 (committed)** | none (module unused) | `descriptor_record`: `Record`, `RecordKind`, encode/decode (view 32B, sampler 16B), `classify` (record / image / buffer / empty / foreign), `key`, constant packing. Pure functions, no wiring. | unit tests only |
-| **2 (this commit)** | `RIPTIDE_DESC_RECORDS=1` | **constant records only.** `CreateConstantBufferView` writes `Constant` at the title cell; `translate_console_cell` resolves a record to `HostCellPlan::Constant` and the same create the API path makes; the table mirror and tail page resolve before any byte copy; per-cell key + placement epoch; `CopyDescriptors(Simple)` copies records title-to-title; a placement on a named address invalidates. | `DESC-RECORD resolves=/cache_hits=/rebuilds=/stale=/window=/ns=`; a table of constant cells renders identically on WARP; `cache_hits` dominates, `ns/resolves` is tens of nanoseconds |
+| **2 (committed)** | `RIPTIDE_DESC_RECORDS=1` | **constant records only.** `CreateConstantBufferView` writes `Constant` at the title cell (shadowed heaps only; `no_shadow` counted); `translate_console_cell` resolves a record to `HostCellPlan::Constant` and the same create the API path makes; the table mirror and tail page resolve before any byte copy; per-cell key + placement epoch; `CopyDescriptors(Simple)` copies records title-to-title; a placement on a named address invalidates. | `DESC-RECORD writes=/no_shadow=/refused=/resolves=/cache_hits=/rebuilds=/stale=/window=/ns=`; a table of constant cells renders identically on WARP; `cache_hits` dominates, `ns/resolves` is tens of nanoseconds. **First WARP pair (2026-12-11): writes non-zero expected, resolves zero, because the pack misses every graphics PSO and no table is bound** |
+| **2b (next)** | same switch | the heaps with `start == host_start`: `CopyDescriptors` resolves a record source into the destination instead of copying its bytes (LARP `copy_simple` plus a per-destination mirror), so the constant class can hold records there too. | `no_shadow` falls by the share those heaps carry; a copied constant cell still renders |
 | **3** | same switch | view-record table (`ViewDesc` + generations) for **API-created SRV/UAV/RTV/DSV** views, `Placed` records, root descriptors, `OMSetRenderTargets`/clears through the resolver, sampler records (16-byte). | clear/bind counters; a re-placed target after a clear stays black instead of reading freed memory |
 | **4** | `RIPTIDE_DESC_WINDOWS=1` | canonical host cells + per-list windows + `CopyDescriptors` fills; in-place fast path retained; windows become record-aware so the two switches may coexist. | `DESC-WINDOW reused/filled/freed`, `cpu_profile` per-frame cost <= today's mirror; no cell rewritten while a list naming it is in flight |
 | **5** | `RIPTIDE_DESC_RELEASE=1` | generation bump on `Release`; host copies retired when no window/canonical cell names them; the scheduler is the only lifetime authority. | live GB and VRAM at the guard frame; `D3D12-RELEASE-VIOLATION=0`; `retire-deferred` retries -> 0 |

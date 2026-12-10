@@ -610,3 +610,63 @@ The pair cannot accept slice 2 until the record resolution is actually reached
 by the bind/mirror path at these settings; that wiring (or the counter site) is
 the next thing to find in the helper's slice-2 commit.
 
+
+
+### Why those counters are zero: this bench never binds a table (2026-12-11)
+
+Logs: `Temp\opencode\slice2-records600` (`RIPTIDE_DESC_RECORDS=1`,
+`RIPTIDE_DESC_WINDOW=0`), control in `slice2-control600`. Both reach STOP 600 with
+the same 62,857 pack misses over 8,659 keys. In `CPU-PROFILE frame=600` every
+descriptor counter is zero, not only the record ones: `vq_tables=0`,
+`tail_sync_calls=0`, `tail_pages_seen=0`, `desc_translate_hit=0`,
+`desc_cell_refresh=0`. `OFFSCREEN-PRODUCER ... rtv_draws=0` and
+`D3D12-STREAM frame=1..3 ... draws_frame=0 dispatches_frame=0`. So no table is
+bound and no cell is read: the record path has nothing to resolve, and no change
+to it could move those counters on this pack.
+
+The class is right. `Device.CreateConstantBufferView` is called 15,360 times by
+frame 600 (`D3D12-VIEW ... n=15360`), so constants do arrive through the API and
+slice 2 writes records for the cells it may write. What the line did not say, now
+counted as `writes/no_shadow/refused`:
+
+- 11 of the 16 heaps are created with `start == host_start`
+  (`D3D12-DESC heap created ... count=3128 flags=0x0 shader_visible=false
+  start=0x237846304f0`), and the sampled CBV handles are in that range. In those
+  heaps the title cell *is* the host descriptor a `CopyDescriptors` hands to the
+  GPU, so a record there would be read as one. Slice 2 now refuses them
+  (`no_shadow`) instead of writing; they need a per-list window (slice 4) or a
+  `CopyDescriptors` that resolves record sources.
+- The one shader-visible heap (`count=802816, flags=0x1, start=0x31520000`) has a
+  console shadow; records are written there (`writes`).
+
+The pair therefore neither accepts nor rejects slice 2: it measures a boot that
+draws nothing. The next pair should report non-zero `writes` and its `no_shadow`
+share, which is the class split the design needs; resolution still needs a pack
+that covers the boot PSOs.
+
+### Slice-2 redirect: the class is in-place CBV heaps, and the stride is 64 (2026-12-11)
+
+Pair `slice2b4-records600` (HEAD 1508b83b + the redirect, pack-warp-2,
+VICTORY_VIEW_HEAP_LIMIT=802815, WARP, STOP 600, switch on): STOP-AT-FRAME 600,
+same 62,857 misses, no removal. `DESC-RECORD writes=578 inline=578 refused=0`
+over the last 60 frames.
+
+Two defects that the first pair's zero line hid:
+
+1. `write_constant_record` required `stride == 32`; the host heaps report
+   `stride = 64` (`DESC-RECORD-REFUSE ... stride=64 flags=0x1`), so every view was
+   refused. A record is 32 bytes in the low half of a 64-byte cell; the guard is now
+   `stride >= 32`, and `copy_record_cells` follows the same rule.
+2. Slice 2 only wrote records into heaps with a console shadow. The measurement
+   says the class is the opposite: `inline` == `writes`, i.e. every constant view
+   in this boot is created into a heap with `start == host_start`, whose cells are
+   the host descriptors `CopyDescriptors` copies into the visible heap. Those heaps
+   now hold records (a shader-visible in-place heap is still refused, `no_shadow`),
+   and both `CopyDescriptors` forms resolve a record source into the destination
+   after the copy, leaving a null cell if the view cannot be made.
+
+`resolves` remains 0 because no table is bound on this pack (previous note), so the
+copy and bind paths are still unproven. What this pair shows: the record write
+covers the class (578/60 frames, none refused except a null view and sizes the
+15-bit code cannot hold), and the boot is unchanged with records in in-place heaps.
+The next acceptance needs a pack that draws, or a bench that binds a table.
