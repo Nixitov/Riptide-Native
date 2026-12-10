@@ -25022,23 +25022,28 @@ fn maybe_composite_va(this: *mut ListObject, native: &crate::hle::native_bind::L
     });
     match record {
         Some(record) => {
-            let wrappers = registry_at_title(record.title);
+            // The record's own `title` can be 0 (a Create*View record does not
+            // know the title address); the host registry entry does.
+            let host_entry = registry_entry(record.host as *mut c_void);
+            let title = if record.title != 0 {
+                record.title
+            } else {
+                host_entry.map(|entry| entry.1).unwrap_or(0)
+            };
+            let wrappers = registry_at_title(title);
             let newest = wrappers.iter().map(|(index, _, _)| *index).max();
-            let record_reg = registry_entry(record.host as *mut c_void).map(|entry| entry.0);
-            let current = resource_at(record.title).map(|pointer| {
+            let record_reg = host_entry.map(|entry| entry.0);
+            let current = resource_at(title).map(|pointer| {
                 // SAFETY: the registry holds live wrappers.
                 unsafe { ((*pointer).host as usize, (*pointer).title_address) }
             });
             eprintln!(
-                "COMPOSITE-VA cell1 words={words:08x?} record_host={:#x} record_title={:#x} record_reg={record_reg:?} newest_at_title={newest:?} wrappers_at_title={} current={current:?} present_is_record={} title_is_present={} view={}",
+                "COMPOSITE-VA cell1 words={words:08x?} record_host={:#x} record_title={:#x} host_title={title:#x} record_reg={record_reg:?} newest_at_title={newest:?} wrappers_at_title={} current={current:?} present_is_record={} record_is_newest={} view={}",
                 record.host,
                 record.title,
                 wrappers.len(),
                 record.host as *mut c_void == present_off,
-                record.title
-                    == registry_entry(present_off)
-                        .map(|entry| entry.1)
-                        .unwrap_or(0),
+                record_reg == newest,
                 record.view.is_some(),
             );
             for (index, host, gpu) in wrappers {
