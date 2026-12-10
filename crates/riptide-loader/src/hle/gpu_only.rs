@@ -172,15 +172,37 @@ pub(crate) fn set_fill_provider(fill: Fill) {
 /// `host` is the D3D12 resource that holds the bytes; `protect` is the title's
 /// original page protection to restore on fault or untrack.
 pub(crate) fn track(start: usize, end: usize, host: usize, protect: u32) -> bool {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
-
     if !enabled() || start >= end {
         return false;
     }
     install_handler();
-    // The title maps its pool as many separate views; DiscardVirtualMemory and
-    // VirtualProtect refuse a range that crosses an allocation boundary, so the
-    // range is split at every VirtualQuery region.
+    let start = start & !0xfff;
+    let end = (end + 0xfff) & !0xfff;
+    // Arm only: the title still CPU-initialises its render targets after
+    // mapping, so the pages stay live until the GPU takes them over
+    // (`mark_gpu_written`).
+    let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.ranges.contains_key(&start) {
+        return false;
+    }
+    guard.ranges.insert(
+        start,
+        Tracked {
+            start,
+            end,
+            protect,
+            host,
+            written: false,
+        },
+    );
+    true
+}
+
+/// Discard and guard the committed parts of `[start, end)`, split at every
+/// VirtualQuery region (the title maps its pool as many separate views).
+fn discard_subranges(start: usize, end: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+
     let mut tracked_any = false;
     let mut cursor = start & !0xfff;
     let end = (end + 0xfff) & !0xfff;
@@ -203,32 +225,14 @@ pub(crate) fn track(start: usize, end: usize, host: usize, protect: u32) -> bool
         let sub_end = end.min(region_end) & !0xfff;
         cursor = region_end;
         if mbi.State != 0x1000 || sub_start >= sub_end {
-            // Not committed: nothing to release here.
             continue;
         }
         let len = sub_end - sub_start;
-        {
-            let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
-            if guard.ranges.contains_key(&sub_start) {
-                continue;
-            }
-            // Track first: the discard makes the range fault, and the handler
-            // must find it or the title dies on the first touch.
-            guard.ranges.insert(
-                sub_start,
-                Tracked {
-                    start: sub_start,
-                    end: sub_end,
-                    protect,
-                    host,
-                    written: false,
-                },
-            );
-        }
         let discarded = unsafe { DiscardVirtualMemory(sub_start as *mut _, len) } == 0;
         let discard_error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let mut old = 0u32;
-        let protected = unsafe { VirtualProtect(sub_start as *const _, len, PAGE_NOACCESS, &mut old) } != 0;
+        let protected =
+            unsafe { VirtualProtect(sub_start as *const _, len, PAGE_NOACCESS, &mut old) } != 0;
         if !discarded || !protected {
             let error = if !discarded {
                 discard_error
@@ -236,7 +240,6 @@ pub(crate) fn track(start: usize, end: usize, host: usize, protect: u32) -> bool
                 std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
             };
             log_refusal(if !discarded { "Discard" } else { "Protect" }, error, sub_start);
-            untrack(sub_start, sub_end);
             continue;
         }
         DECOMMITS.fetch_add(1, Ordering::Relaxed);
@@ -312,15 +315,28 @@ pub(crate) fn untrack(start: usize, end: usize) {
 /// Mark the range holding `address` as GPU-written, so a later CPU fault is
 /// rebuilt from the readback rather than handed back empty.
 pub(crate) fn mark_gpu_written(address: usize) {
-    let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
-    let key = guard.ranges.range(..=address).next_back().map(|(k, _)| *k);
-    if let Some(k) = key
-        && let Some(tracked) = guard.ranges.get_mut(&k)
-        && address < tracked.end
-    {
-        tracked.written = true;
+    let range = {
+        let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
+        let key = guard.ranges.range(..=address).next_back().map(|(k, _)| *k);
+        match key {
+            Some(k) => guard.ranges.get_mut(&k).and_then(|tracked| {
+                if address >= tracked.end || tracked.written {
+                    return None;
+                }
+                tracked.written = true;
+                Some((tracked.start, tracked.end))
+            }),
+            None => None,
+        }
+    };
+    if let Some((start, end)) = range {
+        // The GPU is the producer now: release the CPU copy.
+        discard_subranges(start, end);
+        REDISCARDS.fetch_add(1, Ordering::Relaxed);
     }
 }
+
+pub(crate) static REDISCARDS: AtomicU64 = AtomicU64::new(0);
 
 fn install_handler() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
