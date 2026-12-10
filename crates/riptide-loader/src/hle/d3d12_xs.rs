@@ -8527,6 +8527,92 @@ fn view_target_allows(is_depth: bool, flags: u32) -> bool {
     }
 }
 
+fn null_views_on_setting(value: Option<&str>) -> bool {
+    value.is_some_and(|setting| setting.trim() == "1")
+}
+
+/// `RIPTIDE_RETIRE_NULL_VIEWS=1` (default off): when a retired host's CPU view
+/// cannot be rebuilt, null the view and release the host together, only at a
+/// release point the scheduler approved (every list that named the host has
+/// been submitted and its fence completed).
+fn retire_null_views_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        null_views_on_setting(std::env::var("RIPTIDE_RETIRE_NULL_VIEWS").ok().as_deref())
+    })
+}
+
+#[cfg(test)]
+mod retire_null_views_tests {
+    use super::null_views_on_setting;
+
+    #[test]
+    fn the_switch_is_off_unless_it_is_exactly_one() {
+        assert!(null_views_on_setting(Some("1")));
+        assert!(null_views_on_setting(Some(" 1 ")));
+        assert!(!null_views_on_setting(Some("0")));
+        assert!(!null_views_on_setting(Some("yes")));
+        assert!(!null_views_on_setting(None));
+    }
+}
+
+/// Zero every CPU view (RTV/DSV) that names `host`, record the handles as
+/// retired, and drop them from the maps. Only called after the release
+/// scheduler approved the release.
+fn null_host_views(host: usize) -> usize {
+    let mut handles: Vec<(u64, bool)> = {
+        let targets = rtv_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        targets
+            .iter()
+            .filter(|(_, mapped)| **mapped == host)
+            .map(|(handle, _)| (*handle, false))
+            .collect()
+    };
+    {
+        let depth = depth_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        handles.extend(
+            depth
+                .iter()
+                .filter(|(_, mapped)| **mapped == host)
+                .map(|(handle, _)| (*handle, true)),
+        );
+    }
+    let mut nulled = 0usize;
+    for (handle, depth) in handles {
+        let Some((host_handle, record)) = view_handle("Device.RetireView", handle) else {
+            continue;
+        };
+        let label = if depth {
+            "Device.CreateDepthStencilView"
+        } else {
+            "Device.CreateRenderTargetView"
+        };
+        write_null_view(label, record, host_handle, handle);
+        note_skipped_view(handle);
+        retired_views()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(handle);
+        if depth {
+            depth_resources()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&handle);
+        } else {
+            rtv_resources()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&handle);
+        }
+        nulled += 1;
+    }
+    nulled
+}
+
 /// Rebuild every CPU view (RTV/DSV) that names `host` on the newest backing at
 /// `address`. True when no view names it any more (or none ever did).
 fn redirect_views_naming(host: usize, address: u64) -> bool {
@@ -8554,15 +8640,29 @@ fn redirect_views_naming(host: usize, address: u64) -> bool {
     if handles.is_empty() {
         return true;
     }
+    let fail = |reason: &'static str| {
+        if !retire_null_views_enabled() {
+            return false;
+        }
+        let views = null_host_views(host);
+        static NULLED: AtomicU64 = AtomicU64::new(0);
+        let n = NULLED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_multiple_of(1024) {
+            eprintln!(
+                "D3D12-RESOURCE retire-view-nulled n={n} reason={reason} va={address:#x} views={views}"
+            );
+        }
+        true
+    };
     let Some(newest) = view_redirect_target(address) else {
-        return false;
+        return fail("no-target");
     };
     // SAFETY: the registry holds live wrappers.
     let (new_host, new_flags) = unsafe { ((*newest).host, (*newest).desc.flags) };
     // SAFETY: same wrapper.
     let new_format = host_resource_desc(unsafe { &(*newest).desc }).format;
     if new_host.is_null() {
-        return false;
+        return fail("no-host");
     }
     // The newest backing at the address may be another kind entirely (address
     // copy shares a VA): D3D12 refuses an RTV on a resource without
@@ -8576,7 +8676,7 @@ fn redirect_views_naming(host: usize, address: u64) -> bool {
             .get(&handle)
             .copied()
         else {
-            return false;
+            return fail("no-desc");
         };
         if !view_target_allows(depth, new_flags) || !view_format_allowed(view.words[0], new_format)
         {
@@ -8588,10 +8688,10 @@ fn redirect_views_naming(host: usize, address: u64) -> bool {
                     view.words[0]
                 );
             }
-            return false;
+            return fail("incompatible");
         }
         let Some((host_handle, record)) = view_handle("Device.RetireView", handle) else {
-            return false;
+            return fail("no-cell");
         };
         plans.push((handle, depth, view, host_handle, record));
     }
@@ -24748,6 +24848,19 @@ extern "system" fn list_targets(
                 return E_INVALIDARG as u32 as u64;
             };
             converted[index] = HostCpuDescriptorHandle { ptr: host_handle };
+            // A nulled, retired streaming view that is bound again: count it and
+            // keep binding the null view (a revive cannot happen mid-list).
+            if retired_views()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains(&title)
+            {
+                static BOUND: AtomicU64 = AtomicU64::new(0);
+                let n = BOUND.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_multiple_of(256) {
+                    eprintln!("D3D12-RETIRED-VIEW-BOUND n={n} handle={title:#x}");
+                }
+            }
             let mut resource = rtv_resources()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
