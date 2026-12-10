@@ -23782,10 +23782,11 @@ mod trace_gate_tests {
 /// The last 128 D3D12 calls, printed when the device is removed: the debug layer
 /// does not name every invalid call (the WARP removal at frame 494 had no new
 /// message id).
-static CALL_RING: OnceLock<Mutex<std::collections::VecDeque<(usize, &'static str, u64)>>> =
-    OnceLock::new();
+type CallRing = Mutex<std::collections::VecDeque<(usize, &'static str, u64)>>;
 
-fn call_ring() -> &'static Mutex<std::collections::VecDeque<(usize, &'static str, u64)>> {
+static CALL_RING: OnceLock<CallRing> = OnceLock::new();
+
+fn call_ring() -> &'static CallRing {
     CALL_RING.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
 }
 
