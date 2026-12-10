@@ -1411,6 +1411,11 @@ fn report_at(frame: u64, due: bool) {
     eprintln!(
         "LAZY-BACKING deferred={deferred} created={created} never_used_bytes={never_used} create_ms={create_ms}"
     );
+    let (reused, addr_retired, addr_bytes, redirects, in_list) =
+        crate::hle::d3d12_xs::address_copy_counters();
+    eprintln!(
+        "ADDRESS-COPY reused={reused} retired={addr_retired} retired_bytes={addr_bytes} newest_redirects={redirects} revived_in_list={in_list}"
+    );
     let (eligible, count) = crate::hle::d3d12_xs::gpu_only_counters();
     let (
         decommits,
