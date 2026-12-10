@@ -397,3 +397,14 @@ D3D12-RELEASE-VIOLATION, 20 retire-view-incompatible (held),
 D3D12-RETIRED-VIEW-BOUND 0. Saving 0.38-0.49 GB live, 0.39-0.54 GB VRAM,
 all from lazy backing; release still frees ~12 MB because the views are held.
 
+
+### RIPTIDE_RETIRE_NULL_VIEWS=1 on WARP (337b7f62)
+
+B, 1500, debug off: title crash at frame ~240 after 12 releases and 8
+retire-view-nulled groups. D3D12-RETIRED-VIEW-BOUND=9: the title does rebind
+nulled streaming RTVs, and binding the null view kills it. RELEASE-VIOLATION=0.
+The switch stays default off. Nulling a persistent view cannot be made safe by
+host-level last-use alone: the handle itself is rebound. The 4.69 GB class must
+be reclaimed by never creating the duplicate (address-keyed copy / takeover),
+not by releasing one of two copies.
+
