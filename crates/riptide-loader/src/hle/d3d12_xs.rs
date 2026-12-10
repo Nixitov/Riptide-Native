@@ -15599,6 +15599,9 @@ fn create_placed_view_impl(
             created.cast::<ResourceObject>()
         }
     };
+    // A placed view is the streaming texture's central resolution: refresh the
+    // idle clock and revive a retired backing before its host resource is used.
+    stamp_use(resource, frame_count());
     // A pooled placement starts part-way into its page. Its view words can
     // carry that offset only when the element size divides it; otherwise give
     // the wrapper a private backing before any host view names it.
