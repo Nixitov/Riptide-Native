@@ -43911,9 +43911,11 @@ const WARP_VENDOR_ID: u32 = 0x1414;
 /// uninitialized and the call writes through it, corrupting the heap (the WARP
 /// boot crash: no log line, the title's account insert faulted later).
 const DXGI_ADAPTER_GET_DESC_SLOT: usize = 8;
-/// IDXGIFactory4: EnumWarpAdapter(26), EnumAdapterByLuid(27) after Factory3's
-/// GetCreationFlags(25).
-const DXGI_FACTORY4_ENUM_WARP_ADAPTER_SLOT: usize = 26;
+/// IDXGIFactory4: EnumAdapterByLuid(26), EnumWarpAdapter(27) after Factory3's
+/// GetCreationFlags(25), as in the SDK's dxgi1_4.h. Slot 26 was called before:
+/// it takes a LUID first, so the adapter pointer went through a garbage
+/// argument and corrupted title memory (the WARP boot INSERT-FAULT).
+const DXGI_FACTORY4_ENUM_WARP_ADAPTER_SLOT: usize = 27;
 
 fn adapter_is_warp(vendor: u32) -> bool {
     vendor == WARP_VENDOR_ID
@@ -43940,11 +43942,14 @@ mod warp_adapter_tests {
         // which takes a third argument and corrupts the heap when called with
         // two (the WARP boot crash).
         assert_eq!(DXGI_ADAPTER_GET_DESC_SLOT, 8);
-        assert_eq!(DXGI_FACTORY4_ENUM_WARP_ADAPTER_SLOT, 26);
+        // IDXGIFactory4Vtbl in the SDK's dxgi1_4.h: GetCreationFlags 25,
+        // EnumAdapterByLuid 26, EnumWarpAdapter 27. Slot 26 takes a LUID first,
+        // so a call with (riid, ppv) writes the adapter through a garbage pointer.
+        assert_eq!(DXGI_FACTORY4_ENUM_WARP_ADAPTER_SLOT, 27);
     }
 }
 
-/// The adapter description and VendorId (`IDXGIAdapter::GetDesc`, slot 9).
+/// The adapter description and VendorId (`IDXGIAdapter::GetDesc`, slot 8).
 fn adapter_desc(adapter: *mut c_void) -> Option<(String, u32)> {
     if adapter.is_null() {
         return None;
