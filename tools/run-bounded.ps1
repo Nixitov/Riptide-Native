@@ -44,9 +44,10 @@ param(
     # RIPTIDE_NATIVE_PACK to name an existing pack file; the value is forwarded
     # to the runner.
     [switch]$RealDevice,
-    # Keep the breakpad minidump for offline analysis. Default: delete it after
-    # the run; the crash handler writes ~21.8 MB per fatal throw and uploads it.
-    [switch]$KeepDump
+    # Minidumps: by default the newest one is kept for offline analysis and older
+    # ones are removed (~21.8 MB each). -KeepDump keeps all; -DeleteDumps keeps none.
+    [switch]$KeepDump,
+    [switch]$DeleteDumps
 )
 
 $ErrorActionPreference = 'Stop'
@@ -492,8 +493,9 @@ try {
         Write-Output "mount cleanup failed: $($_.Exception.Message)"
     }
     # The crash handler writes a ~21.8 MB minidump per fatal throw into the T:
-    # cache and uploads it. Do not retain it by default; -KeepDump is for a
-    # deliberate offline analysis.
+    # cache. The newest one is kept by default, so a crash can be analysed
+    # afterwards; older dumps are removed. -KeepDump keeps all of them and
+    # -DeleteDumps removes all of them (the old behaviour).
     $tempDir = Join-Path $cacheFull 'temp'
     $dumps = @(Get-ChildItem -LiteralPath $tempDir -Filter *.dmp -File -ErrorAction SilentlyContinue)
     $crashLogs = @(Get-ChildItem -LiteralPath $tempDir -Filter *.crash.log -File -ErrorAction SilentlyContinue)
@@ -503,6 +505,13 @@ try {
     }
     if ($KeepDump) {
         Write-Output "DUMPS kept=$($dumps.Count) bytes=$dumpBytes dir=$tempDir"
+    } elseif (-not $DeleteDumps) {
+        $newest = $dumps | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $older = @($dumps | Where-Object { $_.FullName -ne $newest.FullName })
+        foreach ($file in $older) {
+            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+        }
+        Write-Output "DUMPS kept_newest=$(if ($newest) { $newest.Name } else { 'none' }) removed_older=$($older.Count) bytes=$dumpBytes crash_logs=$($crashLogs.Count) dir=$tempDir"
     } else {
         foreach ($file in @($dumps) + @($crashLogs)) {
             Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
