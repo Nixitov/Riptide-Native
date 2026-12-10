@@ -212,3 +212,21 @@ both crashed during boot in the title's own account/erase machinery
 `D3D12-DEVICE` was reached, so there is no adapter line and no frame. The same
 failure occurred earlier with the instrument boot path, so it is a boot-path
 problem, not WARP. No WARP pair data and no real-GPU run.
+
+### Discriminating runs (2026-12-10, later)
+
+- HEAD default path, debug off, STOP 100, `-RealDevice`: boots to frame 100
+  twice; also boots with `RIPTIDE_D3D12_WARP=0` and with a `warp-*` cache name.
+- `RIPTIDE_D3D12_WARP=1`: crashes 4/4 during the title's account insert, before
+  any D3D12 call (`BEHAVIOR calls=0`), with no `D3D12-DEVICE` or `adapter_desc`
+  line: no WARP code has executed, so the correlation is not causal.
+- Found and fixed while checking the path (`bedc5041`): `IDXGIAdapter::GetDesc`
+  is slot 8, not 9. Slot 9 is `CheckInterfaceSupport`, which takes a third
+  argument; calling it with two writes through an uninitialized register and
+  corrupts the heap. Named slot constants plus a red test now pin 8 and 26.
+  852 tests.
+- The boot crash persists with WARP=1 after that fix. It is in the loader's
+  account-insert hook, not in the device path; next step is to instrument that
+  hook, not to guess at WARP.
+
+No run with ADDRESS_COPY or retirement on the real GPU.
