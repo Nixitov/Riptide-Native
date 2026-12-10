@@ -588,3 +588,25 @@ ot the WARP-SKIP commit, and cherry-picking e2b063c conflicts in the same
 PSO/lookup code. The helper's two commits need to land on the bench branch
 (or vice versa) before the pair; no hand resolution was attempted.
 
+
+### Descriptor slice-2 pair on the WARP bench
+
+Both runs at 4de4255a, pack-warp-2, VICTORY_VIEW_HEAP_LIMIT=802815, WARP,
+STOP 600, debug off.
+
+| run | frames | end | misses |
+|---|---|---|---|
+| control | 600 | STOP-AT-FRAME | 62,857 |
+| records | 600 | STOP-AT-FRAME | 62,857 |
+
+The records run logs the counter line ten times (once per 60 frames), every
+field zero: DESC-RECORD resolves=0 cache_hits=0 rebuilds=0 stale=0 window=0
+ns=0; there is no D3D12-RECORD refused line and the env reached the process
+(RIPTIDE_DESC_RECORDS=1, RIPTIDE_DESC_WINDOW=0). So slice 2 is present but
+inactive on this path: nothing increments those counters during the 600
+frames. The GBV pair was not run because it would only re-measure the bench.
+
+The pair cannot accept slice 2 until the record resolution is actually reached
+by the bind/mirror path at these settings; that wiring (or the counter site) is
+the next thing to find in the helper's slice-2 commit.
+
