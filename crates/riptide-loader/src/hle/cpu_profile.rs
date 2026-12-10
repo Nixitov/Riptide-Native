@@ -1407,6 +1407,10 @@ fn report_at(frame: u64, due: bool) {
     eprintln!("{}", render(frame, window));
     let (retired, bytes, revived, pending) = crate::hle::d3d12_xs::host_backing_counters();
     eprintln!("HOST-BACKING retired={retired} bytes={bytes} revived={revived} pending={pending}");
+    let (deferred, created, never_used, create_ms) = crate::hle::d3d12_xs::lazy_backing_counters();
+    eprintln!(
+        "LAZY-BACKING deferred={deferred} created={created} never_used_bytes={never_used} create_ms={create_ms}"
+    );
     let (eligible, count) = crate::hle::d3d12_xs::gpu_only_counters();
     let (
         decommits,

@@ -33126,6 +33126,25 @@ struct ResourceObject {
 const _: () = assert!(std::mem::offset_of!(ResourceObject, desc) == 0x10);
 const _: () = assert!(std::mem::offset_of!(ResourceObject, host) == 0x48);
 
+/// `RIPTIDE_LAZY_BACKING=1`: a title placement creates the wrapper only; the
+/// first stamp (view, bind, map, copy endpoint) creates the host backing.
+const RESOURCE_BITS_DEFERRED: u32 = 0x1;
+/// The backing was retired by the overlap sweep and is recreated on reference.
+const RESOURCE_BITS_RETIRED: u32 = 0x2;
+
+fn resource_bits(resource: *mut ResourceObject) -> u32 {
+    if resource.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller passes a live registered wrapper.
+    unsafe { (*resource).bits }
+}
+
+fn lazy_backing_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RIPTIDE_LAZY_BACKING").is_some_and(|value| value == "1"))
+}
+
 /// Resources by the title address the title keys them with. A placed view
 /// (device slot 70/71) names a description and a title address, not a resource
 /// object, so this is how the view finds the host resource already created for
@@ -34648,6 +34667,47 @@ struct RetiredBacking {
     desc: ResourceDesc,
 }
 
+/// A placement whose host backing has not been created yet (`RIPTIDE_LAZY_BACKING=1`).
+/// It keeps the exact description, layout and clear value the placement asked
+/// for, so the first use creates the same resource the eager path would.
+#[derive(Clone, Copy)]
+struct DeferredBacking {
+    address: u64,
+    desc: ResourceDesc,
+    /// The placement's initial layout (passed to `legacy_state`).
+    layout: u32,
+    /// The placement's optimized clear value, if any (format + four words).
+    clear: Option<[u32; 5]>,
+    /// The host allocation size the description asks for (never-used gauge).
+    bytes: u64,
+    /// The class label the placement logged (diagnostics).
+    class: &'static str,
+}
+
+/// Where a deferred backing's first bytes come from once it exists. The create
+/// itself copies nothing; this names the existing path that fills it next.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum LazyFill {
+    /// `upload_bound_table_srv` copies the title range at the first SRV bind
+    /// (d3d12_xs.rs ~11840).
+    BufferFirstBind,
+    /// A sampled/unmapped texture is filled by the title's own
+    /// `CopyTextureRegionX` dst, or alias-read from the title pages.
+    TitleCopy,
+    /// RT/DS/UAV: first use is the bind/clear/draw and the GPU writes it.
+    GpuWrite,
+}
+
+fn lazy_initial_fill(desc: &ResourceDesc) -> LazyFill {
+    if is_target(desc) {
+        LazyFill::GpuWrite
+    } else if desc.dimension == 1 {
+        LazyFill::BufferFirstBind
+    } else {
+        LazyFill::TitleCopy
+    }
+}
+
 #[derive(Default)]
 struct RetirementState {
     /// `ResourceObject` pointer -> (last frame that named it, completed submits
@@ -34655,6 +34715,8 @@ struct RetirementState {
     last_use: HashMap<usize, (u64, u64)>,
     /// Retired wrappers whose backing is gone, waiting for a later reference.
     retired: HashMap<usize, RetiredBacking>,
+    /// Deferred placements whose backing was never created.
+    deferred: HashMap<usize, DeferredBacking>,
 }
 
 impl RetirementState {
@@ -34679,12 +34741,70 @@ impl RetirementState {
     fn pending(&self) -> u64 {
         self.retired.len() as u64
     }
+
+    fn defer(&mut self, key: usize, backing: DeferredBacking) {
+        self.deferred.insert(key, backing);
+    }
+
+    #[cfg(test)]
+    fn is_deferred(&self, key: usize) -> bool {
+        self.deferred.contains_key(&key)
+    }
+
+    fn take_deferred(&mut self, key: usize) -> Option<DeferredBacking> {
+        self.deferred.remove(&key)
+    }
+
+    #[cfg(test)]
+    fn deferred_count(&self) -> u64 {
+        self.deferred.len() as u64
+    }
+
+    fn deferred_bytes(&self) -> u64 {
+        self.deferred.values().map(|deferred| deferred.bytes).sum()
+    }
+}
+
+/// Take one deferred record and try to create it. The record goes back on
+/// failure so a later reference retries; only a success counts and consumes it.
+/// Mirrors the production take/create/reinsert order without a held lock.
+#[cfg(test)]
+fn take_deferred_for_creation<F>(state: &mut RetirementState, key: usize, create: F) -> bool
+where
+    F: FnOnce(&DeferredBacking) -> bool,
+{
+    let Some(deferred) = state.take_deferred(key) else {
+        return false;
+    };
+    if create(&deferred) {
+        true
+    } else {
+        state.defer(key, deferred);
+        false
+    }
 }
 
 static RETIREMENT: OnceLock<Mutex<RetirementState>> = OnceLock::new();
 static HOST_BACKING_RETIRED: AtomicU64 = AtomicU64::new(0);
 static HOST_BACKING_RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
 static HOST_BACKING_REVIVED: AtomicU64 = AtomicU64::new(0);
+static LAZY_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static LAZY_CREATED: AtomicU64 = AtomicU64::new(0);
+static LAZY_CREATE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// `(deferred, created, never_used_bytes, create_ms)` for the per-second line.
+pub(crate) fn lazy_backing_counters() -> (u64, u64, u64, u64) {
+    let never_used = retirement()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .deferred_bytes();
+    (
+        LAZY_DEFERRED.load(Ordering::Relaxed),
+        LAZY_CREATED.load(Ordering::Relaxed),
+        never_used,
+        LAZY_CREATE_NS.load(Ordering::Relaxed) / 1_000_000,
+    )
+}
 
 fn retirement() -> &'static Mutex<RetirementState> {
     RETIREMENT.get_or_init(|| Mutex::new(RetirementState::default()))
@@ -34749,7 +34869,8 @@ fn resource_range_bytes(object: &ResourceObject) -> u64 {
 }
 
 /// Record that `resource` was named in `frame` at the current completed-submit
-/// count. A retired wrapper is recreated here, before the caller reads its host.
+/// count. A retired wrapper is recreated here; a deferred placement creates its
+/// backing here, once. Both happen before the caller reads its host resource.
 fn stamp_use(resource: *mut ResourceObject, frame: u64) {
     if resource.is_null() {
         return;
@@ -34763,8 +34884,11 @@ fn stamp_use(resource: *mut ResourceObject, frame: u64) {
         state.stamp(key, frame, submits);
         state.is_retired(key)
     };
-    if retired {
+    let bits = resource_bits(resource);
+    if retired || bits & RESOURCE_BITS_RETIRED != 0 {
         revive_backing(resource);
+    } else if bits & RESOURCE_BITS_DEFERRED != 0 {
+        create_deferred_backing(resource);
     }
 }
 
@@ -34836,6 +34960,7 @@ fn revive_backing(resource: *mut ResourceObject) -> bool {
         (*resource).host = host;
         (*resource).gpu_address = gpu;
         (*resource).host_bytes = bytes;
+        (*resource).bits &= !RESOURCE_BITS_RETIRED;
     }
     crate::hle::cpu_profile::note_host_resource_created(bytes);
     // A target view created before retirement still names the old host
@@ -34859,6 +34984,95 @@ fn revive_backing(resource: *mut ResourceObject) -> bool {
             crate::boot::describe(crate::thunks::caller())
         );
     }
+    true
+}
+
+/// Create a deferred placement's backing now, from the exact description,
+/// layout and clear value the placement stored. Content is not copied here:
+/// the paths that first need it fill it themselves (`upload_bound_table_srv`
+/// on the first SRV bind, a title `CopyTextureRegion` dst, GPU writes), reading
+/// the title pages as they are at that moment.
+fn create_deferred_backing(resource: *mut ResourceObject) -> bool {
+    if resource.is_null() {
+        return false;
+    }
+    let key = resource as usize;
+    // SAFETY: a live registered wrapper.
+    let (device, page_key) = unsafe { ((*resource).device, (*resource).page_key) };
+    if page_key != 0 || device.is_null() {
+        return false;
+    }
+    let deferred = {
+        let mut state = retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.take_deferred(key)
+    };
+    let Some(deferred) = deferred else {
+        return false;
+    };
+    let started = Instant::now();
+    // SAFETY: the device lives with its resources.
+    let device_ref = unsafe { &*device };
+    let clear = deferred
+        .clear
+        .as_ref()
+        .map_or(std::ptr::null(), |words| words.as_ptr().cast::<c_void>());
+    let Some((host, gpu, bytes, _alignment, _heap)) =
+        create_host_backing(device_ref, &deferred.desc, deferred.layout, clear)
+    else {
+        // Keep the record so a later reference retries. The desc is logged in
+        // full: a failure here is a placement the eager path would have made.
+        eprintln!(
+            "D3D12-LAZY create-failed va={:#x} desc={:?} layout={:#x} clear={:?} class={}",
+            deferred.address, deferred.desc, deferred.layout, deferred.clear, deferred.class
+        );
+        retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .defer(key, deferred);
+        return false;
+    };
+    // SAFETY: no other borrow of this wrapper is live at this point.
+    unsafe {
+        (*resource).host = host;
+        (*resource).gpu_address = gpu;
+        (*resource).host_bytes = bytes;
+        (*resource).bits &= !RESOURCE_BITS_DEFERRED;
+    }
+    crate::hle::cpu_profile::note_host_resource_created(bytes);
+    RESOURCE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    RESOURCES_GPU_LOCAL.fetch_add(1, Ordering::Relaxed);
+    // The page-release policy the eager placement armed.
+    let page = crate::hle::xmem::query_page(deferred.address);
+    if gpu_only_eligible(&deferred.desc, &page) {
+        note_gpu_only_eligible(bytes);
+        crate::hle::gpu_only::note_pending(
+            deferred.address as usize,
+            (deferred.address as usize).saturating_add(bytes as usize),
+            host as usize,
+        );
+        crate::hle::gpu_only::track(
+            deferred.address as usize,
+            (deferred.address as usize).saturating_add(bytes as usize),
+            host as usize,
+            PAGE_READWRITE,
+        );
+    }
+    if let Some(twin) = create_depth_twin(device, &deferred.desc) {
+        register_depth_twin(resource, twin);
+    }
+    let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    LAZY_CREATE_NS.fetch_add(elapsed, Ordering::Relaxed);
+    let n = LAZY_CREATED.fetch_add(1, Ordering::Relaxed) + 1;
+    eprintln!(
+        "D3D12-LAZY created n={n} va={:#x} host={host:p} gpu={gpu:#x} size={bytes} class={} fill={:?} create_us={} from={}",
+        deferred.address,
+        deferred.class,
+        lazy_initial_fill(&deferred.desc),
+        elapsed / 1_000,
+        crate::boot::describe(crate::thunks::caller())
+    );
     true
 }
 
@@ -34890,7 +35104,10 @@ fn retire_title_backing(resource: *mut ResourceObject) -> bool {
     null_cells_naming(host as usize);
     // SAFETY: clear the host pointer so nothing can release it twice; the
     // wrapper stays registered and is marked retired for revival.
-    unsafe { (*resource).host = std::ptr::null_mut() };
+    unsafe {
+        (*resource).host = std::ptr::null_mut();
+        (*resource).bits |= RESOURCE_BITS_RETIRED;
+    }
     retirement()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -35127,6 +35344,114 @@ mod retirement_tests {
         assert!(state.take_retired(7).is_some());
         assert!(!state.is_retired(7));
         assert_eq!(state.pending(), 0);
+    }
+}
+
+#[cfg(test)]
+mod lazy_backing_tests {
+    use super::*;
+
+    fn deferred(desc: ResourceDesc, bytes: u64) -> DeferredBacking {
+        DeferredBacking {
+            address: 0x000b_4380_0000,
+            desc,
+            layout: 3,
+            clear: Some([10, 0, 0, 0, 0]),
+            bytes,
+            class: "test",
+        }
+    }
+
+    fn buffer() -> ResourceDesc {
+        ResourceDesc {
+            dimension: 1,
+            width: 0x1000,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            ..ResourceDesc::default()
+        }
+    }
+
+    fn texture() -> ResourceDesc {
+        ResourceDesc {
+            dimension: 4,
+            width: 256,
+            height: 256,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 98,
+            sample_count: 1,
+            ..ResourceDesc::default()
+        }
+    }
+
+    fn target() -> ResourceDesc {
+        ResourceDesc {
+            flags: 0x1,
+            ..texture()
+        }
+    }
+
+    #[test]
+    fn a_deferred_placement_has_no_backing_and_keeps_its_placement_description() {
+        let desc = texture();
+        let mut state = RetirementState::default();
+        state.defer(7, deferred(desc, 0x20_0000));
+        assert!(state.is_deferred(7));
+        let record = state.take_deferred(7).expect("a deferred placement");
+        assert_eq!(record.desc, desc);
+        assert_eq!(record.layout, 3);
+        assert_eq!(record.clear, Some([10, 0, 0, 0, 0]));
+        assert_eq!(record.bytes, 0x20_0000);
+        assert!(!state.is_deferred(7));
+    }
+
+    #[test]
+    fn a_deferred_object_is_created_once_at_its_first_use() {
+        let mut state = RetirementState::default();
+        state.defer(9, deferred(buffer(), 0x1000));
+        let mut creates = 0u32;
+        assert!(take_deferred_for_creation(&mut state, 9, |_| {
+            creates += 1;
+            true
+        }));
+        assert_eq!(creates, 1);
+        // A second stamp finds no record and must not create again.
+        assert!(!take_deferred_for_creation(&mut state, 9, |_| {
+            creates += 1;
+            true
+        }));
+        assert_eq!(creates, 1);
+    }
+
+    #[test]
+    fn a_failed_creation_keeps_the_record_for_the_next_use() {
+        let mut state = RetirementState::default();
+        state.defer(11, deferred(texture(), 0x4000));
+        assert!(!take_deferred_for_creation(&mut state, 11, |_| false));
+        assert!(state.is_deferred(11));
+        assert_eq!(state.deferred_bytes(), 0x4000);
+    }
+
+    #[test]
+    fn a_never_used_deferred_object_counts_its_placement_bytes() {
+        let mut state = RetirementState::default();
+        state.defer(1, deferred(buffer(), 0x100));
+        state.defer(2, deferred(texture(), 0x200));
+        assert_eq!(state.deferred_count(), 2);
+        assert_eq!(state.deferred_bytes(), 0x300);
+        assert!(state.take_deferred(1).is_some());
+        assert_eq!(state.deferred_bytes(), 0x200);
+    }
+
+    #[test]
+    fn the_initial_fill_is_named_for_each_placement_class() {
+        assert_eq!(lazy_initial_fill(&buffer()), LazyFill::BufferFirstBind);
+        assert_eq!(lazy_initial_fill(&texture()), LazyFill::TitleCopy);
+        assert_eq!(lazy_initial_fill(&target()), LazyFill::GpuWrite);
     }
 }
 
@@ -35380,6 +35705,7 @@ fn page_backing_acquire(
     };
     crate::hle::cpu_profile::note_host_resource_created(bytes);
     RESOURCE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    RESOURCES_GPU_LOCAL.fetch_add(1, Ordering::Relaxed);
     let mut table = page_pool_table()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -35808,18 +36134,19 @@ fn existing_placement(
             continue;
         }
         // SAFETY: the registry only holds live resource objects.
-        let (placed, owner, have, host) = unsafe {
+        let (placed, owner, have, host, bits) = unsafe {
             (
                 (*pointer).title_address,
                 (*pointer).device,
                 (*pointer).desc,
                 (*pointer).host,
+                (*pointer).bits,
             )
         };
         // A retired wrapper has no backing: a new placement must not reuse it.
-        if !host.is_null()
-            && std::ptr::eq(owner, device)
-            && reusable_existing(placed, address, want, &have)
+        // A deferred one has none yet but is a valid placement to share.
+        let usable = !host.is_null() || bits & RESOURCE_BITS_DEFERRED != 0;
+        if usable && std::ptr::eq(owner, device) && reusable_existing(placed, address, want, &have)
         {
             return Some(pointer);
         }
@@ -38014,7 +38341,13 @@ fn finish_resource(
     loader_owned: bool,
     page_key: u64,
 ) -> i32 {
-    let twin = create_depth_twin(this, &requested);
+    // A deferred placement has no host resource yet; its depth twins are made
+    // at lazy creation, when the parent's bytes can first be written.
+    let twin = if host_resource.is_null() {
+        None
+    } else {
+        create_depth_twin(this, &requested)
+    };
     let resource = Box::new(ResourceObject {
         vtable: resource_vtable().0.as_ptr(),
         bits: 0,
@@ -38080,6 +38413,22 @@ fn host_clear_for(
         );
     });
     std::ptr::null()
+}
+
+/// The host allocation size for a description without creating anything, for a
+/// deferred placement's never-used gauge and its watch length.
+fn allocation_info(device: &DeviceObject, requested: &ResourceDesc) -> Option<(u64, u64)> {
+    if device.host.is_null() {
+        return None;
+    }
+    let host_desc = host_resource_desc(requested);
+    let allocation = unsafe {
+        host_method::<HostAllocationInfo>(device.host, pc::device::GET_RESOURCE_ALLOCATION_INFO)
+    };
+    let mut info = ResourceAllocationInfo::default();
+    // SAFETY: a host device, one description and our out struct.
+    unsafe { allocation(device.host, &mut info, 0, 1, &host_desc) };
+    (info.size != 0 && info.size != u64::MAX).then_some((info.size, info.alignment))
 }
 
 /// A real GPU-local committed resource for the write-heavy class. The title VA
@@ -38153,6 +38502,75 @@ fn create_gpu_local_resource(
             }
             Err(reason) => log_page_pool_fallback(reason, address, requested),
         }
+    }
+    // RIPTIDE_LAZY_BACKING: create no host memory at placement. The wrapper
+    // starts with a null host (`Deferred`); the first stamp creates the backing
+    // from this exact description, layout and clear value.
+    if lazy_backing_enabled() {
+        let Some((info_size, info_alignment)) = allocation_info(device, requested) else {
+            return refuse_backing(address, requested, "host refused the resource backing");
+        };
+        let watch_len = if requested.dimension == 1 && requested.width != 0 {
+            requested.width
+        } else {
+            info_size
+        };
+        let page = crate::hle::xmem::query_page(address);
+        eprintln!("D3D12-RESOURCE watch page va={address:#x} state={page:?}");
+        let watched =
+            resource_watch_requested(std::env::var("RIPTIDE_RESOURCE_WATCH").ok().as_deref())
+                && crate::hle::resource_watch::watch_or_pend(address, watch_len);
+        if !watched {
+            eprintln!(
+                "RESOURCE-WATCH pending va={address:#x} bytes={watch_len} (pages are not committed yet; armed on XMemMapPhysicalPages)"
+            );
+        }
+        let rc = finish_resource(
+            this,
+            address,
+            *requested,
+            std::ptr::null_mut(),
+            0,
+            0,
+            out,
+            loader_owned,
+            0,
+        );
+        if rc == S_OK {
+            // SAFETY: `finish_resource` wrote the wrapper to `out`.
+            let pointer = unsafe { *out as *mut ResourceObject };
+            // SAFETY: the wrapper was just created and is exclusively ours.
+            unsafe { (*pointer).bits |= RESOURCE_BITS_DEFERRED };
+            let clear = if clear.is_null() {
+                None
+            } else {
+                // SAFETY: the title passes a D3D12_CLEAR_VALUE (format + four words).
+                Some(unsafe { std::ptr::read_unaligned(clear.cast::<[u32; 5]>()) })
+            };
+            retirement()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .defer(
+                    pointer as usize,
+                    DeferredBacking {
+                        address,
+                        desc: *requested,
+                        layout,
+                        clear,
+                        bytes: info_size,
+                        class: class_label,
+                    },
+                );
+            let n = LAZY_DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
+            eprintln!(
+                "D3D12-LAZY deferred n={n} va={address:#x} class={class_label} size={info_size} align={info_alignment:#x} dim={} width={} flags={:#x} from={}",
+                requested.dimension,
+                requested.width,
+                requested.flags,
+                describe_caller()
+            );
+        }
+        return rc;
     }
     let Some((host_resource, gpu_address, info_size, info_alignment, heap_type)) =
         create_host_backing(device, requested, layout, clear)
