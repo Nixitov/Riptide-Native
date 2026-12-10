@@ -16536,6 +16536,25 @@ fn host_placement(
     }
 }
 
+/// The placement decision with the free-RAM gate. System-memory copies are
+/// only worth their RAM when the machine has room for them: a read-only
+/// resource stays in local video memory while free physical RAM sits below
+/// `ram_floor` (0 disables the gate), even when VRAM is short.
+fn host_placement_ram(
+    host_flags: u32,
+    usage: u64,
+    budget: u64,
+    request: u64,
+    overflow_margin: u64,
+    free_ram: u64,
+    ram_floor: u64,
+) -> HostPlacement {
+    if ram_floor != 0 && free_ram < ram_floor {
+        return HostPlacement::Default;
+    }
+    host_placement(host_flags, usage, budget, request, overflow_margin)
+}
+
 /// What a create site does with a host create result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreateRetry {
@@ -16558,8 +16577,8 @@ fn create_retry(placement: HostPlacement, hr: i32) -> CreateRetry {
 #[cfg(test)]
 mod vram_guard_tests {
     use super::{
-        CreateRetry, HostPlacement, create_retry, host_placement, l0_shape_supported,
-        system_l0_heap, vram_allows,
+        CreateRetry, HostPlacement, create_retry, host_placement, host_placement_ram,
+        l0_shape_supported, system_l0_heap, vram_allows,
     };
 
     const GB: u64 = 1024 * 1024 * 1024;
@@ -16738,6 +16757,56 @@ mod vram_guard_tests {
     fn a_zero_overflow_margin_disables_system_memory_placement() {
         assert_eq!(
             host_placement(0, 11 * GB, 12 * GB, 1024 * 1024, 0),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn a_read_only_resource_stays_local_when_free_ram_is_below_the_floor() {
+        // VRAM is short, but the machine has only 2 GiB of free physical RAM:
+        // a system-memory copy would trade a VRAM problem for a worse one.
+        assert_eq!(
+            host_placement_ram(
+                0,
+                10 * GB,
+                12 * GB,
+                11 * 1024 * 1024,
+                OVERFLOW,
+                2 * GB,
+                6 * GB
+            ),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn a_read_only_resource_moves_to_system_memory_when_ram_has_room() {
+        assert_eq!(
+            host_placement_ram(
+                0,
+                10 * GB,
+                12 * GB,
+                11 * 1024 * 1024,
+                OVERFLOW,
+                20 * GB,
+                6 * GB
+            ),
+            HostPlacement::SystemL0
+        );
+    }
+
+    #[test]
+    fn a_zero_ram_floor_disables_the_gate() {
+        assert_eq!(
+            host_placement_ram(0, 10 * GB, 12 * GB, 11 * 1024 * 1024, OVERFLOW, 1 * GB, 0),
+            HostPlacement::SystemL0
+        );
+    }
+
+    #[test]
+    fn the_ram_gate_never_moves_a_writable_resource() {
+        assert_eq!(
+            host_placement_ram(0x4, 11 * GB, 12 * GB, 1024 * 1024, OVERFLOW, 1 * GB, 6 * GB),
             HostPlacement::Default
         );
     }
@@ -16968,6 +17037,29 @@ fn system_l0_heap() -> HeapProperties {
     }
 }
 
+/// The free physical memory the L0 fallback keeps in reserve. `RIPTIDE_L0_RAM_FLOOR_MB`
+/// (default 6144, `0` disables the gate): below it a read-only resource stays
+/// in video memory rather than moving its bytes to a machine that has no room.
+fn l0_ram_floor_bytes() -> u64 {
+    std::env::var("RIPTIDE_L0_RAM_FLOOR_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(6144)
+        .saturating_mul(1024 * 1024)
+}
+
+/// Free physical memory right now, in bytes (0 when the query fails).
+fn free_physical_bytes() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a zeroed status with its length set.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return 0;
+    }
+    status.ullAvailPhys
+}
+
 /// The placement decision against the last measured local usage and budget.
 /// A missing measurement is taken first, so the first large resource of a
 /// stream is not placed blind. A shape the custom heap refuses is local.
@@ -16985,12 +17077,14 @@ fn placement_for(request: u64, host_desc: &ResourceDesc) -> HostPlacement {
     {
         note_vram(usage, budget);
     }
-    host_placement(
+    host_placement_ram(
         host_flags,
         VRAM_USAGE.load(Ordering::Relaxed),
         VRAM_BUDGET.load(Ordering::Relaxed),
         request,
         overflow,
+        free_physical_bytes(),
+        l0_ram_floor_bytes(),
     )
 }
 
