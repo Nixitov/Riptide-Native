@@ -61,7 +61,7 @@ mod windows_impl {
     /// A software breakpoint names the thread and the arguments that register
     /// or run the trace guard handler; the registration hook is the loader's
     /// XMem bridge.
-    const HOOK_RVAS: [usize; 113] = [
+    const HOOK_RVAS: [usize; 114] = [
         0x5c8f990, 0x56a2a60, 0x31d50, 0x1335a20, 0x550e343, 0x1856d0, 0x185761, 0x185789,
         0x1857c9, 0x1857d5, 0x18587c, 0x1856f4, 0x185712, 0x18573b, 0x186170, 0x184eb0, 0x185738,
         0x515af30, 0x538d410, 0x538d330, 0x182bd9, 0x538d477, 0x23cf0d0, 0x23caa20, 0x661f0,
@@ -75,9 +75,9 @@ mod windows_impl {
         0x27ee268, 0x2206480, 0x2208bf0, 0x1c99540, 0x2692c0, 0xe78ecb, 0xe78c00, 0xe78e7c,
         0xe78eba, 0xe78d37, 0xe78f11, 0xe78f0c, 0xe78ee7, 0xe7971e, 0xe79900, 0xe799a5, 0x1df3de0,
         0x512a4b2, 0x1df3e50, 0x1df3e3d, 0x1b13422, 0xe795c9, 0xe79750, 0xe79764, 0xe79988,
-        0x583e719, 0x583e72d, 0x1b134cd, 0x5bdd5b5, 0x5bdd5b9, 0x5bdd666, 0x27ee380,
+        0x583e719, 0x583e72d, 0x1b134cd, 0x5bdd5b5, 0x5bdd5b9, 0x5bdd666, 0x27ee380, 0x1E6_C110,
     ];
-    const HOOK_NAMES: [&str; 113] = [
+    const HOOK_NAMES: [&str; 114] = [
         "filter-register",
         "filter",
         "phase-guard",
@@ -191,8 +191,10 @@ mod windows_impl {
         "tag-ret",
         "tag-table",
         "row-updater",
+        "pager-init",
     ];
-    static HOOK_ADDRESS: [AtomicUsize; 113] = [
+    static HOOK_ADDRESS: [AtomicUsize; 114] = [
+        AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
@@ -307,7 +309,8 @@ mod windows_impl {
         AtomicUsize::new(0),
         AtomicUsize::new(0),
     ];
-    static HOOK_ORIGINAL: [AtomicUsize; 113] = [
+    static HOOK_ORIGINAL: [AtomicUsize; 114] = [
+        AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
@@ -730,7 +733,7 @@ mod windows_impl {
                 // asked for.
                 continue;
             }
-            if (index >= 37 && !(47..=112).contains(&index)) && !ui_hook {
+            if (index >= 37 && !(47..=113).contains(&index)) && !ui_hook {
                 continue;
             }
             let address = base + rva;
@@ -3194,6 +3197,12 @@ mod windows_impl {
             }
             if let Some(index) = hook_at(rip) {
                 let hits = HOOK_HITS.fetch_add(1, Ordering::Relaxed);
+                if index == 113 {
+                    let base = riptide_loader::boot::main_base().unwrap_or(0);
+                    // The pool and category budgets are set just before the
+                    // pager init call; lower them before the first hand-out.
+                    riptide_loader::hle::stream_budget::apply(base, 0, 0);
+                }
                 if index == 3 {
                     // The faulting function's object is rcx at entry (rsi=rcx).
                     // Point data breakpoint 0 at it (8-byte write watch), so

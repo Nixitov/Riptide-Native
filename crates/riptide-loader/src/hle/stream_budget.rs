@@ -53,6 +53,106 @@ pub fn scale_category(category: u64, asked: u64, own: u64) -> u64 {
     ((u128::from(category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
 }
 
+/// The build the RVAs belong to: PE timestamp and SizeOfImage.
+pub const PE_TIMESTAMP: u32 = 0x6af7_83d4;
+pub const PE_IMAGE_SIZE: u32 = 0x0b06_d000;
+
+/// The `(timestamp, SizeOfImage)` a PE image header names, or `None`.
+pub fn build_identity(image: &[u8]) -> Option<(u32, u32)> {
+    let at = |offset: usize| -> Option<u32> {
+        let bytes = image.get(offset..offset + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let pe = at(0x3c)? as usize;
+    if image.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    Some((at(pe + 8)?, at(pe + 24 + 56)?))
+}
+
+/// The pool bytes, source and scaled categories a run should write, or `None`
+/// when the title's own budget stays. Pure, so the rule is testable off-game.
+pub fn plan(
+    own: u64,
+    categories: &[u64],
+    env_mb: Option<u64>,
+    physical: u64,
+    process: u64,
+) -> Option<(u64, &'static str, Vec<u64>)> {
+    let (asked, source) = target_bytes(env_mb, physical, process, own)?;
+    let scaled = categories
+        .iter()
+        .map(|&category| scale_category(category, asked, own))
+        .collect();
+    Some((asked, source, scaled))
+}
+
+/// Lower the title's pool and category budgets in its mapped image. Called at
+/// the pager init entry, after the title has set them and before any hand-out.
+pub fn apply(base: usize, physical: u64, process: u64) {
+    if base == 0 {
+        eprintln!("STREAM-BUDGET off reason=build");
+        return;
+    }
+    // SAFETY: `base` is the mapped title image; the header fields are read
+    // with the same bounds a PE loader uses.
+    let header = unsafe { std::slice::from_raw_parts(base as *const u8, 0x200) };
+    if build_identity(header) != Some((PE_TIMESTAMP, PE_IMAGE_SIZE)) {
+        eprintln!("STREAM-BUDGET off reason=build");
+        return;
+    }
+    // SAFETY: the entry bytes are in the mapped image.
+    let entry = unsafe { std::slice::from_raw_parts((base + PAGER_INIT_RVA) as *const u8, 8) };
+    if entry != PAGER_INIT_ENTRY {
+        eprintln!("STREAM-BUDGET off reason=entry");
+        return;
+    }
+    // SAFETY: the pool budget is an eight-byte global in the image.
+    let pool = (base + POOL_BUDGET_RVA) as *mut u64;
+    let own = unsafe { pool.read_volatile() };
+    let categories_ptr = (base + CATEGORY_BUDGETS_RVA) as *mut u64;
+    let mut before = [0u64; CATEGORY_COUNT];
+    // SAFETY: ten eight-byte globals in the image.
+    unsafe {
+        for (index, value) in before.iter_mut().enumerate() {
+            *value = categories_ptr.add(index).read_volatile();
+        }
+    }
+    let env = std::env::var("RIPTIDE_STREAM_BUDGET_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let Some((asked, source, after)) = plan(own, &before, env, physical, process) else {
+        eprintln!(
+            "STREAM-BUDGET title={} answered={} source=off categories=-",
+            own >> 20,
+            own >> 20
+        );
+        return;
+    };
+    // SAFETY: the same globals, lowered in place.
+    unsafe {
+        for (index, value) in after.iter().enumerate() {
+            categories_ptr.add(index).write_volatile(*value);
+        }
+        pool.write_volatile(asked);
+    }
+    let mb = |values: &[u64]| {
+        values
+            .iter()
+            .map(|value| format!("{}", value >> 20))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    eprintln!(
+        "STREAM-BUDGET title={} answered={} source={} categories={}->{}",
+        own >> 20,
+        asked >> 20,
+        source,
+        mb(&before),
+        mb(&after)
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,6 +182,32 @@ mod tests {
             target_bytes(Some((SERIES_X_BUDGET >> 20) as u64), 12 << 30, 8 << 30, own),
             None
         );
+    }
+
+    #[test]
+    fn the_build_identity_is_read_from_a_pe_header() {
+        let mut header = [0u8; 0x200];
+        header[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        header[0x80..0x84].copy_from_slice(b"PE\0\0");
+        header[0x88..0x8c].copy_from_slice(&PE_TIMESTAMP.to_le_bytes());
+        header[0x80 + 24 + 56..0x80 + 24 + 60].copy_from_slice(&PE_IMAGE_SIZE.to_le_bytes());
+        assert_eq!(build_identity(&header), Some((PE_TIMESTAMP, PE_IMAGE_SIZE)));
+        header[0x88] ^= 1;
+        assert_ne!(build_identity(&header), Some((PE_TIMESTAMP, PE_IMAGE_SIZE)));
+    }
+
+    #[test]
+    fn the_plan_lowers_the_pool_and_scales_every_category() {
+        let own = SERIES_X_BUDGET;
+        let categories = [own, own / 2, 0, 64 << 10];
+        let (asked, source, after) =
+            plan(own, &categories, Some(4096), 16 << 30, 12 << 30).expect("env plan");
+        assert_eq!((asked, source), (4096 << 20, "env"));
+        assert_eq!(after.len(), categories.len());
+        assert_eq!(after[0], 4096 << 20);
+        assert_eq!(after[1], (2048 << 20) & !0xFFFF);
+        assert_eq!(after[2], 0);
+        assert_eq!(plan(own, &categories, None, 16 << 30, 12 << 30), None);
     }
 
     #[test]
