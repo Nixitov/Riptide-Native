@@ -1406,10 +1406,11 @@ fn report_at(frame: u64, due: bool) {
     *earlier = now;
     eprintln!("{}", render(frame, window));
     let (eligible, count) = crate::hle::d3d12_xs::gpu_only_counters();
-    let (decommits, bytes, faultbacks, faultback_ms, first_touch) =
-        crate::hle::d3d12_xs::gpu_only_release_counters();
+    let (decommits, bytes, faultbacks, faultback_ms, first_touch, first_bytes, first_title,
+        first_other, tracked) = crate::hle::d3d12_xs::gpu_only_release_counters();
+    let avail = crate::hle::d3d12_xs::available_physical_bytes();
     eprintln!(
-        "GPU-ONLY frame={frame} eligible_bytes={eligible} eligible={count} decommits={decommits} bytes={bytes} faultbacks={faultbacks} faultback_ms={faultback_ms} first_touch_cpu={first_touch}"
+        "GPU-ONLY frame={frame} eligible_bytes={eligible} eligible={count} decommits={decommits} bytes={bytes} faultbacks={faultbacks} faultback_ms={faultback_ms} first_touch_cpu={first_touch} first_touch_bytes={first_bytes} first_title={first_title} first_other={first_other} tracked_bytes={tracked} avail_phys={avail}"
     );
 }
 

@@ -48,6 +48,44 @@ struct Tracked {
 }
 
 pub(crate) static FIRST_TOUCH_CPU: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FIRST_TOUCH_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FIRST_TOUCH_TITLE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FIRST_TOUCH_OTHER: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes currently tracked (discarded and not yet touched back).
+pub(crate) fn tracked_bytes() -> u64 {
+    table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ranges
+        .values()
+        .map(|t| (t.end - t.start) as u64)
+        .sum()
+}
+
+/// The module holding `address`, and its offset inside it.
+fn module_of(address: usize) -> (String, usize) {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+    let mut module = std::ptr::null_mut();
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    };
+    if ok == 0 || module.is_null() {
+        return ("?".to_string(), address);
+    }
+    let mut buffer = [0u16; 260];
+    let len = unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    let path = String::from_utf16_lossy(&buffer[..len.min(buffer.len())]);
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("?").to_string();
+    (name, address - module as usize)
+}
 
 /// Register a range to release once the title commits its pages. Called at
 /// host-resource creation, when the pages are still `Reserved`.
@@ -337,6 +375,29 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         unsafe { VirtualProtect(start as *const _, len, protect, &mut old) };
         untrack(start, end);
         FIRST_TOUCH_CPU.fetch_add(1, Ordering::Relaxed);
+        FIRST_TOUCH_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        let rw = unsafe { (*record).ExceptionInformation[0] };
+        let rip = unsafe {
+            (*info)
+                .ContextRecord
+                .as_ref()
+                .map_or(0, |context| context.Rip as usize)
+        };
+        let (module, offset) = module_of(rip);
+        if module.contains("game_scarlett") || module.contains("riptide-image") {
+            FIRST_TOUCH_TITLE.fetch_add(1, Ordering::Relaxed);
+        } else {
+            FIRST_TOUCH_OTHER.fetch_add(1, Ordering::Relaxed);
+        }
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 12 {
+            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            eprintln!(
+                "GPU-ONLY first-touch n={n} tid={tid} rw={} rip={rip:#x} {module}+{offset:#x} va={start:#x} bytes={len}",
+                if rw == 1 { "write" } else { "read" }
+            );
+        }
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     let mut old = 0u32;

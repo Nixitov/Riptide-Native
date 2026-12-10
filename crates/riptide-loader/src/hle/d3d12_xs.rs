@@ -17138,7 +17138,7 @@ pub(crate) fn gpu_only_counters() -> (u64, u64) {
 }
 
 /// Release counters: decommits, faultbacks and the faultback time so far.
-pub(crate) fn gpu_only_release_counters() -> (u64, u64, u64, u64, u64) {
+pub(crate) fn gpu_only_release_counters() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
     use crate::hle::gpu_only as g;
     (
         g::DECOMMITS.load(Ordering::Relaxed),
@@ -17146,7 +17146,22 @@ pub(crate) fn gpu_only_release_counters() -> (u64, u64, u64, u64, u64) {
         g::FAULTBACKS.load(Ordering::Relaxed),
         g::FAULTBACK_MS.load(Ordering::Relaxed),
         g::FIRST_TOUCH_CPU.load(Ordering::Relaxed),
+        g::FIRST_TOUCH_BYTES.load(Ordering::Relaxed),
+        g::FIRST_TOUCH_TITLE.load(Ordering::Relaxed),
+        g::FIRST_TOUCH_OTHER.load(Ordering::Relaxed),
+        g::tracked_bytes(),
     )
+}
+
+/// Free physical memory, in bytes, for the profile line.
+pub(crate) fn available_physical_bytes() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return 0;
+    }
+    status.ullAvailPhys
 }
 
 /// The placement decision against the last measured local usage and budget.
