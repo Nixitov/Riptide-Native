@@ -1405,6 +1405,10 @@ fn report_at(frame: u64, due: bool) {
     let window = now.window(*earlier);
     *earlier = now;
     eprintln!("{}", render(frame, window));
+    let (eligible, count) = crate::hle::d3d12_xs::gpu_only_counters();
+    eprintln!(
+        "GPU-ONLY frame={frame} eligible_bytes={eligible} eligible={count} decommits=0 faultbacks=0 faultback_ms=0 (instrument only; release needs the readback fill)"
+    );
 }
 
 #[cfg(test)]

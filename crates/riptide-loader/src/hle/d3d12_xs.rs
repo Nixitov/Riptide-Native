@@ -17060,6 +17060,83 @@ fn free_physical_bytes() -> u64 {
     status.ullAvailPhys
 }
 
+/// `RIPTIDE_GPU_ONLY_DECOMMIT=0` disables the GPU-only page release.
+fn gpu_only_decommit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RIPTIDE_GPU_ONLY_DECOMMIT").is_none_or(|v| v != "0"))
+}
+
+static GPU_ONLY_ELIGIBLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static GPU_ONLY_ELIGIBLE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// A resource whose title pages may be released once its host resource exists:
+/// a texture the GPU writes (render target, depth/stencil or UAV) whose title
+/// page is already committed, so the CPU copy is a second copy the title never
+/// reads back. Read-only textures and buffers are the later slice.
+fn gpu_only_eligible(desc: &ResourceDesc, page: &riptide_mem::PageState) -> bool {
+    gpu_only_decommit_enabled() && gpu_only_shape(desc) && page_is_live(page)
+}
+
+/// The shape half of the decision, pure so it can be tested without a page.
+fn gpu_only_shape(desc: &ResourceDesc) -> bool {
+    desc.dimension != 1 && desc.flags & HOST_WRITABLE_FLAGS != 0
+}
+
+fn page_is_live(page: &riptide_mem::PageState) -> bool {
+    matches!(
+        page,
+        riptide_mem::PageState::Committed { .. } | riptide_mem::PageState::Mapped { .. }
+    )
+}
+
+#[cfg(test)]
+mod gpu_only_tests {
+    use super::{gpu_only_shape, page_is_live};
+    use crate::hle::d3d12_xs::ResourceDesc;
+
+    fn desc(dimension: u32, flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension,
+            flags,
+            ..ResourceDesc::default()
+        }
+    }
+
+    #[test]
+    fn a_render_target_texture_is_eligible() {
+        assert!(gpu_only_shape(&desc(3, 0x1)));
+        assert!(gpu_only_shape(&desc(3, 0x2 | 0x4)));
+    }
+
+    #[test]
+    fn a_read_only_texture_is_not_eligible_in_this_slice() {
+        assert!(!gpu_only_shape(&desc(3, 0)));
+    }
+
+    #[test]
+    fn a_writable_buffer_is_not_eligible_in_this_slice() {
+        assert!(!gpu_only_shape(&desc(1, 0x4)));
+    }
+
+    #[test]
+    fn a_reserved_title_page_is_not_eligible() {
+        assert!(!page_is_live(&riptide_mem::PageState::Reserved));
+    }
+}
+
+fn note_gpu_only_eligible(bytes: u64) {
+    GPU_ONLY_ELIGIBLE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    GPU_ONLY_ELIGIBLE_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The GPU-only counters, for the per-second line.
+pub(crate) fn gpu_only_counters() -> (u64, u64) {
+    (
+        GPU_ONLY_ELIGIBLE_BYTES.load(Ordering::Relaxed),
+        GPU_ONLY_ELIGIBLE_COUNT.load(Ordering::Relaxed),
+    )
+}
+
 /// The placement decision against the last measured local usage and budget.
 /// A missing measurement is taken first, so the first large resource of a
 /// stream is not placed blind. A shape the custom heap refuses is local.
@@ -37196,6 +37273,9 @@ fn create_gpu_local_resource(
         );
     }
     let created = RESOURCES_GPU_LOCAL.fetch_add(1, Ordering::Relaxed) + 1;
+    if gpu_only_eligible(&requested, &page) {
+        note_gpu_only_eligible(info_size);
+    }
     RESOURCE_BYTES.fetch_add(info_size, Ordering::Relaxed);
     eprintln!(
         "D3D12-RESOURCE backing va={address:#x} class={class_label} kind=gpu-local heap_type={heap_type} host={host_resource:p} gpu={gpu_address:#x} size={:#x} align={:#x} watch={watched} watch_bytes={watch_len} created_total={created} refused={} bytes={} debug_copies={} from={}",
