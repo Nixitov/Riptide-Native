@@ -346,3 +346,24 @@ last submit/call before 494 (list close and fence-watch path).
 
 Acceptance for the release path at 600: B matches control, zero
 `D3D12-RELEASE-VIOLATION`, released > 0 (6), no B-only debug error.
+
+### WARP 1500: streaming phase (debug off, DRED + ring on)
+
+Both runs `STOP-AT-FRAME` at 1500 with present 1500; no guard, no removal, no
+B-only debug messages (debug layer off in both).
+
+| live GB @600/@1020/@1380 | VRAM GB | wall |
+|---|---|---|
+| control 5.63 / 6.00 / 6.63 | 6.69 / 7.55 / 8.88 | 38 ms/frame |
+| B 5.25 / 5.46 / 6.06 | 6.31 / 6.93 / 8.20 | 38 ms/frame |
+
+B: `retired=561`, `retired_bytes=1.05 GB`, `reused=0`, `newest_redirects=1`,
+`revived_in_list=484`; released 6 hosts, 12.4 MB; zero violations, refusals,
+duplicates. The other 555 are held because the view rebuild refuses (a
+`retire-deferred`/incompatible item retries every release pass: thousands of
+retry lines, only the first 8 and every 1024th logged).
+
+So the measured 0.38-0.57 GB live and 0.38-0.68 GB VRAM saving is almost all
+lazy backing, not release: the release itself frees ~12 MB. The 1.05 GB marked
+for retirement is still live. The next lever for the streaming phase is making
+those views rebuildable (or the retirement independent of them), not more runs.
