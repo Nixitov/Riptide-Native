@@ -3197,6 +3197,20 @@ mod windows_impl {
             }
             if let Some(index) = hook_at(rip) {
                 let hits = HOOK_HITS.fetch_add(1, Ordering::Relaxed);
+                // Ordering probe: which account hooks run, on which thread, and
+                // from which title caller. The WARP crash inserts into a
+                // zero-header container; the init hook that must precede it is
+                // identified by diffing this log between the two runs.
+                if std::env::var_os("RIPTIDE_HOOK_ORDER").is_some() && hits < 400 {
+                    let tid =
+                        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+                    let caller = unsafe { *((*context).Rsp as *const usize) };
+                    let name = HOOK_NAMES.get(index).copied().unwrap_or("?");
+                    eprintln!(
+                        "HOOK-ORDER n={hits} index={index} name={name} tid={tid} caller={}",
+                        riptide_loader::boot::describe(caller)
+                    );
+                }
                 if index == 113 {
                     let base = riptide_loader::boot::main_base().unwrap_or(0);
                     // The pool and category budgets are set just before the
