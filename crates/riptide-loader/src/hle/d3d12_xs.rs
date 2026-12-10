@@ -18239,6 +18239,8 @@ pub fn note_debug_string(text: &str) {
         return;
     }
     eprintln!("TITLE-CRASH-REPORT text={text:?}");
+    // The last calls name the submission that used the destroyed resource.
+    dump_call_ring();
     std::thread::sleep(Duration::from_millis(750));
     // SAFETY: terminating our own process; the crash handler has not started
     // writing its dump yet.
