@@ -44010,7 +44010,7 @@ fn dxgi_factory4() -> Option<*mut c_void> {
 /// refuses; the caller must not fall back to the real adapter.
 fn warp_adapter() -> Option<*mut c_void> {
     let factory = dxgi_factory4()?;
-    // SAFETY: a live factory; EnumWarpAdapter is factory4 slot 26.
+    // SAFETY: a live factory; EnumWarpAdapter is factory4 slot 27 (dxgi1_4.h),
     let enum_warp = unsafe {
         host_method::<HostEnumWarpAdapter>(factory, DXGI_FACTORY4_ENUM_WARP_ADAPTER_SLOT)
     };
