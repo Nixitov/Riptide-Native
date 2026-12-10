@@ -6758,11 +6758,25 @@ fn mirror_table_range_typed(
             // record-backed translation below.
             let known_host = host_cell_known(host_words).is_some();
             if retired {
-                // The resource these bytes named was released, so they are not
-                // a host descriptor any more: keep the cell null instead of
-                // letting a later bind restore a descriptor of freed memory.
-                // SAFETY: the host cell was checked readable for 32 bytes.
-                unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
+                // The resource these bytes named was released. Move them to the
+                // newest resource at the same console address, exactly as a
+                // console cell would resolve there; only a range with no live
+                // backing stays null.
+                if let Some(moved) = redirect_retired_words(&host_words) {
+                    // SAFETY: the host cell was checked readable for 32 bytes.
+                    unsafe { std::ptr::write_unaligned(to as *mut [u32; 8], moved) };
+                    // Record the redirected cell against the newest host, so a
+                    // later retirement of that host redirects these bytes too.
+                    let moved_va = u64::from(moved[0]) | (u64::from(moved[1]) << 32);
+                    if let Some((pointer, _, _, _)) = resource_covering_gpu(moved_va, 1) {
+                        // SAFETY: the registry holds live wrappers.
+                        let host = unsafe { (*pointer).host as usize };
+                        note_shadow_cell(from, to, host);
+                    }
+                } else {
+                    // SAFETY: the host cell was checked readable for 32 bytes.
+                    unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
+                }
             } else if !known_host {
                 let mut console = [0u32; DESC_KEY_BYTES / 4];
                 // SAFETY: the title cell was checked readable for console_len.
@@ -8204,32 +8218,102 @@ fn null_cell_words(current: [u32; 8], recorded: [u32; 8]) -> Option<[u32; 8]> {
     (current == recorded).then_some([0u32; 8])
 }
 
-/// Whether the descriptor cell at `cell` is readable and still holds exactly
-/// `recorded`. An unreadable cell names nothing we can prove, so it does not
-/// keep a host alive.
-fn cell_names(cell: u64, recorded: [u32; 8]) -> bool {
-    if cell == 0 || !desc_readable(cell as usize, 32) {
-        return false;
-    }
-    // SAFETY: desc_readable checked 32 bytes at the cell.
-    unsafe { std::ptr::read_unaligned(cell as *const [u32; 8]) == recorded }
+/// A retired host descriptor's console home: the host GPU VA it named and the
+/// console range it backed. A mirror that meets the old bytes moves the
+/// descriptor to the newest backing at that range instead of nulling it, so a
+/// title CPU cell may keep its stale copy (LARP's cell -> record -> host view at
+/// bind time, `descriptor.rs:185-206`; ours redirects at mirror time).
+#[derive(Clone, Copy)]
+struct RetiredWords {
+    gpu: u64,
+    address: u64,
+    bytes: u64,
 }
 
-/// How many recorded cells still hold exactly the words they were recorded
-/// with. Such a cell names the host now, and the title may bind it again:
-/// freeing the host (or nulling the cell) would hand the GPU a dead resource
-/// (screen-addr-iso: OMSetRenderTargets on a nulled RTV cell crashed the
-/// driver reading a null resource).
-fn still_named_in(snapshot: &[(u64, [u32; 8], usize)], resource: usize) -> usize {
-    if resource == 0 {
-        return 0;
+const RETIRED_WORDS_CAP: usize = 1 << 16;
+
+static RETIRED_WORDS: OnceLock<Mutex<HashMap<[u32; 8], RetiredWords>>> = OnceLock::new();
+
+fn retired_words() -> &'static Mutex<HashMap<[u32; 8], RetiredWords>> {
+    RETIRED_WORDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Remember every recorded host descriptor that names `host`, so a later mirror
+/// of those bytes can move them to the newest backing at the console range.
+fn note_retired_words(host: usize, gpu: u64, address: u64, bytes: u64) {
+    if host == 0 || gpu == 0 || address == 0 {
+        return;
     }
-    // The read may commit a title page, so it happens outside the table lock.
-    snapshot
-        .iter()
-        .filter(|(_, _, owner)| *owner == resource)
-        .filter(|(cell, words, _)| cell_names(*cell, *words))
-        .count()
+    let words: Vec<[u32; 8]> = desc_named_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .snapshot()
+        .into_iter()
+        .filter(|(_, _, owner)| *owner == host)
+        .map(|(_, words, _)| words)
+        .collect();
+    if words.is_empty() {
+        return;
+    }
+    let entry = RetiredWords {
+        gpu,
+        address,
+        bytes: bytes.max(1),
+    };
+    {
+        let mut map = retired_words()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if map.len() + words.len() > RETIRED_WORDS_CAP {
+            map.clear();
+        }
+        for words in words {
+            map.insert(words, entry);
+        }
+    }
+    // The title bytes are unchanged, so the mirror cache would skip the table
+    // and keep serving the old bytes: force one re-mirror.
+    bump_desc_generation();
+}
+
+/// Move host descriptor `words`, which names a retired backing, to the newest
+/// resource at the same console address. The resource VA lives in the first two
+/// dwords of a CBV/SRV/UAV descriptor, so the byte offset inside it is kept.
+fn redirect_retired_words(words: &[u32; 8]) -> Option<[u32; 8]> {
+    let va = u64::from(words[0]) | (u64::from(words[1]) << 32);
+    if va == 0 {
+        return None;
+    }
+    let entry = *retired_words()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(words)?;
+    let newest = newest_covering(entry.address, 1)?;
+    // SAFETY: the registry holds live wrappers.
+    let (host, gpu) = unsafe { ((*newest).host, (*newest).gpu_address) };
+    if host.is_null() || gpu == 0 {
+        return None;
+    }
+    let moved = (va as i64).wrapping_add(gpu as i64 - entry.gpu as i64) as u64;
+    let mut out = *words;
+    out[0] = moved as u32;
+    out[1] = (moved >> 32) as u32;
+    // A retirement of the new backing redirects again from these bytes.
+    let mut map = retired_words()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if map.len() >= RETIRED_WORDS_CAP {
+        map.clear();
+    }
+    map.insert(
+        out,
+        RetiredWords {
+            gpu,
+            address: entry.address,
+            bytes: entry.bytes,
+        },
+    );
+    Some(out)
 }
 
 /// The title bytes each logical table cell last held, keyed by table offset and
@@ -8374,6 +8458,106 @@ static RETIRED_VIEWS: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock
 
 fn retired_views() -> &'static Mutex<std::collections::HashSet<u64>> {
     RETIRED_VIEWS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// The host description a title RTV/DSV handle was created with, so retirement
+/// can rebuild the same view on the newest backing at that console address.
+#[derive(Clone, Copy)]
+struct ViewDesc {
+    slot: usize,
+    device: usize,
+    words: [u32; 8],
+}
+
+static VIEW_DESCS: OnceLock<Mutex<HashMap<u64, ViewDesc>>> = OnceLock::new();
+
+fn view_descs() -> &'static Mutex<HashMap<u64, ViewDesc>> {
+    VIEW_DESCS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The live wrapper a retired view handle must bind: the newest resource at the
+/// console address, never the retired host.
+fn view_redirect_target(address: u64) -> Option<*mut ResourceObject> {
+    let newest = newest_covering(address, 1)?;
+    // SAFETY: the registry holds live wrappers.
+    let host = unsafe { (*newest).host };
+    (!host.is_null()).then_some(newest)
+}
+
+/// Rebuild every CPU view (RTV/DSV) that names `host` on the newest backing at
+/// `address`. True when no view names it any more (or none ever did).
+fn redirect_views_naming(host: usize, address: u64) -> bool {
+    let handles: Vec<u64> = {
+        let targets = rtv_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        targets
+            .iter()
+            .filter(|(_, mapped)| **mapped == host)
+            .map(|(handle, _)| *handle)
+            .collect()
+    };
+    if handles.is_empty() {
+        return true;
+    }
+    let Some(newest) = view_redirect_target(address) else {
+        return false;
+    };
+    // SAFETY: the registry holds live wrappers.
+    let new_host = unsafe { (*newest).host };
+    if new_host.is_null() {
+        return false;
+    }
+    let mut rebuilt = Vec::with_capacity(handles.len());
+    for handle in handles {
+        let Some(view) = view_descs()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&handle)
+            .copied()
+        else {
+            return false;
+        };
+        let Some((host_handle, record)) = view_handle("Device.RetireView", handle) else {
+            return false;
+        };
+        // SAFETY: a live device, the newest host resource, the description this
+        // handle was created with, and a descriptor cell the handle owns.
+        unsafe {
+            let create = host_method::<HostCreateView>(view.device as *mut c_void, view.slot);
+            create(
+                view.device as *mut c_void,
+                new_host,
+                view.words.as_ptr().cast::<c_void>(),
+                host_handle,
+            );
+        }
+        copy_view_to_shadow(record, host_handle, handle);
+        rebuilt.push((handle, host_handle));
+    }
+    {
+        let mut targets = rtv_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut words = rtv_words()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for (handle, host_handle) in rebuilt {
+            targets.insert(handle, new_host as usize);
+            if desc_readable(host_handle as usize, 24) {
+                // SAFETY: 24 bytes at the host cell were just written and read.
+                let fresh = unsafe { std::ptr::read_unaligned(host_handle as *const [u32; 6]) };
+                words.insert(handle, fresh);
+            }
+            note_shadow_cell(handle, host_handle, new_host as usize);
+        }
+    }
+    static REBUILT: AtomicU64 = AtomicU64::new(0);
+    let n = REBUILT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_multiple_of(1024) {
+        eprintln!("D3D12-RESOURCE retire-view-rebuilt n={n} va={address:#x} host={new_host:p}");
+    }
+    true
 }
 
 /// Remove the target views naming `host` from the bind map and remember their
@@ -10055,9 +10239,13 @@ fn translate_console_cell_inner(
     });
     if let Some(entry) = entry
         && kind_hint.heap_kind().is_some_and(|heap| entry.kind == heap)
-        && !host_words_retired(&entry.words)
     {
-        return HostCellPlan::Copy(entry);
+        if let Some(moved) = redirect_retired_words(&entry.words) {
+            return HostCellPlan::HostBytes(moved);
+        }
+        if !host_words_retired(&entry.words) {
+            return HostCellPlan::Copy(entry);
+        }
     }
     let record = || {
         srv_descriptors()
@@ -10067,8 +10255,11 @@ fn translate_console_cell_inner(
             .copied()
     };
     // A cell whose bytes are one of our host descriptors (an SRV record key or
-    // a host-cell record) is already in host form: copy it verbatim. The title
-    // memcpys these cells; they are not console descriptors.
+    // a host-cell record) is already in host form: copy it verbatim, or move it
+    // to the newest backing when the host it names was retired.
+    if let Some(moved) = redirect_retired_words(&words) {
+        return HostCellPlan::HostBytes(moved);
+    }
     if !host_words_retired(&words) {
         if let Some(record) = record() {
             if resource_pointer_by_host(record.host).is_some() || record.title == 0 {
@@ -11034,25 +11225,6 @@ mod desc_translate_tests {
                 .is_none(),
             "a released resource must not leave its SRV record resolvable"
         );
-    }
-
-    #[test]
-    fn a_cell_still_holding_the_descriptor_keeps_its_host_named() {
-        let mut cell = [0u32; 8];
-        cell[0] = 0x1234;
-        let address = cell.as_ptr() as u64;
-        let mut named = super::NamedCells::default();
-        named.set(address, cell, 0x2000);
-        let snapshot = named.snapshot();
-        assert_eq!(
-            super::still_named_in(&snapshot, 0x2000),
-            1,
-            "a cell the title has not rewritten still names its host"
-        );
-        // The title rewrote the cell with a new view: the old host is free.
-        cell[0] = 0x5678;
-        assert_eq!(super::still_named_in(&snapshot, 0x2000), 0);
-        assert_eq!(super::still_named_in(&snapshot, 0x9999), 0);
     }
 
     #[test]
@@ -14508,6 +14680,32 @@ fn create_view_impl(
     oracle_after_call(device.host, label);
     copy_view_to_shadow(record, host_handle, handle);
     note_shadow_cell(handle, host_handle, host_resource as usize);
+    // Keep the host description this RTV/DSV handle was created with: a
+    // retirement rebuilds the same view on the newest backing at that console
+    // address, so the title's CPU-side handle stays valid.
+    if matches!(
+        host_slot,
+        pc::device::CREATE_RENDER_TARGET_VIEW | pc::device::CREATE_DEPTH_STENCIL_VIEW
+    ) {
+        let mut words = [0u32; 8];
+        for (slot, word) in words
+            .iter_mut()
+            .zip(host_words.iter().take(host_count.min(8)))
+        {
+            *slot = *word;
+        }
+        view_descs()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                handle,
+                ViewDesc {
+                    slot: host_slot,
+                    device: device.host as usize,
+                    words,
+                },
+            );
+    }
     // The console description that produced this host descriptor, so a table
     // cell the title later writes itself can be translated by content.
     let record_view = if resource.is_null() {
@@ -34906,15 +35104,6 @@ fn release_superseded_resources() {
         let SupersededQueue { retired, aging } = &mut *queue;
         age_superseded(retired, aging)
     };
-    // One pass over the recorded cells, and only if a title-owned host is due.
-    let cells = if release.iter().any(|item| item.pointer != 0) {
-        desc_named_cells()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .snapshot()
-    } else {
-        Vec::new()
-    };
     let mut postponed = Vec::new();
     for item in release {
         if item.pointer != 0 {
@@ -34927,24 +35116,26 @@ fn release_superseded_resources() {
                 // freed the host.
                 continue;
             }
-            let named = still_named_in(&cells, item.host);
-            if named > 0 {
-                // A recorded descriptor cell still holds this host's
-                // descriptor, and the title may bind it again. Freeing the host
-                // (or nulling the cell) is the screen-addr-iso crash; try again
-                // at the next boundary.
+            // A CPU view (RTV/DSV) is a descriptor cell the driver reads
+            // directly; move it onto the newest backing at the same console
+            // address before the old host goes. Shader-visible cells are moved
+            // by the mirror (`redirect_retired_words`).
+            if !redirect_views_naming(item.host, item.address) {
+                // No live backing at that console address yet, or no recorded
+                // view description to rebuild from: keep the host one more
+                // boundary. This is the only thing that can postpone a release.
                 let n = DEFERRED_LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
                 if n <= 8 || n.is_multiple_of(1024) {
                     eprintln!(
-                        "D3D12-RESOURCE retire-deferred n={n} va={:#x} bytes={} cells={named}",
+                        "D3D12-RESOURCE retire-deferred n={n} va={:#x} bytes={} (no view target)",
                         item.address, item.bytes
                     );
                 }
                 postponed.push(item);
                 continue;
             }
-            // Nothing names it now: drop the view map entry, then clear the
-            // wrapper's host so a later title Release cannot free it twice.
+            // Drop the view map entries, then clear the wrapper's host so a
+            // later title Release cannot free it twice.
             retire_target_views(item.host);
             let pointer = item.pointer as *mut ResourceObject;
             // SAFETY: the registry says the wrapper is live.
@@ -35421,7 +35612,7 @@ fn retire_title_backing(resource: *mut ResourceObject) -> bool {
     }
     // SAFETY: the caller found this pointer in the registry, which holds live
     // wrappers, on the thread that owns the device.
-    let (host, bytes, address, desc, page_key, loader_owned) = unsafe {
+    let (host, bytes, address, desc, page_key, loader_owned, gpu) = unsafe {
         (
             (*resource).host,
             (*resource).host_bytes,
@@ -35429,6 +35620,7 @@ fn retire_title_backing(resource: *mut ResourceObject) -> bool {
             (*resource).desc,
             (*resource).page_key,
             (*resource).loader_owned,
+            (*resource).gpu_address,
         )
     };
     if loader_owned || page_key != 0 || host.is_null() {
@@ -35441,8 +35633,9 @@ fn retire_title_backing(resource: *mut ResourceObject) -> bool {
     // Nothing destructive happens here: the title is inside its own
     // placement/erase path, and a nulled cell or dropped view it still binds is
     // a dead descriptor (screen-addr-b/b2 title erase walk, screen-addr-iso
-    // OMSetRenderTargets). Mark for redirection only; the empty host release
-    // runs at a submit boundary once no recorded cell still names it.
+    // OMSetRenderTargets). Mark for redirection only, and remember the bytes
+    // that name this host so a mirror moves them to the newest backing.
+    note_retired_words(host as usize, gpu, address, bytes);
     mark_retired(
         resource,
         RetiredBacking {
@@ -35986,6 +36179,77 @@ mod address_copy_tests {
     fn a_normal_buffer_lookup_keeps_the_console_width() {
         assert_eq!(containing_lookup_size(0x1000, 0x2000, false), 0x1000);
         assert_eq!(containing_lookup_size(0x1000, 0x2000, true), 0x2000);
+    }
+
+    fn wrapper(host: usize, title: u64, gpu: u64, bytes: u64) -> *mut ResourceObject {
+        Box::into_raw(Box::new(ResourceObject {
+            vtable: std::ptr::null(),
+            bits: 0,
+            refs: std::sync::atomic::AtomicU32::new(1),
+            desc: ResourceDesc::default(),
+            host: host as *mut std::ffi::c_void,
+            device: std::ptr::null_mut(),
+            title_address: title,
+            gpu_address: gpu,
+            host_bytes: bytes,
+            loader_owned: false,
+            page_key: 0,
+        }))
+    }
+
+    #[test]
+    fn a_verbatim_cell_naming_a_retired_host_moves_to_the_newest_backing() {
+        const TITLE: u64 = 0x000b_9000_0000;
+        let old_host = 0x0fff_0000usize;
+        let new_host = 0x0fff_1000usize;
+        let newest = wrapper(new_host, TITLE, 0x2000_0000, 0x1000);
+        register_resource(newest);
+        // The words a cell kept when the old backing was retired: a resource VA
+        // 0x10 bytes into the old host allocation.
+        let words = [0x1000_0010u32, 0, 0, 0, 0, 0, 0, 0];
+        retired_words()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                words,
+                RetiredWords {
+                    gpu: 0x1000_0000,
+                    address: TITLE,
+                    bytes: 0x1000,
+                },
+            );
+        let moved = redirect_retired_words(&words).expect("a live backing at the VA");
+        let va = u64::from(moved[0]) | (u64::from(moved[1]) << 32);
+        assert_eq!(
+            va, 0x2000_0010,
+            "the byte offset inside the resource is kept"
+        );
+        // A byte range with no live backing stays null at the mirror.
+        assert!(redirect_retired_words(&[0x3000_0000, 0, 0, 0, 0, 0, 0, 0]).is_none());
+        retired_words()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&words);
+        unregister_resource(newest);
+        // SAFETY: the Box came from `Box::into_raw` in `wrapper`.
+        unsafe { drop(Box::from_raw(newest)) };
+    }
+
+    #[test]
+    fn a_cpu_view_on_a_retired_host_targets_the_newest_backing() {
+        const TITLE: u64 = 0x000b_9000_1000;
+        let newest = wrapper(0x0fff_2000, TITLE, 0x3000_0000, 0x1000);
+        register_resource(newest);
+        assert_eq!(view_redirect_target(TITLE), Some(newest));
+        assert_eq!(
+            // SAFETY: the wrapper is live and registered.
+            unsafe { (*view_redirect_target(TITLE).expect("a target")).host as usize },
+            0x0fff_2000,
+            "the view binds the newest host, never the retired one"
+        );
+        unregister_resource(newest);
+        // SAFETY: the Box came from `Box::into_raw` in `wrapper`.
+        unsafe { drop(Box::from_raw(newest)) };
     }
 }
 
