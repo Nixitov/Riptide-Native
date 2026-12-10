@@ -4911,6 +4911,9 @@ fn stream_pipeline(
     if let Some(ps) = ps_container {
         note_graphics_shader("Ps", ps);
     }
+    // Slot 86 asks the pack about the same containers slot 67 does. Dump
+    // them under the same hash name, or a mesh miss cannot be captured.
+    dump_stream_containers(first_container, ps_container, as_container);
     fn translate_stream_stage(
         label: &str,
         container: &[u8],
@@ -5575,6 +5578,20 @@ fn write_shader_dump(hash_prefix: &str, name: &str, bytes: &[u8]) -> bool {
 fn dump_shader_container(bytes: &[u8]) -> bool {
     let short = &blake3::hash(bytes).to_hex()[..16];
     write_shader_dump(short, &format!("{short}.bin"), bytes)
+}
+
+/// Dump a stream (slot 86) pipeline's shader containers the way
+/// [`dump_slot67_container`] does for slot 67: the first stage (Ms or Vs), the
+/// paired Ps and an amplification shader. Same `<blake3[:16]>.bin` name, so
+/// `native_pack --merge-manifest` can take the dump directory as its rows.
+fn dump_stream_containers(first: &[u8], ps: Option<&[u8]>, as_: Option<&[u8]>) {
+    let _ = dump_slot67_container(Some(first), false);
+    if let Some(ps) = ps {
+        let _ = dump_slot67_container(Some(ps), false);
+    }
+    if let Some(as_) = as_ {
+        let _ = dump_slot67_container(Some(as_), false);
+    }
 }
 
 /// Dump a slot-67 container when the console description produced one and the
@@ -18063,6 +18080,8 @@ fn execute_lists(
     // promoted here, at the submit, not at view creation (which precedes the
     // title's CPU init). UAV and copy-destination writers are not recorded yet.
     if !lists.is_null() {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let mut logged = 0u32;
         for index in 0..count as usize {
             let list = unsafe { *lists.add(index) } as *mut ListObject;
             if list.is_null() {
@@ -18070,14 +18089,41 @@ fn execute_lists(
             }
             let (count_targets, targets) =
                 unsafe { ((*list).target_count as usize, (*list).target_resources) };
+            let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+            if count_targets > 0 && (n <= 5 || n.is_multiple_of(100)) {
+                logged += 1;
+                let mut entries = String::new();
+                for target in targets.iter().take(count_targets.min(8)) {
+                    let (containing, nearest) = crate::hle::gpu_only::armed_range(*target);
+                    entries.push_str(&format!(
+                        "{target:#x}(va?{} armed={:?} near={:?}) ",
+                        (0x8000_0000..0x1_0000_0000u64).contains(&(*target as u64)),
+                        containing,
+                        nearest
+                    ));
+                }
+                eprintln!("GPU-ONLY submit n={n} list={list:p} targets={count_targets} {entries}");
+            }
             for target in targets.iter().take(count_targets.min(8)) {
                 if *target == 0 {
                     continue;
                 }
+                if crate::hle::gpu_only::armed_range(*target).0.is_some() {
+                    crate::hle::gpu_only::mark_gpu_written(*target);
+                    continue;
+                }
+                // The stored value is the wrapper, not the title VA: resolve it.
                 let resource = *target as *mut ResourceObject;
                 let address = unsafe { (*resource).title_address };
                 if address != 0 {
                     crate::hle::gpu_only::mark_gpu_written(address as usize);
+                }
+                if n <= 5 || n.is_multiple_of(100) {
+                    let (containing, nearest) = crate::hle::gpu_only::armed_range(address as usize);
+                    eprintln!(
+                        "GPU-ONLY resolve n={n} wrapper={:#x} va={address:#x} armed={containing:?} near={nearest:?}",
+                        *target
+                    );
                 }
             }
         }
@@ -47095,6 +47141,24 @@ mod shader_dump_tests {
 
     fn short(bytes: &[u8]) -> String {
         blake3::hash(bytes).to_hex()[..16].to_string()
+    }
+
+    #[test]
+    fn a_stream_mesh_container_is_dumped_like_a_slot_67_container() {
+        let _guard = lock_env();
+        let _restore = RestoreEnv::new();
+        let dir = TempDir::new("stream-ms");
+        set_dump(&dir, None);
+        let ms = b"synthetic slot-86 mesh container";
+        let ps = b"synthetic slot-86 pixel container";
+        let as_ = b"synthetic slot-86 amplification container";
+
+        dump_stream_containers(ms, Some(ps), Some(as_));
+
+        for bytes in [&ms[..], &ps[..], &as_[..]] {
+            let path = dir.join(format!("{}.bin", short(bytes)));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]

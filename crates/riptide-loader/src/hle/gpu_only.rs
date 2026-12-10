@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_POINTERS,
 };
 use windows_sys::Win32::System::Memory::{
-    DiscardVirtualMemory, VirtualProtect, PAGE_NOACCESS, PAGE_READWRITE,
+    DiscardVirtualMemory, PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect,
 };
 
 /// Highest lock rank: the tracked-range table is only ever taken by the vector
@@ -63,11 +63,23 @@ pub(crate) fn tracked_bytes() -> u64 {
         .sum()
 }
 
+/// The armed range containing `address`, as `(start, len)`, plus the nearest
+/// armed start for the diagnostic log.
+pub(crate) fn armed_range(address: usize) -> (Option<(usize, usize)>, Option<usize>) {
+    let table = table().lock().unwrap_or_else(|e| e.into_inner());
+    let key = table.ranges.range(..=address).next_back().map(|(k, _)| *k);
+    let containing = key
+        .and_then(|k| table.ranges.get(&k))
+        .filter(|t| address < t.end)
+        .map(|t| (t.start, t.end - t.start));
+    (containing, key)
+}
+
 /// The module holding `address`, and its offset inside it.
 fn module_of(address: usize) -> (String, usize) {
     use windows_sys::Win32::System::LibraryLoader::{
-        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
     };
     let mut module = std::ptr::null_mut();
     let ok = unsafe {
@@ -81,7 +93,8 @@ fn module_of(address: usize) -> (String, usize) {
         return ("?".to_string(), address);
     }
     let mut buffer = [0u16; 260];
-    let len = unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    let len =
+        unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
     let path = String::from_utf16_lossy(&buffer[..len.min(buffer.len())]);
     let name = path.rsplit(['\\', '/']).next().unwrap_or("?").to_string();
     (name, address - module as usize)
@@ -162,10 +175,7 @@ pub(crate) fn enabled() -> bool {
 /// thread with no submit lock held and must fill `destination[..len]` from
 /// `host` or return false.
 pub(crate) fn set_fill_provider(fill: Fill) {
-    table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .fill = Some(fill);
+    table().lock().unwrap_or_else(|e| e.into_inner()).fill = Some(fill);
 }
 
 /// Release the CPU copy of `[start, end)` and make it fault on touch.
@@ -201,7 +211,7 @@ pub(crate) fn track(start: usize, end: usize, host: usize, protect: u32) -> bool
 /// Discard and guard the committed parts of `[start, end)`, split at every
 /// VirtualQuery region (the title maps its pool as many separate views).
 fn discard_subranges(start: usize, end: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 
     let mut tracked_any = false;
     let mut cursor = start & !0xfff;
@@ -239,7 +249,11 @@ fn discard_subranges(start: usize, end: usize) -> bool {
             } else {
                 std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
             };
-            log_refusal(if !discarded { "Discard" } else { "Protect" }, error, sub_start);
+            log_refusal(
+                if !discarded { "Discard" } else { "Protect" },
+                error,
+                sub_start,
+            );
             continue;
         }
         DECOMMITS.fetch_add(1, Ordering::Relaxed);
@@ -257,7 +271,7 @@ fn log_refusal(api: &'static str, code: i32, address: usize) {
     if n > 8 {
         return;
     }
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut bases = String::new();
     let mut cursor = address;
     for _ in 0..4 {
@@ -274,8 +288,7 @@ fn log_refusal(api: &'static str, code: i32, address: usize) {
         }
         bases.push_str(&format!(
             "{:#x}/{} ",
-            mbi.BaseAddress as usize,
-            mbi.RegionSize
+            mbi.BaseAddress as usize, mbi.RegionSize
         ));
         let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
         if next <= cursor {
@@ -283,9 +296,7 @@ fn log_refusal(api: &'static str, code: i32, address: usize) {
         }
         cursor = next;
     }
-    eprintln!(
-        "GPU-ONLY refused n={n} api={api} error={code} va={address:#x} regions=[{bases}]"
-    );
+    eprintln!("GPU-ONLY refused n={n} api={api} error={code} va={address:#x} regions=[{bases}]");
 }
 
 /// Restore `[start, end)` and forget it, e.g. when the resource goes away.
@@ -294,7 +305,11 @@ pub(crate) fn untrack(start: usize, end: usize) {
     let end = (end + 0xfff) & !0xfff;
     let removed: Vec<Tracked> = {
         let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<usize> = guard.ranges.range(start..end.max(start + 1)).map(|(k, _)| *k).collect();
+        let keys: Vec<usize> = guard
+            .ranges
+            .range(start..end.max(start + 1))
+            .map(|(k, _)| *k)
+            .collect();
         keys.into_iter()
             .filter_map(|k| guard.ranges.remove(&k))
             .collect()
@@ -327,7 +342,7 @@ pub(crate) static TOUCH_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Remove access to the committed parts of `[start, end)` without discarding.
 fn guard_subranges(start: usize, end: usize) {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut cursor = start & !0xfff;
     let end = (end + 0xfff) & !0xfff;
     while cursor < end {
@@ -415,13 +430,12 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     let address = unsafe { (*record).ExceptionInformation[1] } as usize;
     let tracked = {
         let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
-        let key = guard
-            .ranges
-            .range(..=address)
-            .next_back()
-            .map(|(k, _)| *k);
+        let key = guard.ranges.range(..=address).next_back().map(|(k, _)| *k);
         match key {
-            Some(k) => guard.ranges.get(&k).map(|t| (t.start, t.end, t.host, t.protect)),
+            Some(k) => guard
+                .ranges
+                .get(&k)
+                .map(|t| (t.start, t.end, t.host, t.protect)),
             None => None,
         }
     };
@@ -501,10 +515,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     let mut old = 0u32;
     unsafe { VirtualProtect(start as *const _, len, PAGE_READWRITE, &mut old) };
-    let fill = table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .fill;
+    let fill = table().lock().unwrap_or_else(|e| e.into_inner()).fill;
     let filled = match fill {
         // SAFETY: the range is RW and tracked; the provider writes only it.
         Some(fill) => unsafe { fill(host, start as *mut u8, len) },
@@ -579,7 +590,7 @@ pub(crate) fn handle_fault_for_test(address: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
 
     const PAGE: usize = 4096;
 
@@ -606,20 +617,36 @@ mod tests {
         let page = scratch();
         unsafe { std::ptr::write_bytes(page, 0x11, PAGE) };
         set_fill_provider(fill);
-        assert!(track(page as usize, page as usize + PAGE, 0, PAGE_READWRITE));
+        assert!(track(
+            page as usize,
+            page as usize + PAGE,
+            0,
+            PAGE_READWRITE
+        ));
         mark_gpu_written(page as usize);
         assert!(handle_fault_for_test(page as usize));
         let bytes = unsafe { std::slice::from_raw_parts(page, 16) };
-        assert!(bytes.iter().all(|&b| b == 0x5A), "rebuilt from the mock readback");
+        assert!(
+            bytes.iter().all(|&b| b == 0x5A),
+            "rebuilt from the mock readback"
+        );
         // Protection restored: the page is writable again.
         unsafe { std::ptr::write_bytes(page, 0x22, PAGE) };
-        assert!(!handle_fault_for_test(page as usize), "untracked after the fill");
+        assert!(
+            !handle_fault_for_test(page as usize),
+            "untracked after the fill"
+        );
     }
 
     #[test]
     fn releasing_a_tracked_range_restores_its_protection() {
         let page = scratch();
-        assert!(track(page as usize, page as usize + PAGE, 0, PAGE_READWRITE));
+        assert!(track(
+            page as usize,
+            page as usize + PAGE,
+            0,
+            PAGE_READWRITE
+        ));
         untrack(page as usize, page as usize + PAGE);
         // Writable again, and no longer tracked.
         unsafe { std::ptr::write_bytes(page, 0x33, PAGE) };
@@ -637,7 +664,10 @@ mod tests {
         note_pending(page as usize, page as usize + PAGE, 0);
         on_pages_mapped(page as usize, page as usize + PAGE);
         let before = FIRST_TOUCH_CPU.load(Ordering::Relaxed);
-        assert!(handle_fault_for_test(page as usize), "tracked after the map");
+        assert!(
+            handle_fault_for_test(page as usize),
+            "tracked after the map"
+        );
         assert!(
             FIRST_TOUCH_CPU.load(Ordering::Relaxed) > before,
             "a never-written range is a first touch"
