@@ -42,6 +42,7 @@ const HELP: &str = "\
 usage: native_pack <container> <out.hsh> [node_mask] [flags]
        native_pack --merge <out.hsh> <existing.hsh> <container>...
        native_pack --merge-manifest [--allow-partial] <out.hsh> <existing.hsh> <manifest.tsv>
+       native_pack --keys <manifest.tsv>
        native_pack --fingerprint [<pack.hsh> [<container> [node_mask] [flags]]]
 
 Translate one native console container into a one-entry pack, merge packs,
@@ -64,6 +65,11 @@ prints the values it bakes in on its first line.
   [node_mask] [flags]      Key arguments for <container> (default 0 0).
 
   --merge                  Merge translated containers into an existing pack.
+
+  --keys                   Print one line per manifest row and node mask (the
+                           row's and 1): <container> <stage> <mask> <flags>
+                           <key_hex>, using the same profile and flags as a
+                           merge. For coverage checks against runtime misses.
 
   --merge-manifest rows are tab-separated: <container> <node_mask> <flags>
   [<expected-key>]. A row that cannot be parsed, read, translated or
@@ -430,6 +436,9 @@ enum Command {
         node_mask: u32,
         pso_flags: u32,
     },
+    Keys {
+        manifest: PathBuf,
+    },
     Help,
 }
 
@@ -472,6 +481,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, &'static st
             output: output.into(),
             existing: existing.into(),
             containers: args.collect(),
+        });
+    }
+    if args.next_if(|arg| arg == "--keys").is_some() {
+        let Some(manifest) = args.next() else {
+            return Err("usage: native_pack --keys <manifest.tsv>");
+        };
+        return Ok(Command::Keys {
+            manifest: manifest.into(),
         });
     }
     if args.next_if(|arg| arg == "--merge-manifest").is_some() {
@@ -528,6 +545,7 @@ fn canonical_output(path: &Path) -> Result<PathBuf, String> {
 
 fn reject_aliases(command: &Command) -> Result<(), String> {
     match command {
+        Command::Keys { .. } => {}
         Command::Single { input, output, .. } => {
             let input = canonical(input)?;
             if input == canonical_output(output)? {
@@ -686,6 +704,7 @@ fn run(args: impl Iterator<Item = String>) -> ExitCode {
             manifest,
             allow_partial,
         } => return merge_manifest(output, existing, manifest, allow_partial),
+        Command::Keys { manifest } => return keys(manifest),
         Command::Fingerprint { .. } | Command::Help => unreachable!("handled above"),
     }
     ExitCode::SUCCESS
@@ -975,6 +994,55 @@ fn manifest_row(line: &str, line_number: usize) -> Result<Option<ManifestRow>, S
 /// Parse the whole manifest before the merge touches the builder. A malformed
 /// data row is a usage error, not a `RowResult`, so it is reported by name and
 /// is not rescued by `--allow-partial`.
+/// Print the pipeline key every manifest row would merge under, for the row's
+/// node mask and for mask 1 (the runtime's graphics request).
+fn keys(manifest: PathBuf) -> ExitCode {
+    let profile = default_profile();
+    riptide_render::host::apply(profile);
+    let text = match std::fs::read_to_string(&manifest) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("NATIVE-PACK read manifest {}: {error}", manifest.display());
+            return ExitCode::from(2);
+        }
+    };
+    let rows = match parse_manifest(&text) {
+        Ok(rows) => rows,
+        Err(error) => {
+            eprintln!("NATIVE-PACK {error}");
+            return ExitCode::from(1);
+        }
+    };
+    for row in rows {
+        let container = match std::fs::read(&row.input) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        let Some(stage) = riptide_pack::native_stage(&container) else {
+            continue;
+        };
+        let mut masks = vec![row.node_mask];
+        if !masks.contains(&1) {
+            masks.push(1);
+        }
+        for mask in masks {
+            let Some(key) =
+                native_pack_key_for_profile(profile, stage, &container, mask, row.pso_flags)
+            else {
+                continue;
+            };
+            let hex: String = key.hash.iter().map(|byte| format!("{byte:02x}")).collect();
+            println!(
+                "{}\t{:?}\t{mask}\t{}\t{hex}",
+                row.input.display(),
+                stage,
+                row.pso_flags
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn parse_manifest(text: &str) -> Result<Vec<ManifestRow>, String> {
     let mut rows = Vec::new();
     for (index, line) in text.lines().enumerate() {
