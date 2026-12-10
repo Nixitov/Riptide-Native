@@ -8247,6 +8247,54 @@ fn observe_cell_source(offset: u64, cell: u64, words: [u32; 8]) -> bool {
     sources.observe(offset, cell, words)
 }
 
+/// Forget content-map entries whose host descriptor names released bytes, so a
+/// later translation of the same console cell cannot re-install them.
+fn forget_retired_translations(
+    map: &mut HashMap<DescKey, HostDescriptor>,
+    retired: &[[u32; 8]],
+) -> usize {
+    let before = map.len();
+    map.retain(|_, entry| !retired.contains(&entry.words));
+    before - map.len()
+}
+
+/// Forget target-map entries whose value is the released host resource.
+fn forget_targets_naming(targets: &mut HashMap<u64, usize>, host: usize) -> usize {
+    let before = targets.len();
+    targets.retain(|_, value| *value != host);
+    before - targets.len()
+}
+
+/// View handles whose host backing was retired. A clear on one of these skips
+/// instead of returning E_INVALIDARG, which a foreign handle still gets.
+static RETIRED_VIEWS: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
+
+fn retired_views() -> &'static Mutex<std::collections::HashSet<u64>> {
+    RETIRED_VIEWS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Remove the target views naming `host` from the bind map and remember their
+/// handles, so a later clear knows the view was retired rather than foreign.
+fn retire_target_views(host: usize) -> usize {
+    let mut targets = rtv_resources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut views = retired_views()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut retired = 0;
+    targets.retain(|handle, value| {
+        if *value == host {
+            views.insert(*handle);
+            retired += 1;
+            false
+        } else {
+            true
+        }
+    });
+    retired
+}
+
 /// Null every host descriptor cell still naming a resource about to be
 /// released, and retire its words so a mirror cannot restore them. A cell
 /// rewritten since the record was made is left alone.
@@ -8276,6 +8324,21 @@ fn null_cells_naming(host: usize) -> u64 {
     }
     if words.is_empty() {
         return 0;
+    }
+    // The content map and the target map name the same bytes: a re-used cell
+    // must translate to whatever resource owns its GPU address now, not copy
+    // this host descriptor back, and a bind must not read the dead host.
+    {
+        let mut translations = desc_translations()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        forget_retired_translations(&mut translations, &words);
+    }
+    {
+        let mut targets = rtv_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        forget_targets_naming(&mut targets, host);
     }
     retire_host_words(&words);
     let mut nulled = 0;
@@ -8556,6 +8619,9 @@ fn note_console_descriptor(
             view,
         },
     );
+    // Every view kind (SRV/UAV/RTV/DSV) must be nulled before its host resource
+    // is released, or a later list Close carries a descriptor of freed memory.
+    note_named_cell(host_handle, words, host);
     let mut map = desc_translations()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -9886,6 +9952,7 @@ fn translate_console_cell_inner(
     });
     if let Some(entry) = entry
         && kind_hint.heap_kind().is_some_and(|heap| entry.kind == heap)
+        && !host_words_retired(&entry.words)
     {
         return HostCellPlan::Copy(entry);
     }
@@ -10209,7 +10276,9 @@ fn translate_mirrored_cell(
 #[cfg(test)]
 mod desc_translate_tests {
     use super::{
-        CellKind, ResourceDesc, descriptor_key, note_console_descriptor, srv_desc_for_resource,
+        CellKind, HostCellPlan, HostDescriptor, ResourceDesc, descriptor_key,
+        forget_retired_translations, forget_targets_naming, note_console_descriptor,
+        retire_host_words, revive_host_words, srv_desc_for_resource, translate_console_cell,
         translate_mirrored_cell, translated_cell, write_host_cell,
     };
     use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -10286,6 +10355,61 @@ mod desc_translate_tests {
     fn a_content_key_is_built_from_the_console_words() {
         assert_eq!(descriptor_key(&[1, 2, 3]), descriptor_key(&[1, 2, 3, 0]));
         assert_ne!(descriptor_key(&[1, 2, 3]), descriptor_key(&[1, 2, 4]));
+    }
+
+    #[test]
+    fn a_retired_host_descriptor_is_not_copied_from_the_content_map() {
+        let _guard = setup();
+        let console = [0x1111u32, 0x2222, 0x3333, 0x4444, 0, 0, 0, 0];
+        let words = [0xa1u32, 0xb2, 0xc3, 0xd4, 0, 0, 0, 0];
+        super::desc_translations()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                descriptor_key(&console),
+                HostDescriptor {
+                    device: 1,
+                    kind: 0,
+                    words,
+                },
+            );
+        assert!(matches!(
+            translate_console_cell(&console, CellKind::Srv, None),
+            HostCellPlan::Copy(entry) if entry.words == words
+        ));
+        retire_host_words(&[words]);
+        assert!(!matches!(
+            translate_console_cell(&console, CellKind::Srv, None),
+            HostCellPlan::Copy(entry) if entry.words == words
+        ));
+        revive_host_words(words);
+    }
+
+    #[test]
+    fn retirement_purges_content_map_entries_for_its_host_words() {
+        let mut map = std::collections::HashMap::new();
+        let retired = super::DescKey([1; super::DESC_KEY_BYTES]);
+        let live = super::DescKey([2; super::DESC_KEY_BYTES]);
+        let entry = |words: [u32; 8]| HostDescriptor {
+            device: 1,
+            kind: 0,
+            words,
+        };
+        map.insert(retired, entry([9; 8]));
+        map.insert(live, entry([8; 8]));
+        assert_eq!(forget_retired_translations(&mut map, &[[9; 8]]), 1);
+        assert!(!map.contains_key(&retired));
+        assert!(map.contains_key(&live));
+    }
+
+    #[test]
+    fn retirement_forgets_target_map_entries_naming_the_host() {
+        let mut targets = std::collections::HashMap::new();
+        targets.insert(1u64, 0x1000usize);
+        targets.insert(2u64, 0x2000usize);
+        assert_eq!(forget_targets_naming(&mut targets, 0x1000), 1);
+        assert!(!targets.contains_key(&1));
+        assert_eq!(targets.get(&2), Some(&0x2000));
     }
 
     #[test]
@@ -14319,6 +14443,11 @@ fn create_view_impl(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(handle, host_words[..6].try_into().expect("six words"));
+        // A re-created view at the same handle is live again.
+        retired_views()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&handle);
     }
     0
 }
@@ -24113,18 +24242,15 @@ extern "system" fn list_targets(
                 .get(&title)
                 .copied()
                 .unwrap_or(0);
-            // A bound target is a use: refresh its idle clock and revive a
-            // retired backing (the target map then names the new host). A
-            // retired target's map entry still holds the old host pointer, so
-            // the view's title VA is the fallback that finds the wrapper.
-            if resource != 0 {
-                let pointer = resource_pointer_by_host(resource)
-                    .or_else(|| crate::hle::gpu_only::view_title_va(title).and_then(resource_at));
-                if let Some(pointer) = pointer {
-                    stamp_use(pointer, frame_count());
-                    // SAFETY: the registry holds live wrappers.
-                    resource = unsafe { (*pointer).host as usize };
-                }
+            // A bound target is a use: refresh its idle clock. A target whose
+            // host was retired has no wrapper and its cell was nulled; leave it
+            // as the null descriptor rather than naming the dead host.
+            if resource != 0
+                && let Some(pointer) = resource_pointer_by_host(resource)
+            {
+                stamp_use(pointer, frame_count());
+                // SAFETY: the registry holds live wrappers.
+                resource = unsafe { (*pointer).host as usize };
             }
             // SAFETY: checked non-null; the list lives for the call.
             unsafe {
@@ -30214,17 +30340,40 @@ extern "system" fn list_clear_rtv(
         return E_INVALIDARG as u32 as u64;
     }
     let handle = handle as u64;
-    let Some(resource) = rtv_resources()
+    let mapped = rtv_resources()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&handle)
-        .copied()
-    else {
+        .copied();
+    let Some(mut resource) = mapped else {
+        // A retired view's host was released and its cell nulled; the console
+        // content is not preserved on revive either, so the clear is a no-op.
+        // A handle we never mapped stays the named E_INVALIDARG.
+        if retired_views()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&handle)
+        {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                eprintln!(
+                    "D3D12-LIST ClearRenderTargetView skipped retired handle={handle:#x} (host backing released)"
+                );
+            }
+            return S_OK as u32 as u64;
+        }
         eprintln!(
             "D3D12-LIST ClearRenderTargetView handle={handle:#x} is not a host RTV -> E_INVALIDARG"
         );
         return E_INVALIDARG as u32 as u64;
     };
+    if resource != 0
+        && let Some(pointer) = resource_pointer_by_host(resource)
+    {
+        stamp_use(pointer, frame_count());
+        // SAFETY: the registry holds live wrappers.
+        resource = unsafe { (*pointer).host as usize };
+    }
     if resource == 0 {
         eprintln!(
             "D3D12-LIST ClearRenderTargetView handle={handle:#x} is a null RTV -> E_INVALIDARG"
@@ -34541,15 +34690,13 @@ fn retirement_eligible(
     covered && retirement_due(last_use, frame, frames, submits_now)
 }
 
-/// Whether `[new_start, new_end)` fully contains `[old_start, old_end)`. This is
-/// the stated safety rule: a newer placement that fully covers the old console
-/// range replaced it. Strict containment is 4,660 backings / 463 MB in the
-/// screen-long-c measurement; the 3.47 GiB figure counted any overlapping
-/// placement, which also retired backings a later descriptor still named and
-/// crashed at present 340, so the narrower rule stays.
+/// Whether `[a_start, a_end)` and `[b_start, b_end)` intersect. This is the rule
+/// behind the 3.47 GiB measurement: the title streams a new resource into the
+/// same pool region, so a newer placement overlaps the old console range
+/// without necessarily containing it.
 #[cfg(test)]
-fn range_covered(new_start: u64, new_end: u64, old_start: u64, old_end: u64) -> bool {
-    new_end > new_start && new_start <= old_start && new_end >= old_end
+fn range_overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_end > a_start && b_end > b_start && a_start < b_end && b_start < a_end
 }
 
 /// The console range a registered backing covers. A texture's console
@@ -34700,7 +34847,9 @@ fn retire_title_backing(resource: *mut ResourceObject) -> bool {
         return false;
     }
     // A live descriptor cell may still name this host resource. Null those
-    // cells before the memory goes away.
+    // cells before the memory goes away; the target map drops the views first
+    // and remembers them so a later clear can skip instead of failing.
+    retire_target_views(host as usize);
     null_cells_naming(host as usize);
     // SAFETY: clear the host pointer so nothing can release it twice; the
     // wrapper stays registered and is marked retired for revival.
@@ -34763,9 +34912,11 @@ const RETIRE_PER_SCAN: u64 = 512;
 
 static RETIRE_SCAN_FRAME: AtomicU64 = AtomicU64::new(0);
 
-/// One bounded coverage sweep per frame. Walking the registry by ascending
-/// start through a Fenwick tree over registration order answers "is this range
-/// inside a newer live placement" in `O(n log n)` for the whole registry.
+/// One bounded overlap sweep per frame. A Fenwick tree over registration order
+/// answers "does a newer live placement overlap this console range" in
+/// `O(n log n)`. Retirement removes every descriptor cell naming the host first
+/// (`null_cells_naming`), so the overlap set from the 3.47 GiB measurement is
+/// safe: a re-used cell translates to the current resource at its VA.
 fn retire_superseded_backings() {
     let frame = frame_count();
     if frame == 0 {
@@ -34814,47 +34965,48 @@ fn retire_superseded_backings() {
         return;
     }
     placements.sort_unstable_by_key(|placement| placement.0);
+    // One query per placement, processed by ascending end: by then every
+    // placement whose start is before that end has been added to the tree.
+    let mut queries: Vec<usize> = (0..placements.len()).collect();
+    queries.sort_unstable_by_key(|&query| placements[query].1);
     let frames = retire_frames();
     let submits_now = SUBMITS.load(Ordering::Relaxed);
     let mut tree = vec![0u64; len + 1];
     let mut retired = 0u64;
-    let mut index = 0usize;
-    while index < placements.len() && retired < RETIRE_PER_SCAN {
-        let start = placements[index].0;
-        let mut group_end = index;
-        while group_end < placements.len() && placements[group_end].0 == start {
-            let (_, range_end, order) = placements[group_end];
-            fenwick_raise(&mut tree, len - order, range_end);
-            group_end += 1;
+    let mut added = 0usize;
+    for query in queries {
+        if retired >= RETIRE_PER_SCAN {
+            break;
         }
-        for placement in &placements[index..group_end] {
-            if retired >= RETIRE_PER_SCAN {
-                break;
-            }
-            let (_, range_end, order) = *placement;
-            let covered = fenwick_max(&tree, len - order - 1) >= range_end;
-            if !covered {
-                continue;
-            }
-            let pointer = pointers[order] as *mut ResourceObject;
-            // SAFETY: the snapshot entry is a live registered wrapper.
-            let object = unsafe { &*pointer };
-            if object.loader_owned || object.page_key != 0 || object.host.is_null() {
-                continue;
-            }
-            let last_use = retirement()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .last_use
-                .get(&(pointer as usize))
-                .copied();
-            if retirement_eligible(true, last_use, frame, frames, submits_now)
-                && retire_title_backing(pointer)
-            {
-                retired += 1;
-            }
+        let (start, end, order) = placements[query];
+        while added < placements.len() && placements[added].0 < end {
+            let (_, other_end, other_order) = placements[added];
+            fenwick_raise(&mut tree, len - other_order, other_end);
+            added += 1;
         }
-        index = group_end;
+        // A newer placement (higher registration order) whose start is before
+        // this range's end overlaps it when its own end is past this start.
+        let overlapped = fenwick_max(&tree, len - order - 1) > start;
+        if !overlapped {
+            continue;
+        }
+        let pointer = pointers[order] as *mut ResourceObject;
+        // SAFETY: the snapshot entry is a live registered wrapper.
+        let object = unsafe { &*pointer };
+        if object.loader_owned || object.page_key != 0 || object.host.is_null() {
+            continue;
+        }
+        let last_use = retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .last_use
+            .get(&(pointer as usize))
+            .copied();
+        if retirement_eligible(true, last_use, frame, frames, submits_now)
+            && retire_title_backing(pointer)
+        {
+            retired += 1;
+        }
     }
 }
 
@@ -34897,10 +35049,11 @@ mod retirement_tests {
     }
 
     #[test]
-    fn a_newer_range_that_fully_covers_the_old_one_supersedes_it() {
-        assert!(range_covered(0x1000, 0x3000, 0x1800, 0x2800));
-        assert!(!range_covered(0x1000, 0x2000, 0x1800, 0x2800));
-        assert!(!range_covered(0x2000, 0x3000, 0x1000, 0x2800));
+    fn a_newer_range_that_overlaps_the_old_one_supersedes_it() {
+        assert!(range_overlaps(0x1000, 0x3000, 0x1800, 0x2800));
+        assert!(range_overlaps(0x1000, 0x2000, 0x1800, 0x2800));
+        assert!(!range_overlaps(0x1000, 0x1800, 0x1800, 0x2800));
+        assert!(!range_overlaps(0x2000, 0x3000, 0x1000, 0x1800));
     }
 
     #[test]
