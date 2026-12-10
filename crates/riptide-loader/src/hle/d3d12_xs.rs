@@ -37286,11 +37286,10 @@ fn create_gpu_local_resource(
     let created = RESOURCES_GPU_LOCAL.fetch_add(1, Ordering::Relaxed) + 1;
     if gpu_only_eligible(&requested, &page) {
         note_gpu_only_eligible(info_size);
-        crate::hle::gpu_only::track(
+        crate::hle::gpu_only::note_pending(
             address as usize,
             (address as usize).saturating_add(info_size as usize),
             host_resource as usize,
-            PAGE_READWRITE,
         );
     }
     RESOURCE_BYTES.fetch_add(info_size, Ordering::Relaxed);

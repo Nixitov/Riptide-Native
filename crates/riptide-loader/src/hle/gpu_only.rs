@@ -42,12 +42,64 @@ struct Tracked {
     end: usize,
     protect: u32,
     host: usize,
+    /// True once a GPU write to the host resource has been observed since the
+    /// range was tracked; only then may a fault be rebuilt from the GPU.
+    written: bool,
+}
+
+pub(crate) static FIRST_TOUCH_CPU: AtomicU64 = AtomicU64::new(0);
+
+/// Register a range to release once the title commits its pages. Called at
+/// host-resource creation, when the pages are still `Reserved`.
+pub(crate) fn note_pending(start: usize, end: usize, host: usize) {
+    if !enabled() || start >= end {
+        return;
+    }
+    let start = start & !0xfff;
+    let end = (end + 0xfff) & !0xfff;
+    table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending
+        .insert(start, Pending { end, host });
+}
+
+/// The title committed `[start, end)`: discard the part that belongs to a
+/// pending eligible resource and track it.
+pub(crate) fn on_pages_mapped(start: usize, end: usize) {
+    if !enabled() || start >= end {
+        return;
+    }
+    let overlaps: Vec<(usize, usize, usize)> = {
+        let table = table().lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .pending
+            .range(..end)
+            .filter(|(_, p)| p.end > start)
+            .map(|(s, p)| (*s, p.end, p.host))
+            .collect()
+    };
+    for (pstart, pend, host) in overlaps {
+        let lo = pstart.max(start);
+        let hi = pend.min(end);
+        if lo < hi {
+            track(lo, hi, host, PAGE_READWRITE);
+        }
+    }
 }
 
 type Fill = unsafe fn(host: usize, destination: *mut u8, len: usize) -> bool;
 
+/// A host resource whose pages are not committed yet. When the title maps
+/// them, `on_pages_mapped` discards the newly committed interior.
+struct Pending {
+    end: usize,
+    host: usize,
+}
+
 struct Table {
     ranges: BTreeMap<usize, Tracked>,
+    pending: BTreeMap<usize, Pending>,
     fill: Option<Fill>,
 }
 
@@ -56,6 +108,7 @@ fn table() -> &'static Mutex<Table> {
     TABLE.get_or_init(|| {
         Mutex::new(Table {
             ranges: BTreeMap::new(),
+            pending: BTreeMap::new(),
             fill: None,
         })
     })
@@ -102,6 +155,7 @@ pub(crate) fn track(start: usize, end: usize, host: usize, protect: u32) -> bool
                 end,
                 protect,
                 host,
+                written: false,
             },
         );
     }
@@ -139,6 +193,19 @@ pub(crate) fn untrack(start: usize, end: usize) {
                 &mut old,
             )
         };
+    }
+}
+
+/// Mark the range holding `address` as GPU-written, so a later CPU fault is
+/// rebuilt from the readback rather than handed back empty.
+pub(crate) fn mark_gpu_written(address: usize) {
+    let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
+    let key = guard.ranges.range(..=address).next_back().map(|(k, _)| *k);
+    if let Some(k) = key
+        && let Some(tracked) = guard.ranges.get_mut(&k)
+        && address < tracked.end
+    {
+        tracked.written = true;
     }
 }
 
@@ -182,6 +249,21 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     };
     let started = std::time::Instant::now();
     let len = end - start;
+    let written = table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ranges
+        .get(&start)
+        .is_some_and(|t| t.written);
+    if !written {
+        // The CPU (or our own upload) is the producer: this is the title's
+        // first touch, so hand the pages back instead of reading the GPU.
+        let mut old = 0u32;
+        unsafe { VirtualProtect(start as *const _, len, protect, &mut old) };
+        untrack(start, end);
+        FIRST_TOUCH_CPU.fetch_add(1, Ordering::Relaxed);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     let mut old = 0u32;
     unsafe { VirtualProtect(start as *const _, len, PAGE_READWRITE, &mut old) };
     let fill = table()
@@ -230,6 +312,19 @@ pub(crate) fn handle_fault_for_test(address: usize) -> bool {
         return false;
     };
     let len = end - start;
+    let written = table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ranges
+        .get(&start)
+        .is_some_and(|t| t.written);
+    if !written {
+        let mut old = 0u32;
+        unsafe { VirtualProtect(start as *const _, len, protect, &mut old) };
+        untrack(start, end);
+        FIRST_TOUCH_CPU.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
     let mut old = 0u32;
     unsafe { VirtualProtect(start as *const _, len, PAGE_READWRITE, &mut old) };
     let fill = table().lock().unwrap_or_else(|e| e.into_inner()).fill;
@@ -277,6 +372,7 @@ mod tests {
         unsafe { std::ptr::write_bytes(page, 0x11, PAGE) };
         set_fill_provider(fill);
         assert!(track(page as usize, page as usize + PAGE, 0, PAGE_READWRITE));
+        mark_gpu_written(page as usize);
         assert!(handle_fault_for_test(page as usize));
         let bytes = unsafe { std::slice::from_raw_parts(page, 16) };
         assert!(bytes.iter().all(|&b| b == 0x5A), "rebuilt from the mock readback");
@@ -298,5 +394,37 @@ mod tests {
     #[test]
     fn an_untracked_address_is_not_ours() {
         assert!(!handle_fault_for_test(0x1000));
+    }
+
+    #[test]
+    fn a_pending_range_is_tracked_when_its_pages_are_mapped() {
+        let page = scratch();
+        note_pending(page as usize, page as usize + PAGE, 0);
+        on_pages_mapped(page as usize, page as usize + PAGE);
+        let before = FIRST_TOUCH_CPU.load(Ordering::Relaxed);
+        assert!(handle_fault_for_test(page as usize), "tracked after the map");
+        assert!(
+            FIRST_TOUCH_CPU.load(Ordering::Relaxed) > before,
+            "a never-written range is a first touch"
+        );
+        unsafe { std::ptr::write_bytes(page, 0x44, PAGE) };
+    }
+
+    #[test]
+    fn a_first_touch_is_not_rebuilt_from_the_gpu() {
+        unsafe fn fill(_host: usize, destination: *mut u8, len: usize) -> bool {
+            unsafe { std::ptr::write_bytes(destination, 0x5A, len) };
+            true
+        }
+        let page = scratch();
+        set_fill_provider(fill);
+        note_pending(page as usize, page as usize + PAGE, 0);
+        on_pages_mapped(page as usize, page as usize + PAGE);
+        assert!(handle_fault_for_test(page as usize));
+        let bytes = unsafe { std::slice::from_raw_parts(page, 8) };
+        assert!(
+            bytes.iter().all(|&b| b != 0x5A),
+            "the CPU is the producer; no GPU readback on a first touch"
+        );
     }
 }

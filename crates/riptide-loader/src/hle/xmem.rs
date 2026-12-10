@@ -2296,6 +2296,10 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void
         index += run;
     }
     drop(map);
+    crate::hle::gpu_only::on_pages_mapped(
+        address as usize,
+        (address as usize).saturating_add(map_bytes as usize),
+    );
     if !model_map(address as usize, &numbers) {
         return std::ptr::null_mut();
     }
