@@ -568,3 +568,23 @@ diverge); (b) add a 4-lane fold (new translator work, high risk); (c) keep
 WARP for unit/integration paths that do not use a pack. The bench cannot be
 declared representative until (a) or (b) exists; no further runs were made.
 
+
+### WARP bench is green (pack-warp-2 + WARP-SKIP)
+
+Recipe (WARP only, environment identical to a default real run):
+- pack: C:\\Users\\Nix\\AppData\\Local\\Temp\\opencode\\pack-warp-2.hsh`n- env: RIPTIDE_NATIVE_PACK=<pack> VICTORY_VIEW_HEAP_LIMIT=802815`n- launch: 	ools\\run-bounded.ps1 -Exe <game> -Cache <dir> -Warp`n- the flag file <cache>\\warp.flag plus the env carries the request; the loader
+  asserts the adapter is vendor 0x1414 and sets HOST_IS_WARP only then.
+- on WARP, compute entries are returned as pack misses (WARP-SKIP) because the
+  translator floor is wave32 and WARP's WaveLaneCountMax is 4; graphics,
+  binds, barriers, descriptors and releases are still exercised.
+
+Results: control 600 frames, no removal/crash, 62,857 misses over 8,659
+distinct keys, 5,407 WARP-SKIP log lines. GBV 150: clean apart from the known
+646 x1, 527 x8, 822 x2.
+
+The descriptor slice-2 pair was not run: 1508b83b contains the key fix but
+
+ot the WARP-SKIP commit, and cherry-picking e2b063c conflicts in the same
+PSO/lookup code. The helper's two commits need to land on the bench branch
+(or vice versa) before the pair; no hand resolution was attempted.
+
