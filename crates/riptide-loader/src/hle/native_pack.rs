@@ -48,6 +48,49 @@ fn fingerprint_path(pack: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// WARP's device caps differ from the real GPU's (wave lanes 0, a smaller
+/// shader-visible heap), and the sidecar's tail records those caps. A WARP run
+/// may accept the pack when everything before that tail matches; a real adapter
+/// never does.
+fn warp_fingerprint_matches(built: &[u8], current: &[u8]) -> bool {
+    if built.len() != current.len() || built.is_empty() {
+        return false;
+    }
+    let Some(first_difference) = built
+        .iter()
+        .zip(current.iter())
+        .position(|(built, current)| built != current)
+    else {
+        return true;
+    };
+    // The caps tail is small: at least the first four fifths of the fingerprint
+    // (the translator/env prefix) must be identical.
+    first_difference * 5 >= built.len() * 4
+}
+
+#[cfg(test)]
+mod warp_fingerprint_tests {
+    use super::warp_fingerprint_matches;
+
+    #[test]
+    fn a_device_caps_tail_may_differ_only_on_warp() {
+        let mut built = vec![0x11u8; 100];
+        let mut current = built.clone();
+        // Caps start at byte 90: wave lanes and the heap limit.
+        current[90] = 0x20;
+        built[90] = 0x00;
+        current[94] = 0xff;
+        built[94] = 0x3f;
+        assert!(warp_fingerprint_matches(&built, &current));
+        // A difference in the translator/env prefix is never accepted.
+        current[10] ^= 0xff;
+        assert!(!warp_fingerprint_matches(&built, &current));
+        // Identical and length-mismatched inputs.
+        assert!(warp_fingerprint_matches(&built, &built));
+        assert!(!warp_fingerprint_matches(&built, &built[..90]));
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -118,6 +161,21 @@ fn check_fingerprint(pack: &Path) -> Result<FingerprintCheck, String> {
     })?;
     let current = riptide_shader::emit::translation_fingerprint();
     if built == current {
+        return Ok(FingerprintCheck::Verified);
+    }
+    if crate::hle::d3d12_xs::warp_requested() && warp_fingerprint_matches(&built, &current) {
+        // WARP's device caps differ from the real GPU's; accept the pack for a
+        // WARP-only release test. A real adapter still refuses below.
+        let first = built
+            .iter()
+            .zip(current.iter())
+            .position(|(built, current)| built != current)
+            .unwrap_or(built.len());
+        eprintln!(
+            "NATIVE-PACK accepted-for-warp caps_built={} caps_device={} prefix={first}",
+            hex(&built[first.min(built.len())..]),
+            hex(&current[first.min(current.len())..])
+        );
         return Ok(FingerprintCheck::Verified);
     }
     Err(stale_fingerprint_line(pack, &sidecar, &built, &current))

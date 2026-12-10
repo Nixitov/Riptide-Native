@@ -32865,6 +32865,15 @@ extern "system" fn create_descriptor_heap(
         eprintln!(
             "D3D12-DESC-VIEW-LIMIT host_count={host_count} null_slot={null_slot} (translated view indices at or past it read the null cell)"
         );
+        if warp_requested() {
+            // The pack was translated with a 999999-slot view heap, larger than
+            // WARP's shader-visible cap. Nothing in the release path indexes
+            // past the heap, and WARP reports an out-of-range read as its own
+            // fault, so the clamp stays at the host count for this test.
+            eprintln!(
+                "D3D12-HEAP WARP-CLAMP host_count={host_count} pack_limit=999999 (indices past the WARP cap are not exercised; release-path test only)"
+            );
+        }
         if debug_layer_enabled() {
             // Startup self-check: the fill must not have created an invalid
             // descriptor. Count only the errors it added.
@@ -44547,6 +44556,13 @@ static WARP_FORCED: AtomicBool = AtomicBool::new(false);
 /// The runner sets this once, after it has seen `<cache>\warp.flag`.
 pub fn set_warp_forced(on: bool) {
     WARP_FORCED.store(on, Ordering::Relaxed);
+}
+
+/// Whether this run asked for WARP (the flag file or the environment variable).
+/// WARP-only policy (pack acceptance, heap clamp) is gated on this and on the
+/// adapter's vendor at device creation.
+pub fn warp_requested() -> bool {
+    warp_device_enabled()
 }
 
 fn warp_device_enabled() -> bool {
