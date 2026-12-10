@@ -24894,6 +24894,164 @@ fn maybe_composite_state(
     }
 }
 
+/// The registry position (creation order) and description of a host resource.
+fn registry_entry(host: *mut c_void) -> Option<(usize, u64, u64, ResourceDesc)> {
+    if host.is_null() {
+        return None;
+    }
+    let registry = resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    registry
+        .iter()
+        .position(|&entry| {
+            let pointer = entry as *const ResourceObject;
+            // SAFETY: the registry holds live wrappers.
+            !pointer.is_null() && unsafe { (*pointer).host } == host
+        })
+        .map(|index| {
+            let pointer = registry[index] as *const ResourceObject;
+            // SAFETY: the registry holds live wrappers.
+            let resource = unsafe { &*pointer };
+            (
+                index,
+                resource.title_address,
+                resource.gpu_address,
+                resource.desc,
+            )
+        })
+}
+
+/// Every wrapper whose title address is `title`, in creation order:
+/// `(registry index, host resource, gpu address)`.
+fn registry_at_title(title: u64) -> Vec<(usize, usize, u64)> {
+    if title == 0 {
+        return Vec::new();
+    }
+    let registry = resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    registry
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &entry)| {
+            let pointer = entry as *const ResourceObject;
+            if pointer.is_null() {
+                return None;
+            }
+            // SAFETY: the registry holds live wrappers.
+            let resource = unsafe { &*pointer };
+            (resource.title_address == title).then_some((
+                index,
+                resource.host as usize,
+                resource.gpu_address,
+            ))
+        })
+        .collect()
+}
+
+fn registry_len() -> usize {
+    resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .len()
+}
+
+fn composite_va_enabled(setting: Option<&str>) -> bool {
+    setting.is_some_and(|value| value.trim() == "1")
+}
+
+/// `RIPTIDE_COMPOSITE_VA=1`: one line set that names the resource the
+/// present-offscreen stopgap copies and the resource behind the composite's
+/// cell 1, by title VA, host pointer and registry creation order. A record whose
+/// host is not the newest wrapper at its title VA is stale (a placed resource
+/// reused the address).
+fn maybe_composite_va(this: *mut ListObject, native: &crate::hle::native_bind::ListNative) {
+    if !composite_va_enabled(std::env::var("RIPTIDE_COMPOSITE_VA").ok().as_deref()) {
+        return;
+    }
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let present_off = LAST_OFFSCREEN_TARGET.load(Ordering::Relaxed) as *mut c_void;
+    let describe = |host: *mut c_void| -> String {
+        match registry_entry(host) {
+            Some((index, title, gpu, desc)) => format!(
+                "host={host:p} title={title:#x} gpu={gpu:#x} reg={index}/{} dim={} fmt={} {}x{} flags={:#x}",
+                registry_len(),
+                desc.dimension,
+                desc.format,
+                desc.width,
+                desc.height,
+                desc.flags
+            ),
+            None => format!("host={host:p} unregistered"),
+        }
+    };
+    eprintln!(
+        "COMPOSITE-VA frame={} present_off={}",
+        frame_count(),
+        describe(present_off)
+    );
+    let Ok(crate::hle::native_bind::BindDwords::Ready(dwords)) = native.binding.dwords_for_bind()
+    else {
+        eprintln!("COMPOSITE-VA cell1 b0 deferred");
+        return;
+    };
+    // SAFETY: the list is live for the draw.
+    let heap = unsafe { (*this).heap_record };
+    let offset = u64::from(dwords.get(8).copied().unwrap_or(0));
+    let stride = u64::from(heap.stride.max(1));
+    let at = heap
+        .host_start
+        .saturating_add(offset)
+        .saturating_add(stride);
+    if !desc_readable(at as usize, 32) {
+        eprintln!("COMPOSITE-VA cell1 unreadable at={at:#x}");
+        return;
+    }
+    // SAFETY: the 32 bytes were checked readable.
+    let words = unsafe { std::ptr::read_unaligned(at as *const [u32; 8]) };
+    let record = host_cell_known(words).or_else(|| {
+        srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&words)
+            .copied()
+    });
+    match record {
+        Some(record) => {
+            let wrappers = registry_at_title(record.title);
+            let newest = wrappers.iter().map(|(index, _, _)| *index).max();
+            let record_reg = registry_entry(record.host as *mut c_void).map(|entry| entry.0);
+            let current = resource_at(record.title).map(|pointer| {
+                // SAFETY: the registry holds live wrappers.
+                unsafe { ((*pointer).host as usize, (*pointer).title_address) }
+            });
+            eprintln!(
+                "COMPOSITE-VA cell1 words={words:08x?} record_host={:#x} record_title={:#x} record_reg={record_reg:?} newest_at_title={newest:?} wrappers_at_title={} current={current:?} present_is_record={} title_is_present={} view={}",
+                record.host,
+                record.title,
+                wrappers.len(),
+                record.host as *mut c_void == present_off,
+                record.title
+                    == registry_entry(present_off)
+                        .map(|entry| entry.1)
+                        .unwrap_or(0),
+                record.view.is_some(),
+            );
+            for (index, host, gpu) in wrappers {
+                eprintln!(
+                    "COMPOSITE-VA cell1 wrapper reg={index} host={host:#x} gpu={gpu:#x} record={}",
+                    host == record.host
+                );
+            }
+        }
+        None => eprintln!("COMPOSITE-VA cell1 words={words:08x?} no record"),
+    }
+}
+
 /// Read `len` bytes at `gpu` from the memory the device sees: a loader constant
 /// upload's persistent mapping, or the title's mapped shadow. Labels the source
 /// so a stale copy is visible.
@@ -26754,6 +26912,7 @@ fn draw_rectangles(
             expanded.len() / stride as usize,
             stride,
         );
+        maybe_composite_va(this, native);
         COMPOSITE_LIST.store(this as usize, Ordering::Relaxed);
         PLANE_HOST.store(target, Ordering::Relaxed);
         let probe = std::env::var_os("RIPTIDE_COMPOSITE_CLEAR_RED").is_some()
