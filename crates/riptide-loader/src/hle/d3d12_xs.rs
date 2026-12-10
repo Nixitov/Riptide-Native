@@ -6682,7 +6682,7 @@ fn mirror_table_range_typed(
             // a host descriptor: the title can copy its own console bytes into
             // it. Only the host-cell set is. A miss falls through to the
             // record-backed translation below.
-            let known_host = host_cell_known(host_words);
+            let known_host = host_cell_known(host_words).is_some();
             if retired {
                 // The resource these bytes named was released, so they are not
                 // a host descriptor any more: keep the cell null instead of
@@ -7287,6 +7287,7 @@ fn note_tail_plan(plan: HostCellPlan) {
     match plan {
         HostCellPlan::Copy(_) => crate::hle::cpu_profile::note_tail_plan_copy(),
         HostCellPlan::HostBytes(_) => crate::hle::cpu_profile::note_tail_plan_host(),
+        HostCellPlan::Rebuild(..) => crate::hle::cpu_profile::note_tail_plan_buffer(),
         HostCellPlan::SrvRecord(_) => crate::hle::cpu_profile::note_tail_plan_srv_record(),
         HostCellPlan::Image(..) => crate::hle::cpu_profile::note_tail_plan_image(),
         HostCellPlan::Buffer(..) => crate::hle::cpu_profile::note_tail_plan_buffer(),
@@ -7952,6 +7953,36 @@ fn dump_nearest_table_resource(label: &'static str, offset: u64, gpu: u64) {
     );
 }
 
+/// One host buffer view's resource range and format. The title's console V#
+/// serves every use (raw, typed, structured, CBV); the host descriptor it
+/// created encodes only the view the title asked for, so the record keeps the
+/// range the loader needs to rebuild a different view over the same bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BufferView {
+    /// Absolute GPU VA of the view's first element.
+    base: u64,
+    count: u32,
+    /// Bytes per element.
+    element: u32,
+    /// StructureByteStride (0 when none).
+    stride: u32,
+    /// Host DXGI format (R32_TYPELESS, 39, for a raw view).
+    format: u32,
+    raw: bool,
+}
+
+impl BufferView {
+    fn kind(self) -> riptide_shader::emit::BufferKind {
+        if self.stride != 0 {
+            riptide_shader::emit::BufferKind::Structured(self.stride)
+        } else if self.raw {
+            riptide_shader::emit::BufferKind::Raw
+        } else {
+            riptide_shader::emit::BufferKind::Typed
+        }
+    }
+}
+
 /// One host descriptor's source resource, keyed by its 8 descriptor dwords.
 /// A title table cell copied from a view can be mapped back to the resource
 /// the shader samples.
@@ -7960,6 +7991,8 @@ struct SrvRecord {
     host: usize,
     title: u64,
     desc: ResourceDesc,
+    /// The view's range when the record is a buffer SRV.
+    view: Option<BufferView>,
 }
 
 static SRV_DESCRIPTORS: OnceLock<Mutex<HashMap<[u32; 8], SrvRecord>>> = OnceLock::new();
@@ -8232,7 +8265,14 @@ fn null_cells_naming(host: usize) -> u64 {
     nulled
 }
 
-fn register_srv_descriptor(resource: *mut ResourceObject, host: *mut c_void, host_handle: u64) {
+/// [`register_srv_descriptor`] with the buffer view's range, so a later bind
+/// whose shader declares a different kind can rebuild the view.
+fn register_srv_descriptor_view(
+    resource: *mut ResourceObject,
+    host: *mut c_void,
+    host_handle: u64,
+    view: Option<BufferView>,
+) {
     if host_handle == 0 || !desc_readable(host_handle as usize, 32) {
         return;
     }
@@ -8254,6 +8294,7 @@ fn register_srv_descriptor(resource: *mut ResourceObject, host: *mut c_void, hos
                 host: host as usize,
                 title,
                 desc,
+                view,
             },
         );
     // The cell now names this resource: a release must null it before the host
@@ -8317,18 +8358,20 @@ fn descriptor_key_prefix(key: DescKey) -> DescKey {
 
 /// Host descriptor cells we created (any kind), keyed by their 32 bytes: a
 /// table cell whose bytes are here is already a host descriptor and must not
-/// be decoded as a console one.
-static HOST_DESCRIPTOR_CELLS: OnceLock<Mutex<HashSet<[u32; 8]>>> = OnceLock::new();
+/// be decoded as a console one. The record also keeps the buffer view, so a
+/// shader that declares a different kind can rebuild it.
+static HOST_DESCRIPTOR_CELLS: OnceLock<Mutex<HashMap<[u32; 8], SrvRecord>>> = OnceLock::new();
 
-fn host_descriptor_cells() -> &'static Mutex<HashSet<[u32; 8]>> {
-    HOST_DESCRIPTOR_CELLS.get_or_init(|| Mutex::new(HashSet::new()))
+fn host_descriptor_cells() -> &'static Mutex<HashMap<[u32; 8], SrvRecord>> {
+    HOST_DESCRIPTOR_CELLS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn host_cell_known(words: [u32; 8]) -> bool {
+fn host_cell_known(words: [u32; 8]) -> Option<SrvRecord> {
     host_descriptor_cells()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .contains(&words)
+        .get(&words)
+        .copied()
 }
 
 /// Which host-bytes record a cell matched, for the composite probe.
@@ -8340,21 +8383,21 @@ fn host_bytes_source(words: [u32; 8]) -> &'static str {
         .is_some_and(|record| resource_pointer_by_host(record.host).is_some());
     if srv {
         "srv-key"
-    } else if host_cell_known(words) {
+    } else if host_cell_known(words).is_some() {
         "host-cell"
     } else {
         "none"
     }
 }
 
-fn note_host_cell(words: [u32; 8]) {
+fn note_host_cell(words: [u32; 8], record: SrvRecord) {
     let mut cells = host_descriptor_cells()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if cells.len() >= DESC_TRANSLATION_CAP {
         cells.clear();
     }
-    cells.insert(words);
+    cells.insert(words, record);
     bump_desc_generation();
 }
 
@@ -8389,14 +8432,29 @@ fn log_decoded_descriptor(desc: std::fmt::Arguments<'_>) {
 
 /// Remember the host descriptor this loader built for a console description.
 /// `host_handle` must hold the finished host descriptor.
-fn note_console_descriptor(key: DescKey, host_handle: u64, kind: u32, device: usize) {
+fn note_console_descriptor(
+    key: DescKey,
+    host_handle: u64,
+    kind: u32,
+    device: usize,
+    host: usize,
+    view: Option<BufferView>,
+) {
     if host_handle == 0 || !desc_readable(host_handle as usize, 32) {
         return;
     }
     // SAFETY: the host heap slot is committed and 32 bytes long.
     let words = unsafe { std::ptr::read_unaligned(host_handle as *const [u32; 8]) };
     note_desc_device(device);
-    note_host_cell(words);
+    note_host_cell(
+        words,
+        SrvRecord {
+            host,
+            title: 0,
+            desc: ResourceDesc::default(),
+            view,
+        },
+    );
     let mut map = desc_translations()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -8566,7 +8624,7 @@ fn create_decoded_image_view(
         crate::hle::cpu_profile::note_tail_fail_validator();
         return false;
     }
-    register_decoded_cell(dst, resource);
+    register_decoded_cell(dst, resource, None);
     true
 }
 
@@ -8582,6 +8640,35 @@ fn buffer_element_bytes(format: u32) -> Option<u32> {
         56 => 2,          // R16_UNORM
         61 => 1,          // R8_UNORM
         _ => return None, // BC and the remaining formats cannot be a buffer view
+    })
+}
+
+/// The buffer view a host view description names, or `None` for a texture.
+/// The words are the host layout: [0] format, [1] dimension, [4..6] first
+/// element, [6] element count, [7] structure stride, [8] flags (RAW = 1).
+fn buffer_view_from_words(words: &[u32], resource_gpu: u64) -> Option<BufferView> {
+    if words.len() < 9 || words.get(1).copied() != Some(1) {
+        return None;
+    }
+    let first = u64::from(words[4]) | (u64::from(words[5]) << 32);
+    let count = words[6];
+    let stride = words[7];
+    let raw = words[8] & 1 != 0;
+    let format = words[0];
+    let element = if stride != 0 {
+        stride
+    } else if raw {
+        4
+    } else {
+        buffer_element_bytes(format)?
+    };
+    Some(BufferView {
+        base: resource_gpu.saturating_add(first.saturating_mul(u64::from(element))),
+        count,
+        element,
+        stride,
+        format,
+        raw,
     })
 }
 
@@ -9112,6 +9199,20 @@ fn create_decoded_buffer_view(
         crate::hle::cpu_profile::note_tail_fail_validator();
         return false;
     }
+    let record_view = BufferView {
+        base: buffer.base,
+        count: u32::try_from(count).unwrap_or(u32::MAX),
+        element: if structure_stride != 0 {
+            structure_stride
+        } else if kind == Some(riptide_shader::emit::BufferKind::Raw) {
+            4
+        } else {
+            buffer_element_bytes(format).unwrap_or(4)
+        },
+        stride: structure_stride,
+        format,
+        raw: kind == Some(riptide_shader::emit::BufferKind::Raw),
+    };
     if create_host_view_staged(
         device as *mut c_void,
         HostViewKind::Srv,
@@ -9127,23 +9228,31 @@ fn create_decoded_buffer_view(
         return false;
     }
     if wrapper.is_null() {
-        register_decoded_cell_host(dst, host_resource);
+        register_decoded_cell_host(dst, host_resource, Some(record_view));
     } else {
-        register_decoded_cell(dst, wrapper);
+        register_decoded_cell(dst, wrapper, Some(record_view));
     }
     true
 }
 
 /// [`register_decoded_cell`] for a loader-owned host buffer with no console
 /// resource wrapper (a constant-upload book or a page-pool backing).
-fn register_decoded_cell_host(dst: u64, host: *mut c_void) {
+fn register_decoded_cell_host(dst: u64, host: *mut c_void, view: Option<BufferView>) {
     if host.is_null() || !desc_readable(dst as usize, 32) {
         return;
     }
     // SAFETY: the cell was checked readable for 32 bytes.
     let words = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
-    note_host_cell(words);
-    register_srv_descriptor(std::ptr::null_mut(), host, dst);
+    note_host_cell(
+        words,
+        SrvRecord {
+            host: host as usize,
+            title: 0,
+            desc: ResourceDesc::default(),
+            view,
+        },
+    );
+    register_srv_descriptor_view(std::ptr::null_mut(), host, dst, view);
 }
 
 /// Create the host CBV for a decoded V# that the shader reads as a constant
@@ -9276,9 +9385,23 @@ fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc)
     }
     // SAFETY: the destination cell was checked readable for 32 bytes.
     let words = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
-    note_host_cell(words);
     // SAFETY: the registry holds live resource wrappers.
-    let host = unsafe { (*resource).host };
+    let (host, title, desc) = unsafe {
+        (
+            (*resource).host,
+            (*resource).title_address,
+            (*resource).desc,
+        )
+    };
+    note_host_cell(
+        words,
+        SrvRecord {
+            host: host as usize,
+            title,
+            desc,
+            view: None,
+        },
+    );
     note_named_cell(dst, words, host as usize);
     crate::hle::cpu_profile::note_tail_cbv();
     true
@@ -9321,16 +9444,30 @@ mod cbv_direct_tests {
 
 /// Register a host cell we just built: its bytes are now a host descriptor and
 /// the DRAW-DIAG SRV map can name its resource.
-fn register_decoded_cell(dst: u64, resource: *mut ResourceObject) {
+fn register_decoded_cell(dst: u64, resource: *mut ResourceObject, view: Option<BufferView>) {
     if !desc_readable(dst as usize, 32) {
         return;
     }
     // SAFETY: the cell was checked readable for 32 bytes.
     let words = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
-    note_host_cell(words);
     // SAFETY: the registry holds live resource wrappers.
-    let host = unsafe { (*resource).host };
-    register_srv_descriptor(resource, host, dst);
+    let (host, title, desc) = unsafe {
+        (
+            (*resource).host,
+            (*resource).title_address,
+            (*resource).desc,
+        )
+    };
+    note_host_cell(
+        words,
+        SrvRecord {
+            host: host as usize,
+            title,
+            desc,
+            view,
+        },
+    );
+    register_srv_descriptor_view(resource, host, dst, view);
 }
 
 /// The canonical host descriptor for console bytes seen at creation.
@@ -9459,6 +9596,9 @@ enum HostCellPlan {
     /// memcpys the host descriptors our view creates wrote, so these are not
     /// console descriptors and must not be decoded or re-created.
     HostBytes([u32; 8]),
+    /// A recorded host buffer view whose declared kind differs from the bound
+    /// shader's: rebuild the view the shader needs over the same bytes.
+    Rebuild(BufferView, riptide_shader::emit::BufferKind),
     /// The title's own SRV create registered these bytes and the resource.
     SrvRecord(SrvRecord),
     /// A GFX10 image descriptor (T#) and the resource its base resolved to.
@@ -9479,6 +9619,7 @@ impl HostCellPlan {
         match self {
             Self::Copy(_) => "copy",
             Self::HostBytes(_) => "host-bytes",
+            Self::Rebuild(..) => "rebuild",
             Self::SrvRecord(_) => "srv-record",
             Self::Image(..) => "image",
             Self::Buffer(..) => "buffer",
@@ -9523,6 +9664,60 @@ fn cell_kind_for(
         0 if prefer_cbv => CellKind::Cbv,
         0 => CellKind::Srv,
         _ => CellKind::Other,
+    }
+}
+
+/// The plan that recreates a recorded buffer view whose declared kind differs
+/// from the shader's. Typed or unknown kinds keep the verbatim host copy: a
+/// typed SRV is already the view the shader wants, and a record with no view
+/// range cannot be rebuilt.
+fn rebuild_buffer_plan(
+    record: &SrvRecord,
+    kind: Option<riptide_shader::emit::BufferKind>,
+) -> Option<HostCellPlan> {
+    let view = record.view?;
+    let kind = kind?;
+    if kind == riptide_shader::emit::BufferKind::Typed || kind == view.kind() {
+        return None;
+    }
+    Some(HostCellPlan::Rebuild(view, kind))
+}
+
+/// The V# that makes `create_decoded_cbv_view` cover the recorded range. The
+/// stride carries the element size so `buffer_bytes` is `count * element`.
+fn rebuild_cbv_desc(view: &BufferView) -> crate::hle::rdna_desc::BufferDesc {
+    crate::hle::rdna_desc::BufferDesc {
+        base: view.base,
+        stride: view.element,
+        num_records: view.count,
+        format: view.format,
+    }
+}
+
+/// The V# for a raw or structured rebuild over the recorded range.
+fn rebuild_srv_desc(
+    view: &BufferView,
+    kind: riptide_shader::emit::BufferKind,
+) -> crate::hle::rdna_desc::BufferDesc {
+    match kind {
+        riptide_shader::emit::BufferKind::Raw => crate::hle::rdna_desc::BufferDesc {
+            base: view.base,
+            stride: 0,
+            num_records: view.count.saturating_mul(view.element).div_ceil(4),
+            format: 39,
+        },
+        riptide_shader::emit::BufferKind::Structured(stride) => crate::hle::rdna_desc::BufferDesc {
+            base: view.base,
+            stride: stride.max(1),
+            num_records: view.count,
+            format: view.format,
+        },
+        _ => crate::hle::rdna_desc::BufferDesc {
+            base: view.base,
+            stride: view.stride,
+            num_records: view.count,
+            format: view.format,
+        },
     }
 }
 
@@ -9573,11 +9768,17 @@ fn translate_console_cell(
     // memcpys these cells; they are not console descriptors.
     if !host_words_retired(&words) {
         if let Some(record) = record() {
-            if resource_pointer_by_host(record.host).is_some() {
+            if resource_pointer_by_host(record.host).is_some() || record.title == 0 {
+                if let Some(plan) = rebuild_buffer_plan(&record, buffer_kind) {
+                    return plan;
+                }
                 return HostCellPlan::HostBytes(words);
             }
             crate::hle::cpu_profile::note_tail_host_copy_dead();
-        } else if host_cell_known(words) {
+        } else if let Some(record) = host_cell_known(words) {
+            if let Some(plan) = rebuild_buffer_plan(&record, buffer_kind) {
+                return plan;
+            }
             return HostCellPlan::HostBytes(words);
         }
     }
@@ -9675,7 +9876,7 @@ fn create_srv_record_view(dst: u64, record: &SrvRecord) -> bool {
         crate::hle::cpu_profile::note_tail_fail_validator();
         return false;
     }
-    register_decoded_cell(dst, resource);
+    register_decoded_cell(dst, resource, record.view);
     true
 }
 
@@ -9740,12 +9941,22 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
             CellKind::Srv => create_decoded_buffer_view(dst, &buffer, buffer_kind),
             CellKind::Other => false,
         },
+        HostCellPlan::Rebuild(view, shader_kind) => match kind {
+            CellKind::Cbv => create_decoded_cbv_view(dst, &rebuild_cbv_desc(&view)),
+            CellKind::Srv => create_decoded_buffer_view(
+                dst,
+                &rebuild_srv_desc(&view, shader_kind),
+                Some(shader_kind),
+            ),
+            CellKind::Other => false,
+        },
         HostCellPlan::Null => false,
     };
     if !wrote {
         match plan {
             HostCellPlan::Copy(_) => crate::hle::cpu_profile::note_tail_fail_copy(),
             HostCellPlan::HostBytes(_) => crate::hle::cpu_profile::note_tail_fail_host(),
+            HostCellPlan::Rebuild(..) => crate::hle::cpu_profile::note_tail_fail_buffer(),
             HostCellPlan::SrvRecord(_) => crate::hle::cpu_profile::note_tail_fail_srv_record(),
             HostCellPlan::Image(..) => crate::hle::cpu_profile::note_tail_fail_image(),
             HostCellPlan::Buffer(..) => crate::hle::cpu_profile::note_tail_fail_buffer(),
@@ -9788,6 +9999,14 @@ fn translate_mirrored_cell(
             wrote
         }
         HostCellPlan::HostBytes(_) => with_descriptor_write(|| apply_console_plan(dst, plan, kind)),
+        HostCellPlan::Rebuild(..) => {
+            crate::hle::cpu_profile::note_desc_decode_buffer();
+            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            if !wrote {
+                crate::hle::cpu_profile::note_desc_decode_no_resource();
+            }
+            wrote
+        }
         HostCellPlan::SrvRecord(record) => {
             let wrote = with_descriptor_write(|| create_srv_record_view(dst, &record));
             if wrote {
@@ -9927,7 +10146,14 @@ mod desc_translate_tests {
         let _guard = setup();
         let console = [0x1122_3344u32, 0x55, 0x66, 0x77];
         let canonical = [0xa1u32, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8];
-        note_console_descriptor(descriptor_key(&console), canonical.as_ptr() as u64, 0, 0);
+        note_console_descriptor(
+            descriptor_key(&console),
+            canonical.as_ptr() as u64,
+            0,
+            0,
+            0,
+            None,
+        );
         let entry = translated_cell(descriptor_key(&console)).expect("a recorded console cell");
         assert_eq!(entry.words, canonical);
 
@@ -9967,7 +10193,14 @@ mod desc_translate_tests {
             16,
         ];
         let canonical = [0xb1u32, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8];
-        note_console_descriptor(descriptor_key(&console), canonical.as_ptr() as u64, 0, 0);
+        note_console_descriptor(
+            descriptor_key(&console),
+            canonical.as_ptr() as u64,
+            0,
+            0,
+            0,
+            None,
+        );
         let entry = translated_cell(descriptor_key(&console[..8])).expect("the 32-byte cell key");
         assert_eq!(entry.words, canonical);
     }
@@ -10043,7 +10276,15 @@ mod desc_translate_tests {
             other => panic!("cell 1 must decode as an image, got {other:?}"),
         }
         drop_fake_texture(fake);
-        super::note_host_cell(cell1);
+        super::note_host_cell(
+            cell1,
+            super::SrvRecord {
+                host: 0,
+                title: 0,
+                desc: ResourceDesc::default(),
+                view: None,
+            },
+        );
         match super::translate_console_cell(&cell1, CellKind::Srv, None) {
             super::HostCellPlan::HostBytes(words) => assert_eq!(words, cell1),
             other => panic!("a recorded host cell must still copy, got {other:?}"),
@@ -10091,7 +10332,15 @@ mod desc_translate_tests {
         // A create that wrote nothing leaves the staging bytes identical; the
         // record helper must reject that, so the console V# still decodes.
         if let Some(words) = super::host_cell_record(console, console) {
-            super::note_host_cell(words);
+            super::note_host_cell(
+                words,
+                super::SrvRecord {
+                    host: 0,
+                    title: 0,
+                    desc: ResourceDesc::default(),
+                    view: None,
+                },
+            );
         }
         match super::translate_console_cell(
             &console,
@@ -10103,6 +10352,76 @@ mod desc_translate_tests {
             }
             other => panic!("a verbatim console copy must still decode as a V#, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_typed_srv_record_rebuilds_the_kind_the_shader_declares() {
+        let _guard = setup();
+        // The composite's cell 0 words, recorded as the title's typed buffer
+        // SRV; the shader wants the same bytes as a CBV, Raw, or typed SRV.
+        let words = [
+            0xfc57_de20u32,
+            2,
+            0x1f,
+            0x504f_6c02,
+            0x8000_0000,
+            0x80,
+            0xfc57_de20,
+            2,
+        ];
+        let fake = fake_texture(0x0002_fc57_de20, 0x3d36_de20);
+        let view = super::BufferView {
+            base: 0x0002_fc57_de20,
+            count: 0x1f,
+            element: 4,
+            stride: 0,
+            format: 41, // R32_FLOAT
+            raw: false,
+        };
+        super::srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                words,
+                super::SrvRecord {
+                    host: FAKE_HOST,
+                    title: 0x3d36_de20,
+                    desc: ResourceDesc {
+                        dimension: 1,
+                        width: 0x1000,
+                        format: 41,
+                        ..ResourceDesc::default()
+                    },
+                    view: Some(view),
+                },
+            );
+        match super::translate_console_cell(
+            &words,
+            CellKind::Cbv,
+            Some(riptide_shader::emit::BufferKind::Cbv),
+        ) {
+            super::HostCellPlan::Rebuild(got, riptide_shader::emit::BufferKind::Cbv) => {
+                assert_eq!(got, view)
+            }
+            other => panic!("a CBV shader must rebuild a CBV, got {other:?}"),
+        }
+        match super::translate_console_cell(
+            &words,
+            CellKind::Srv,
+            Some(riptide_shader::emit::BufferKind::Raw),
+        ) {
+            super::HostCellPlan::Rebuild(_, riptide_shader::emit::BufferKind::Raw) => {}
+            other => panic!("a raw shader must rebuild a raw SRV, got {other:?}"),
+        }
+        match super::translate_console_cell(
+            &words,
+            CellKind::Srv,
+            Some(riptide_shader::emit::BufferKind::Typed),
+        ) {
+            super::HostCellPlan::HostBytes(copied) => assert_eq!(copied, words),
+            other => panic!("a typed shader keeps the verbatim copy, got {other:?}"),
+        }
+        drop_fake_texture(fake);
     }
 
     #[test]
@@ -10164,6 +10483,7 @@ mod desc_translate_tests {
                         sample_count: 1,
                         ..ResourceDesc::default()
                     },
+                    view: None,
                 },
             );
         let srv_before = crate::hle::cpu_profile::TAIL_PLAN_SRV_RECORD
@@ -10230,6 +10550,7 @@ mod desc_translate_tests {
                     host: 0x1000,
                     title: 0xd5cd_7000,
                     desc,
+                    view: None,
                 },
             );
         // Nothing covers the descriptor base: the record is the fallback.
@@ -10270,6 +10591,7 @@ mod desc_translate_tests {
                     host: 0x1000,
                     title: 0xd5cd_7000,
                     desc: ResourceDesc::default(),
+                    view: None,
                 },
             );
         super::null_cells_naming(0x1000);
@@ -13729,18 +14051,27 @@ fn create_view_impl(
     copy_view_to_shadow(record, host_handle, handle);
     // The console description that produced this host descriptor, so a table
     // cell the title later writes itself can be translated by content.
+    let record_view = if resource.is_null() {
+        None
+    } else {
+        // SAFETY: `host_view_resource` accepted the wrapper above.
+        let gpu = unsafe { (*resource).gpu_address };
+        buffer_view_from_words(&host_words[..host_count], gpu)
+    };
     if source_len != 0 {
         note_console_descriptor(
             descriptor_key(&source_words[..source_len]),
             host_handle,
             record.kind,
             device.host as usize,
+            host_resource as usize,
+            record_view,
         );
     }
     // An SRV/UAV in a cell replaces whatever CBV named it before.
     forget_upload_cell(host_handle);
     if label == "Device.CreateShaderResourceView" {
-        register_srv_descriptor(resource, host_resource, host_handle);
+        register_srv_descriptor_view(resource, host_resource, host_handle, record_view);
     }
     if label == "Device.CreateShaderResourceView" {
         verify_view_equality(&ViewEquality {
@@ -13886,6 +14217,8 @@ extern "system" fn create_constant_buffer_view(
         host_handle,
         record.kind,
         device.host as usize,
+        0,
+        None,
     );
     let detail = format!("handle={handle:#x} host={host_handle:#x}");
     record_call("Device.CreateConstantBufferView", 0, detail);
@@ -14247,6 +14580,8 @@ extern "system" fn create_unordered_access_view(
             host_handle,
             record.kind,
             device.host as usize,
+            0,
+            None,
         );
     }
     forget_upload_cell(host_handle);
@@ -14798,6 +15133,8 @@ fn create_sampler_impl(
         host_handle,
         record.kind,
         device.host as usize,
+        0,
+        None,
     );
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -15207,7 +15544,8 @@ fn create_placed_view_impl(
     }
     oracle_after_call(device.host, label);
     copy_view_to_shadow(record, host_handle, handle);
-    register_srv_descriptor(resource, object.host, host_handle);
+    let record_view = buffer_view_from_words(&host_view_words[..9], object.gpu_address);
+    register_srv_descriptor_view(resource, object.host, host_handle, record_view);
     // The full 64-byte console view description is what the title memcpys into
     // heap cells; remember it so those cells can be translated by content.
     note_console_descriptor(
@@ -15215,6 +15553,8 @@ fn create_placed_view_impl(
         host_handle,
         record.kind,
         device.host as usize,
+        object.host as usize,
+        record_view,
     );
     verify_view_equality(&ViewEquality {
         label,
@@ -24084,7 +24424,7 @@ fn maybe_composite_probe(
             HostCellPlan::Copy(entry) => Some(entry.words),
             _ => None,
         };
-        let known = recorded.is_some_and(host_cell_known);
+        let known = recorded.is_some_and(|words| host_cell_known(words).is_some());
         let located = |base: u64| {
             resource_containing_gpu(base)
                 .map(|(host, offset, gpu, size)| {
@@ -24108,6 +24448,10 @@ fn maybe_composite_probe(
             HostCellPlan::HostBytes(words) => {
                 format!("host-bytes {words:08x?} src={}", host_bytes_source(words))
             }
+            HostCellPlan::Rebuild(view, shader_kind) => format!(
+                "rebuild base={:#x} count={} element={} stride={} kind={shader_kind:?}",
+                view.base, view.count, view.element, view.stride
+            ),
             HostCellPlan::SrvRecord(record) => format!(
                 "srv-record host={:#x} title={:#x} desc={}x{} fmt={} dim={}",
                 record.host,
