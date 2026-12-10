@@ -225,6 +225,57 @@ pub fn stage_of(container: &[u8]) -> Option<riptide_shader::HwStage> {
     native_stage(container)
 }
 
+/// One `native_pack --merge-manifest` row: container path, node mask, flags.
+/// Tab-separated, exactly the documented three columns.
+fn manifest_row(path: &std::path::Path, node_mask: u32, flags: u32) -> String {
+    format!("{}\t{node_mask}\t{flags:#x}", path.display())
+}
+
+#[cfg(test)]
+mod manifest_row_tests {
+    use super::manifest_row;
+
+    #[test]
+    fn a_row_matches_the_merge_manifest_columns() {
+        let row = manifest_row(std::path::Path::new("C:/dump/abcd.bin"), 1, 0x300004);
+        assert_eq!(row, "C:/dump/abcd.bin\t1\t0x300004");
+        assert_eq!(row.split('\t').count(), 3);
+    }
+}
+
+/// Record the exact lookup inputs for every translation request while
+/// `RIPTIDE_SHADER_DUMP` is set: the container as `<hash>.bin` and one
+/// `manifest.tsv` row `<path>\t<mask>\t<flags>` (deduplicated). Building the
+/// pack from these rows cannot miss a key the runtime asked for.
+fn dump_lookup_manifest(container: &[u8], node_mask: u32, flags: u32) {
+    let Ok(dir) = std::env::var("RIPTIDE_SHADER_DUMP") else {
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let short = blake3::hash(container).to_hex()[..16].to_owned();
+    let path = dir.join(format!("{short}.bin"));
+    let _ = std::fs::write(&path, container);
+    let row = manifest_row(&path, node_mask, flags);
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if seen.insert(row.clone()) {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("manifest.tsv"))
+        {
+            let _ = writeln!(file, "{row}");
+        }
+    }
+}
+
 /// The pre-translated [`HostShader`] for this native container and pipeline
 /// state, or a named reason why there is none.
 pub fn translated(container: &[u8], node_mask: u32, flags: u32) -> Result<HostShader, String> {
@@ -247,6 +298,8 @@ pub fn translated(container: &[u8], node_mask: u32, flags: u32) -> Result<HostSh
     };
     let key = native_pack_key(stage, container, node_mask, flags)
         .ok_or_else(|| format!("native stage {stage:?} has no pack key"))?;
+    // The dump manifest records exactly what this lookup asks for.
+    dump_lookup_manifest(container, node_mask, flags);
     let key_hex: String = key.hash.iter().map(|byte| format!("{byte:02x}")).collect();
     if std::env::var_os("RIPTIDE_KEY_LOG").is_some() {
         let flags_bytes = riptide_render::roots::native_pack_flags(node_mask, flags);

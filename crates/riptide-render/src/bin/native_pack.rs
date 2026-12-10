@@ -793,13 +793,41 @@ fn merge_packs(output: PathBuf, existing: PathBuf, containers: Vec<String>) {
 /// The default adapter's wave profile, or the translator's unknown-host default
 /// (wave 0) when there is no adapter. A wave-0 pack matches neither a 32-lane
 /// nor a 64-lane host, so the caller still warns instead of assuming one.
+fn caps_profile(setting: Option<&str>) -> Option<HostWaves> {
+    (setting == Some("warp")).then_some(HostWaves {
+        vendor: 0x1414,
+        max: 0,
+    })
+}
+
+/// The default adapter's wave profile, or the translator's unknown-host default
+/// (wave 0) when there is no adapter. A wave-0 pack matches neither a 32-lane
+/// nor a 64-lane host, so the caller still warns instead of assuming one.
 fn default_profile() -> HostWaves {
+    if let Some(profile) = caps_profile(std::env::var("RIPTIDE_PACK_CAPS").ok().as_deref()) {
+        eprintln!("NATIVE-PACK caps=warp profile vendor=0x1414 wave=0");
+        return profile;
+    }
     match riptide_render::host::configure_default() {
         Some(profile) => profile,
         None => {
             eprintln!("NATIVE-PACK host unknown; translator keeps no host wave limit");
             HostWaves { vendor: 0, max: 0 }
         }
+    }
+}
+
+#[cfg(test)]
+mod caps_profile_tests {
+    use super::caps_profile;
+
+    #[test]
+    fn warp_selects_wave_zero() {
+        let profile = caps_profile(Some("warp")).expect("warp profile");
+        assert_eq!(profile.vendor, 0x1414);
+        assert_eq!(profile.max, 0);
+        assert!(caps_profile(Some("nvidia")).is_none());
+        assert!(caps_profile(None).is_none());
     }
 }
 
