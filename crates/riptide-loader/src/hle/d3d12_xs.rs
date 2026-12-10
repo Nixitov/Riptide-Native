@@ -17138,13 +17138,14 @@ pub(crate) fn gpu_only_counters() -> (u64, u64) {
 }
 
 /// Release counters: decommits, faultbacks and the faultback time so far.
-pub(crate) fn gpu_only_release_counters() -> (u64, u64, u64, u64) {
+pub(crate) fn gpu_only_release_counters() -> (u64, u64, u64, u64, u64) {
     use crate::hle::gpu_only as g;
     (
         g::DECOMMITS.load(Ordering::Relaxed),
         g::DECOMMIT_BYTES.load(Ordering::Relaxed),
         g::FAULTBACKS.load(Ordering::Relaxed),
         g::FAULTBACK_MS.load(Ordering::Relaxed),
+        g::FIRST_TOUCH_CPU.load(Ordering::Relaxed),
     )
 }
 
@@ -37290,6 +37291,14 @@ fn create_gpu_local_resource(
             address as usize,
             (address as usize).saturating_add(info_size as usize),
             host_resource as usize,
+        );
+        // Pages that are already mapped are released now; the pending entry
+        // covers the rest when the title maps them later.
+        crate::hle::gpu_only::track(
+            address as usize,
+            (address as usize).saturating_add(info_size as usize),
+            host_resource as usize,
+            PAGE_READWRITE,
         );
     }
     RESOURCE_BYTES.fetch_add(info_size, Ordering::Relaxed);

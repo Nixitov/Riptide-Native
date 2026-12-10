@@ -134,56 +134,131 @@ pub(crate) fn set_fill_provider(fill: Fill) {
 /// `host` is the D3D12 resource that holds the bytes; `protect` is the title's
 /// original page protection to restore on fault or untrack.
 pub(crate) fn track(start: usize, end: usize, host: usize, protect: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+
     if !enabled() || start >= end {
         return false;
     }
-    let start = start & !0xfff;
-    let end = (end + 0xfff) & !0xfff;
-    let len = end - start;
     install_handler();
-    // Track first: the discard below makes the range fault, and the handler
-    // must find it or the title dies on the first touch.
-    {
-        let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
-        if guard.ranges.contains_key(&start) {
-            return false;
+    // The title maps its pool as many separate views; DiscardVirtualMemory and
+    // VirtualProtect refuse a range that crosses an allocation boundary, so the
+    // range is split at every VirtualQuery region.
+    let mut tracked_any = false;
+    let mut cursor = start & !0xfff;
+    let end = (end + 0xfff) & !0xfff;
+    while cursor < end {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            VirtualQuery(
+                cursor as *const _,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 {
+            log_refusal("VirtualQuery", 0, cursor);
+            break;
         }
-        guard.ranges.insert(
-            start,
-            Tracked {
-                start,
-                end,
-                protect,
-                host,
-                written: false,
-            },
-        );
+        let base = mbi.BaseAddress as usize;
+        let region_end = base.saturating_add(mbi.RegionSize);
+        let sub_start = cursor.max(base) & !0xfff;
+        let sub_end = end.min(region_end) & !0xfff;
+        cursor = region_end;
+        if mbi.State != 0x1000 || sub_start >= sub_end {
+            // Not committed: nothing to release here.
+            continue;
+        }
+        let len = sub_end - sub_start;
+        {
+            let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
+            if guard.ranges.contains_key(&sub_start) {
+                continue;
+            }
+            // Track first: the discard makes the range fault, and the handler
+            // must find it or the title dies on the first touch.
+            guard.ranges.insert(
+                sub_start,
+                Tracked {
+                    start: sub_start,
+                    end: sub_end,
+                    protect,
+                    host,
+                    written: false,
+                },
+            );
+        }
+        let discarded = unsafe { DiscardVirtualMemory(sub_start as *mut _, len) } == 0;
+        let discard_error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let mut old = 0u32;
+        let protected = unsafe { VirtualProtect(sub_start as *const _, len, PAGE_NOACCESS, &mut old) } != 0;
+        if !discarded || !protected {
+            let error = if !discarded {
+                discard_error
+            } else {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            };
+            log_refusal(if !discarded { "Discard" } else { "Protect" }, error, sub_start);
+            untrack(sub_start, sub_end);
+            continue;
+        }
+        DECOMMITS.fetch_add(1, Ordering::Relaxed);
+        DECOMMIT_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        tracked_any = true;
     }
-    let discarded = unsafe { DiscardVirtualMemory(start as *mut _, len) } == 0;
-    let mut old = 0u32;
-    let protected = unsafe { VirtualProtect(start as *const _, len, PAGE_NOACCESS, &mut old) } != 0;
-    if !discarded || !protected {
-        untrack(start, end);
-        return false;
+    tracked_any
+}
+
+/// Log the first refusals with their error code and the allocation bases across
+/// the range, so a boundary fault is named rather than guessed.
+fn log_refusal(api: &'static str, code: i32, address: usize) {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 {
+        return;
     }
-    DECOMMITS.fetch_add(1, Ordering::Relaxed);
-    DECOMMIT_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-    true
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    let mut bases = String::new();
+    let mut cursor = address;
+    for _ in 0..4 {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            VirtualQuery(
+                cursor as *const _,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 {
+            break;
+        }
+        bases.push_str(&format!(
+            "{:#x}/{} ",
+            mbi.BaseAddress as usize,
+            mbi.RegionSize
+        ));
+        let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        if next <= cursor {
+            break;
+        }
+        cursor = next;
+    }
+    eprintln!(
+        "GPU-ONLY refused n={n} api={api} error={code} va={address:#x} regions=[{bases}]"
+    );
 }
 
 /// Restore `[start, end)` and forget it, e.g. when the resource goes away.
 pub(crate) fn untrack(start: usize, end: usize) {
     let start = start & !0xfff;
     let end = (end + 0xfff) & !0xfff;
-    let found = {
+    let removed: Vec<Tracked> = {
         let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
-        let key = guard.ranges.range(..start).next_back().map(|(k, _)| *k);
-        match key {
-            Some(k) if guard.ranges.get(&k).is_some_and(|t| t.end == end) => guard.ranges.remove(&k),
-            _ => guard.ranges.remove(&start),
-        }
+        let keys: Vec<usize> = guard.ranges.range(start..end.max(start + 1)).map(|(k, _)| *k).collect();
+        keys.into_iter()
+            .filter_map(|k| guard.ranges.remove(&k))
+            .collect()
     };
-    if let Some(tracked) = found {
+    for tracked in removed {
         let mut old = 0u32;
         unsafe {
             VirtualProtect(
