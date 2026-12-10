@@ -533,3 +533,20 @@ the baked clamp index can point past the heap. Next: build pack-warp-2 with
 VICTORY_VIEW_HEAP_LIMIT=802815 (pack + run), which also changes the
 fingerprint prefix on both sides. Stopped after the removal.
 
+
+### WARP bench: the wave width is 4, not 0
+
+pack-warp-2 (VICTORY_VIEW_HEAP_LIMIT=802815 in pack and run, fingerprint
+verified) still removed the device at frame 404. GBV named it: id=622
+ID3D12Device::CreateComputeShader: Shader wants wave lane count of 64 but
+maximum wave lane count for device is 4. To check for support, check device
+caps via CheckFeatureSupport() — WARP's wave width is 4, while
+`RIPTIDE_PACK_CAPS=warp used max=0 and the translator emitted a 64-lane
+equirement. The heap clamp was not the cause (same removal before and after
+802815).
+
+Next: caps_profile(warp) must be endor 0x1414, max 4, and the loader must
+apply that same profile when the created adapter is WARP, so pack and runtime
+keys agree; rebuild pack-warp-3 and rerun the control. The descriptor pair
+(RIPTIDE_DESC_RECORDS=1) waits for a clean bench. No real-GPU runs.
+
