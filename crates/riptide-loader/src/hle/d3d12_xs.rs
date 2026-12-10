@@ -17137,6 +17137,17 @@ pub(crate) fn gpu_only_counters() -> (u64, u64) {
     )
 }
 
+/// Release counters: decommits, faultbacks and the faultback time so far.
+pub(crate) fn gpu_only_release_counters() -> (u64, u64, u64, u64) {
+    use crate::hle::gpu_only as g;
+    (
+        g::DECOMMITS.load(Ordering::Relaxed),
+        g::DECOMMIT_BYTES.load(Ordering::Relaxed),
+        g::FAULTBACKS.load(Ordering::Relaxed),
+        g::FAULTBACK_MS.load(Ordering::Relaxed),
+    )
+}
+
 /// The placement decision against the last measured local usage and budget.
 /// A missing measurement is taken first, so the first large resource of a
 /// stream is not placed blind. A shape the custom heap refuses is local.
@@ -37275,6 +37286,12 @@ fn create_gpu_local_resource(
     let created = RESOURCES_GPU_LOCAL.fetch_add(1, Ordering::Relaxed) + 1;
     if gpu_only_eligible(&requested, &page) {
         note_gpu_only_eligible(info_size);
+        crate::hle::gpu_only::track(
+            address as usize,
+            (address as usize).saturating_add(info_size as usize),
+            host_resource as usize,
+            PAGE_READWRITE,
+        );
     }
     RESOURCE_BYTES.fetch_add(info_size, Ordering::Relaxed);
     eprintln!(

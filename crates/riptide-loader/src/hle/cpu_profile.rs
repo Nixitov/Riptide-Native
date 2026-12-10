@@ -1406,8 +1406,10 @@ fn report_at(frame: u64, due: bool) {
     *earlier = now;
     eprintln!("{}", render(frame, window));
     let (eligible, count) = crate::hle::d3d12_xs::gpu_only_counters();
+    let (decommits, bytes, faultbacks, faultback_ms) =
+        crate::hle::d3d12_xs::gpu_only_release_counters();
     eprintln!(
-        "GPU-ONLY frame={frame} eligible_bytes={eligible} eligible={count} decommits=0 faultbacks=0 faultback_ms=0 (instrument only; release needs the readback fill)"
+        "GPU-ONLY frame={frame} eligible_bytes={eligible} eligible={count} decommits={decommits} bytes={bytes} faultbacks={faultbacks} faultback_ms={faultback_ms}"
     );
 }
 
