@@ -6049,6 +6049,13 @@ mod windows_impl {
         }
         let exe = exe.ok_or_else(|| anyhow::anyhow!("missing --exe"))?;
         let cache = cache.ok_or_else(|| anyhow::anyhow!("missing --cache"))?;
+        // `warp.flag`: the WARP request travels as a file, not an environment
+        // variable, so the title's environment block is byte-identical to a
+        // default run (an extra variable alone shifts its boot).
+        if cache.join("warp.flag").is_file() {
+            eprintln!("WARP-FLAG path={}", cache.join("warp.flag").display());
+            riptide_loader::hle::d3d12_xs::set_warp_forced(true);
+        }
         run(&exe, &cache, no_entry, runner_hash)
     }
 

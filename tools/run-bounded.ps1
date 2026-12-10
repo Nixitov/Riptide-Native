@@ -387,16 +387,18 @@ try {
     }
 
     $realWas = $env:RIPTIDE_D3D12_REAL
-    $warpWas = $env:RIPTIDE_D3D12_WARP
     if ($RealDevice -or $Warp) {
         $env:RIPTIDE_D3D12_REAL = '1'
     } else {
         Remove-Item Env:RIPTIDE_D3D12_REAL -ErrorAction SilentlyContinue
     }
+    # WARP travels as a file, never an environment variable: the title's
+    # environment block must stay byte-identical to a default run.
+    $warpFlag = Join-Path $cacheFull 'warp.flag'
     if ($Warp) {
-        $env:RIPTIDE_D3D12_WARP = '1'
+        Set-Content -LiteralPath $warpFlag -Value 'warp' -Encoding ascii
     } else {
-        Remove-Item Env:RIPTIDE_D3D12_WARP -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $warpFlag -Force -ErrorAction SilentlyContinue
     }
     # The guard resolved both paths against the repository root. Forward the
     # absolute values so the runner cannot resolve a relative path against a
@@ -411,8 +413,8 @@ try {
     $envLines.Add("cache=$cacheFull")
     $envLines.Add("runner=$runner")
     $envLines.Add("runner_sha256=$built")
-    $envLines.Add("real_device=$([bool]$RealDevice)")
-    $envLines.Add("warp=$([bool]$Warp)")
+    $envLines.Add("real_device=$([bool]($RealDevice -or $Warp))")
+    $envLines.Add("warp=$(if ($Warp) { 'True (flag file)' } else { 'False' })")
     $envLines.Add("arguments=--exe `"$Exe`" --cache `"$cacheFull`" --runner-hash $built")
     Get-ChildItem Env: |
         Where-Object { $_.Name -like 'RIPTIDE_*' -or $_.Name -like 'VICTORY_*' } |
@@ -487,11 +489,6 @@ try {
         Remove-Item Env:RIPTIDE_D3D12_REAL -ErrorAction SilentlyContinue
     } else {
         $env:RIPTIDE_D3D12_REAL = $realWas
-    }
-    if ($null -eq $warpWas) {
-        Remove-Item Env:RIPTIDE_D3D12_WARP -ErrorAction SilentlyContinue
-    } else {
-        $env:RIPTIDE_D3D12_WARP = $warpWas
     }
     if ($null -eq $packWas) {
         Remove-Item Env:RIPTIDE_NATIVE_PACK -ErrorAction SilentlyContinue

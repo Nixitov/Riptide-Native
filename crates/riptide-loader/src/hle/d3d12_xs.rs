@@ -43965,13 +43965,25 @@ fn adapter_desc(adapter: *mut c_void) -> Option<(String, u32)> {
     Some((String::from_utf16_lossy(&name), vendor))
 }
 
-/// `RIPTIDE_D3D12_WARP=1`: the host device is created on the WARP adapter
-/// (`IDXGIFactory4::EnumWarpAdapter`) instead of the default GPU adapter. WARP
-/// is CPU-only, so a wrong descriptor or a freed resource cannot hang the
-/// display driver; it is the allowed place to exercise the release path.
+/// `RIPTIDE_D3D12_WARP=1` or a `warp.flag` in the cache directory: the host
+/// device is created on the WARP adapter (`IDXGIFactory4::EnumWarpAdapter`)
+/// instead of the default GPU adapter. WARP is CPU-only, so a wrong descriptor
+/// or a freed resource cannot hang the display driver. The flag file keeps the
+/// environment block identical to a default run: an extra variable alone shifts
+/// the title's boot and exposes an unrelated uninitialized-container crash.
+static WARP_FORCED: AtomicBool = AtomicBool::new(false);
+
+/// The runner sets this once, after it has seen `<cache>\warp.flag`.
+pub fn set_warp_forced(on: bool) {
+    WARP_FORCED.store(on, Ordering::Relaxed);
+}
+
 fn warp_device_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RIPTIDE_D3D12_WARP").is_some_and(|value| value == "1"))
+    *ON.get_or_init(|| {
+        WARP_FORCED.load(Ordering::Relaxed)
+            || std::env::var_os("RIPTIDE_D3D12_WARP").is_some_and(|value| value == "1")
+    })
 }
 
 fn dxgi_factory4() -> Option<*mut c_void> {
