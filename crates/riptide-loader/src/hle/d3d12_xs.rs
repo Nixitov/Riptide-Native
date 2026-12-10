@@ -19276,7 +19276,8 @@ fn present_copy_and_readback(
                                 .filter(|pixel| pixel.iter().any(|&byte| byte != 0))
                                 .count();
                             readback_note(format_args!(
-                                "D3D12-POST-DRAW probe={} resource={resource:p} source={source:p} format={source_format} bytes={} nonzero={nonzero} rgb_nonzero={rgb_nonzero} max_rgb=[{max_r},{max_g},{max_b}] first_rgba={first_rgba:?} uv_nonzero={uv_nonzero}/3 uv00={uv00:?} uv01={uv01:?} uv11={uv11:?} hash={:#x} grid={:?}",
+                                "D3D12-POST-DRAW frame={} probe={} resource={resource:p} source={source:p} format={source_format} bytes={} nonzero={nonzero} rgb_nonzero={rgb_nonzero} max_rgb=[{max_r},{max_g},{max_b}] first_rgba={first_rgba:?} uv_nonzero={uv_nonzero}/3 uv00={uv00:?} uv01={uv01:?} uv11={uv11:?} hash={:#x} grid={:?}",
+                                POST_DRAW_FRAME.load(Ordering::Relaxed),
                                 frame_probe_active(),
                                 pixels.len(),
                                 fnv1a(&pixels),
@@ -22633,6 +22634,7 @@ fn host_pso_for(title_pso: usize) -> Option<usize> {
 }
 
 static POST_DRAW_READBACK: AtomicU64 = AtomicU64::new(0);
+static POST_DRAW_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static POST_DRAW_PENDING: AtomicBool = AtomicBool::new(false);
 static POST_DRAW_SOURCE: AtomicU64 = AtomicU64::new(0);
 static POST_DRAW_FORMAT: AtomicU32 = AtomicU32::new(0);
@@ -26147,9 +26149,18 @@ fn dump_ia_reality(vertices: u32, first: u32) {
 /// copy). The map/log happens in the next present, after the queue completes.
 fn arm_post_draw_readback(this: *mut ListObject, native: &crate::hle::native_bind::ListNative) {
     static ARMED: AtomicBool = AtomicBool::new(false);
+    static ARMED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let probe = frame_probe_active();
     let mode = std::env::var("RIPTIDE_READBACK_PRODUCER").ok();
-    let want = if probe {
+    // `RIPTIDE_PRODUCER_EVERY=<n>`: one producer readback every n frames (the
+    // producer is the first draw with a depth target), for a window scan.
+    let every = std::env::var("RIPTIDE_PRODUCER_EVERY")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0);
+    let want = if let Some(every) = every {
+        native.binding.pipeline.dsv_format != 0 && frame_count().is_multiple_of(every)
+    } else if probe {
         native.binding.pipeline.dsv_format == 0
     } else {
         match mode.as_deref() {
@@ -26179,7 +26190,16 @@ fn arm_post_draw_readback(this: *mut ListObject, native: &crate::hle::native_bin
             }
         }
     };
-    if !want || (!probe && ARMED.swap(true, Ordering::Relaxed)) {
+    if !want {
+        return;
+    }
+    if every.is_some() {
+        // One arm per matching frame, however many depth draws it records.
+        let frame = frame_count();
+        if ARMED_FRAME.swap(frame, Ordering::Relaxed) == frame {
+            return;
+        }
+    } else if !probe && ARMED.swap(true, Ordering::Relaxed) {
         return;
     }
     // SAFETY: the caller checked the list is non-null and live.
@@ -26332,6 +26352,7 @@ fn arm_post_draw_readback(this: *mut ListObject, native: &crate::hle::native_bin
         &[list as u64, resource as u64, 4],
     );
     POST_DRAW_READBACK.store(readback as u64, Ordering::Relaxed);
+    POST_DRAW_FRAME.store(frame_count(), Ordering::Relaxed);
     POST_DRAW_PENDING.store(true, Ordering::Relaxed);
     POST_DRAW_SOURCE.store(resource as u64, Ordering::Relaxed);
     POST_DRAW_FORMAT.store(host_desc.format, Ordering::Relaxed);
