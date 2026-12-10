@@ -27341,6 +27341,7 @@ extern "system" fn list_draw(
     }
     if native.binding.pipeline.dsv_format == 0
         || std::env::var_os("RIPTIDE_READBACK_PRODUCER").is_some()
+        || std::env::var_os("RIPTIDE_PRODUCER_EVERY").is_some()
     {
         arm_post_draw_readback(this, native);
     }
