@@ -43906,13 +43906,24 @@ type HostGetAdapterDesc = unsafe extern "system" fn(*mut c_void, *mut c_void) ->
 /// Render Driver".
 const WARP_VENDOR_ID: u32 = 0x1414;
 
+/// IDXGIAdapter: EnumOutputs(7), GetDesc(8), CheckInterfaceSupport(9). Using 9
+/// calls CheckInterfaceSupport with two arguments; its third argument is
+/// uninitialized and the call writes through it, corrupting the heap (the WARP
+/// boot crash: no log line, the title's account insert faulted later).
+const DXGI_ADAPTER_GET_DESC_SLOT: usize = 8;
+/// IDXGIFactory4: EnumWarpAdapter(26), EnumAdapterByLuid(27) after Factory3's
+/// GetCreationFlags(25).
+const DXGI_FACTORY4_ENUM_WARP_ADAPTER_SLOT: usize = 26;
+
 fn adapter_is_warp(vendor: u32) -> bool {
     vendor == WARP_VENDOR_ID
 }
 
 #[cfg(test)]
 mod warp_adapter_tests {
-    use super::adapter_is_warp;
+    use super::{
+        DXGI_ADAPTER_GET_DESC_SLOT, DXGI_FACTORY4_ENUM_WARP_ADAPTER_SLOT, adapter_is_warp,
+    };
 
     #[test]
     fn only_vendor_1414_is_warp() {
@@ -43921,6 +43932,15 @@ mod warp_adapter_tests {
         assert!(!adapter_is_warp(0x1002), "AMD");
         assert!(!adapter_is_warp(0x8086), "Intel");
         assert!(!adapter_is_warp(0));
+    }
+
+    #[test]
+    fn the_dxgi_vtable_slots_are_the_documented_ones() {
+        // IDXGIAdapter::GetDesc is slot 8; slot 9 is CheckInterfaceSupport,
+        // which takes a third argument and corrupts the heap when called with
+        // two (the WARP boot crash).
+        assert_eq!(DXGI_ADAPTER_GET_DESC_SLOT, 8);
+        assert_eq!(DXGI_FACTORY4_ENUM_WARP_ADAPTER_SLOT, 26);
     }
 }
 
@@ -43931,8 +43951,8 @@ fn adapter_desc(adapter: *mut c_void) -> Option<(String, u32)> {
     }
     // DXGI_ADAPTER_DESC is 0x2A8 bytes: WCHAR Description[128], then VendorId.
     let mut bytes = [0u8; 0x2A8];
-    // SAFETY: a live adapter; GetDesc is slot 9 and fills the struct.
-    let get = unsafe { host_method::<HostGetAdapterDesc>(adapter, 9) };
+    // SAFETY: a live adapter; GetDesc is slot 8 and fills the struct.
+    let get = unsafe { host_method::<HostGetAdapterDesc>(adapter, DXGI_ADAPTER_GET_DESC_SLOT) };
     let hr = unsafe { get(adapter, bytes.as_mut_ptr().cast()) };
     if hr < 0 {
         return None;
@@ -43973,8 +43993,10 @@ fn dxgi_factory4() -> Option<*mut c_void> {
 /// refuses; the caller must not fall back to the real adapter.
 fn warp_adapter() -> Option<*mut c_void> {
     let factory = dxgi_factory4()?;
-    // SAFETY: a live factory; IDXGIFactory4::EnumWarpAdapter is slot 26.
-    let enum_warp = unsafe { host_method::<HostEnumWarpAdapter>(factory, 26) };
+    // SAFETY: a live factory; EnumWarpAdapter is factory4 slot 26.
+    let enum_warp = unsafe {
+        host_method::<HostEnumWarpAdapter>(factory, DXGI_FACTORY4_ENUM_WARP_ADAPTER_SLOT)
+    };
     let mut adapter: *mut c_void = std::ptr::null_mut();
     // SAFETY: the factory, the adapter IID and our out pointer.
     let hr = unsafe { enum_warp(factory, &IID_IDXGI_ADAPTER, &mut adapter) };
