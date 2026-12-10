@@ -8527,77 +8527,8 @@ fn view_target_allows(is_depth: bool, flags: u32) -> bool {
     }
 }
 
-/// Zero every CPU view (RTV/DSV) that names `host`, recording it as retired, so
-/// the host can be released even when the view cannot be rebuilt on the newest
-/// backing. A later bind of such a handle is counted (`RETIRED-VIEW-BOUND`):
-/// the streaming views are replaced, not re-bound.
-fn null_host_views(host: usize) -> usize {
-    let mut handles: Vec<(u64, bool)> = {
-        let targets = rtv_resources()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        targets
-            .iter()
-            .filter(|(_, mapped)| **mapped == host)
-            .map(|(handle, _)| (*handle, false))
-            .collect()
-    };
-    {
-        let depth = depth_resources()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        handles.extend(
-            depth
-                .iter()
-                .filter(|(_, mapped)| **mapped == host)
-                .map(|(handle, _)| (*handle, true)),
-        );
-    }
-    let mut nulled = 0usize;
-    for (handle, depth) in handles {
-        let Some((host_handle, record)) = view_handle("Device.RetireView", handle) else {
-            continue;
-        };
-        let label = if depth {
-            "Device.CreateDepthStencilView"
-        } else {
-            "Device.CreateRenderTargetView"
-        };
-        write_null_view(label, record, host_handle, handle);
-        note_skipped_view(handle);
-        retired_views()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(handle);
-        if depth {
-            depth_resources()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&handle);
-        } else {
-            rtv_resources()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&handle);
-        }
-        nulled += 1;
-    }
-    nulled
-}
-
-#[cfg(test)]
-mod retired_view_tests {
-    use super::null_host_views;
-
-    #[test]
-    fn a_host_with_no_views_nulls_nothing() {
-        assert_eq!(null_host_views(0), 0);
-        assert_eq!(null_host_views(0x0fff_9999_0000), 0);
-    }
-}
-
 /// Rebuild every CPU view (RTV/DSV) that names `host` on the newest backing at
-/// `address`. True when no view needs the host any more (rebuilt, or nulled).
+/// `address`. True when no view names it any more (or none ever did).
 fn redirect_views_naming(host: usize, address: u64) -> bool {
     let mut handles: Vec<(u64, bool)> = {
         let targets = rtv_resources()
@@ -8623,29 +8554,20 @@ fn redirect_views_naming(host: usize, address: u64) -> bool {
     if handles.is_empty() {
         return true;
     }
-    let fail = |reason: &'static str| {
-        let views = null_host_views(host);
-        static NULLED: AtomicU64 = AtomicU64::new(0);
-        let n = NULLED.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 8 || n.is_multiple_of(1024) {
-            eprintln!(
-                "D3D12-RESOURCE retire-view-nulled n={n} reason={reason} va={address:#x} views={views}"
-            );
-        }
-        true
-    };
     let Some(newest) = view_redirect_target(address) else {
-        return fail("no-target");
+        return false;
     };
     // SAFETY: the registry holds live wrappers.
     let (new_host, new_flags) = unsafe { ((*newest).host, (*newest).desc.flags) };
     // SAFETY: same wrapper.
     let new_format = host_resource_desc(unsafe { &(*newest).desc }).format;
     if new_host.is_null() {
-        return fail("no-host");
+        return false;
     }
-    // A view that cannot be rebuilt on the newest backing is nulled and its
-    // handle recorded as retired: the host goes and a later bind is counted.
+    // The newest backing at the address may be another kind entirely (address
+    // copy shares a VA): D3D12 refuses an RTV on a resource without
+    // ALLOW_RENDER_TARGET (id=42) and removes the device. Keep the old host
+    // rather than build an illegal view.
     let mut plans = Vec::with_capacity(handles.len());
     for (handle, depth) in handles {
         let Some(view) = view_descs()
@@ -8654,14 +8576,22 @@ fn redirect_views_naming(host: usize, address: u64) -> bool {
             .get(&handle)
             .copied()
         else {
-            return fail("no-desc");
+            return false;
         };
         if !view_target_allows(depth, new_flags) || !view_format_allowed(view.words[0], new_format)
         {
-            return fail("incompatible");
+            static INCOMPATIBLE: AtomicU64 = AtomicU64::new(0);
+            let n = INCOMPATIBLE.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_multiple_of(1024) {
+                eprintln!(
+                    "D3D12-RESOURCE retire-view-incompatible n={n} handle={handle:#x} depth={depth} flags={new_flags:#x} view_fmt={:#x} res_fmt={new_format:#x} va={address:#x} (host kept)",
+                    view.words[0]
+                );
+            }
+            return false;
         }
         let Some((host_handle, record)) = view_handle("Device.RetireView", handle) else {
-            return fail("no-cell");
+            return false;
         };
         plans.push((handle, depth, view, host_handle, record));
     }
@@ -24818,19 +24748,6 @@ extern "system" fn list_targets(
                 return E_INVALIDARG as u32 as u64;
             };
             converted[index] = HostCpuDescriptorHandle { ptr: host_handle };
-            // A nulled, retired streaming view that is bound again is the one
-            // case the release policy must know about: count it loudly.
-            if retired_views()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .contains(&title)
-            {
-                static BOUND: AtomicU64 = AtomicU64::new(0);
-                let n = BOUND.fetch_add(1, Ordering::Relaxed) + 1;
-                if n <= 8 || n.is_multiple_of(256) {
-                    eprintln!("D3D12-RETIRED-VIEW-BOUND n={n} handle={title:#x}");
-                }
-            }
             let mut resource = rtv_resources()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
