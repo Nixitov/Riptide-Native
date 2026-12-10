@@ -550,3 +550,21 @@ apply that same profile when the created adapter is WARP, so pack and runtime
 keys agree; rebuild pack-warp-3 and rerun the control. The descriptor pair
 (RIPTIDE_DESC_RECORDS=1) waits for a clean bench. No real-GPU runs.
 
+
+### WARP cannot run the wave programs: width 4 is below the translator's floor
+
+The translator folds console wave64 COMPUTE to wave32 only (old.rs:1-4,
+1552-1560: stage == Cs && native.wave64); there is no 4-lane path. WARP
+reports WaveLaneCountMax 4, so any translated shader that declares a wave
+width (wave64-folded compute or native wave intrinsics) fails
+CreateComputeShader/CreateShader with id=622 and the title then faults.
+pack-warp-2's removal at frame 404 is therefore a WARP capability limit, not
+	he heap, pack keys or the release path.
+
+Options, in order of safety: (a) on WARP, skip compute PSOs whose creation
+ails with the wave-size error (draws and the release/descriptor paths still
+un; buffers those passes would write stay stale, so visuals/frame logic may
+diverge); (b) add a 4-lane fold (new translator work, high risk); (c) keep
+WARP for unit/integration paths that do not use a pack. The bench cannot be
+declared representative until (a) or (b) exists; no further runs were made.
+
