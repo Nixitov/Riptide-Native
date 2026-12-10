@@ -408,3 +408,16 @@ host-level last-use alone: the handle itself is rebound. The 4.69 GB class must
 be reclaimed by never creating the duplicate (address-keyed copy / takeover),
 not by releasing one of two copies.
 
+
+### Bind-time revival (eba89732) and the WARP attempt
+
+A retired RTV/DSV handle bound again now recreates its host from the recorded
+ViewDesc.resource, rebuilds the view into the same CPU handle and names it for
+the list. WARP B 1500 with RIPTIDE_RETIRE_NULL_VIEWS=1: title crash before the
+first frame report; 11 releases, 5 retire-view-nulled groups, but
+D3D12-REVIVED-AT-BIND=0 and D3D12-RETIRED-VIEW-BOUND=0 (no handle was
+rebound), so the crash follows the host release itself: a reference the
+scheduler did not see remains. Switch stays default off; the next work is to
+find that reference (dump the call ring on title crash, not only on device
+removal) before another nulling attempt.
+
