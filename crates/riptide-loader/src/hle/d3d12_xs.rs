@@ -24692,10 +24692,25 @@ fn maybe_composite_probe(
 /// composite draw so a red plane proves the draw reaches the plane.
 const COMPOSITE_RED_PS: &[u8] = include_bytes!("../../assets/plane-pass/solid_red.dxil");
 
+/// `RIPTIDE_COMPOSITE_FIXED_VS=1`: a host-authored fullscreen triangle. It
+/// reads no vertex buffer and no constant buffer, so a red composite with it
+/// and none with the title's VS isolates the vertex stage from the
+/// fixed-function state. Our asset (dxc offline), not a translated game shader.
+const COMPOSITE_FIXED_VS: &[u8] = include_bytes!("../../assets/plane-pass/fullscreen_vs.dxil");
+
 static COMPOSITE_RED_PSOS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+static COMPOSITE_FIXED_VS_PSOS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
 
 fn composite_red_psos() -> &'static Mutex<HashMap<usize, usize>> {
     COMPOSITE_RED_PSOS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn composite_fixed_vs_psos() -> &'static Mutex<HashMap<usize, usize>> {
+    COMPOSITE_FIXED_VS_PSOS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn composite_fixed_vs_enabled(setting: Option<&str>) -> bool {
+    setting.is_some_and(|value| value.trim() == "1")
 }
 
 /// Whether `words` are the composite's sampled texture: the same cell 1 the
@@ -24703,6 +24718,224 @@ fn composite_red_psos() -> &'static Mutex<HashMap<usize, usize>> {
 fn is_composite_cell(words: [u32; 8]) -> bool {
     crate::hle::rdna_desc::decode_xbox_image(words)
         .is_some_and(|image| image.width == 3840 && image.height == 2160 && image.dxgi == Some(28))
+}
+
+/// `RIPTIDE_COMPOSITE_STATE=1`: one line set at the composite draw (the
+/// console rect-list draw over the 3840x2160 texture). The fixed-function
+/// fields are the values the host list was given; the matrices are read from
+/// the GPU-visible constant upload the CBV names (an UPLOAD heap is
+/// CPU-coherent, so this is the memory the VS reads).
+fn maybe_composite_state(
+    this: *mut ListObject,
+    native: &crate::hle::native_bind::ListNative,
+    vertices: usize,
+    instances: usize,
+    first: usize,
+    expanded_vertices: usize,
+    stride: u32,
+) {
+    if !composite_state_enabled(std::env::var("RIPTIDE_COMPOSITE_STATE").ok().as_deref()) {
+        return;
+    }
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let pipeline = &native.binding.pipeline;
+    let viewport = *LAST_VIEWPORT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let scissor = *LAST_SCISSOR
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (target_count, handles, resources) = unsafe {
+        (
+            (*this).target_count,
+            (*this).target_handles,
+            (*this).target_resources,
+        )
+    };
+    let handle = if target_count > 0 { handles[0] } else { 0 };
+    let resource = if target_count > 0 { resources[0] } else { 0 };
+    let view_format = if handle != 0 {
+        rtv_words()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&handle)
+            .map(|words| words[0])
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let target_desc = if resource != 0 {
+        resource_by_host(resource)
+            .map(|(_, _, desc)| {
+                format!(
+                    "dim={} fmt={} {}x{} flags={:#x}",
+                    desc.dimension, desc.format, desc.width, desc.height, desc.flags
+                )
+            })
+            .unwrap_or_else(|| "unregistered".to_owned())
+    } else {
+        "none".to_owned()
+    };
+    let roots = native.binding.roots();
+    let dwords = match native.binding.dwords_for_bind() {
+        Ok(crate::hle::native_bind::BindDwords::Ready(dwords)) => dwords,
+        _ => Vec::new(),
+    };
+    eprintln!(
+        "COMPOSITE-STATE frame={} draw=vertices:{vertices} instances:{instances} first:{first} expanded:{expanded_vertices} stride:{stride} viewport={viewport:?} scissor={scissor:?} topology=console:{} host:{} pso_rtv:{} num_rt:1 dsv:{} sample:1q0 blend:{} write_mask:{} src:{} dst:{} op:{} src_a:{} dst_a:{} op_a:{} a2c:{} depth:{} depth_write:{} depth_func:{} stencil:false cull:{} fill:{} front_ccw:{} depth_clip:{} primitive:{} rtv_handle:{handle:#x} rtv_resource:{resource:#x} rtv_view_fmt:{view_format} rtv_desc:{target_desc} roots={roots:?} b0={dwords:02x?}",
+        frame_count(),
+        LAST_CONSOLE_TOPOLOGY.load(Ordering::Relaxed),
+        LAST_TOPOLOGY.load(Ordering::Relaxed),
+        pipeline.rtv_format,
+        pipeline.dsv_format,
+        pipeline.blend_enable,
+        pipeline.write_mask,
+        pipeline.src_blend,
+        pipeline.dest_blend,
+        pipeline.blend_op,
+        pipeline.src_blend_alpha,
+        pipeline.dest_blend_alpha,
+        pipeline.blend_op_alpha,
+        pipeline.alpha_to_coverage,
+        pipeline.depth_enable,
+        pipeline.depth_write_mask,
+        pipeline.depth_func,
+        pipeline.cull_mode,
+        pipeline.fill_mode,
+        pipeline.front_ccw,
+        pipeline.depth_clip,
+        pipeline.primitive
+    );
+    // The bound table's cells: 0 is the VS's raw SRV, 2 the constant buffer.
+    let record = unsafe { (*this).heap_record };
+    let offset = u64::from(dwords.get(8).copied().unwrap_or(0));
+    let cell_stride = u64::from(record.stride.max(1));
+    let cell = |index: u64| -> [u32; 8] {
+        let at = record
+            .host_start
+            .saturating_add(offset)
+            .saturating_add(index.saturating_mul(cell_stride));
+        if !desc_readable(at as usize, 32) {
+            return [0u32; 8];
+        }
+        // SAFETY: the 32 bytes were checked readable.
+        unsafe { std::ptr::read_unaligned(at as *const [u32; 8]) }
+    };
+    let record_at = |words: [u32; 8]| {
+        host_cell_known(words).or_else(|| {
+            srv_descriptors()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&words)
+                .copied()
+        })
+    };
+    let float_at = |bytes: &[u8], at: usize| {
+        bytes
+            .get(at..at + 4)
+            .map(|slice| f32::from_le_bytes(slice.try_into().expect("4 bytes")))
+    };
+    let cbv = cell(2);
+    let cbv_record = record_at(cbv);
+    let cbv_view = cbv_record.and_then(|record| record.view);
+    let cbv_base = cbv_view.map_or_else(
+        || u64::from(cbv[0]) | (u64::from(cbv[1]) << 32),
+        |view| view.base,
+    );
+    let cbv_bytes = cbv_view.map_or(cbv[2], |view| view.count.saturating_mul(view.element));
+    match read_gpu_bytes(cbv_base, 512) {
+        Some((source, bytes)) => {
+            let m0: Vec<Option<f32>> = (0..4).map(|index| float_at(&bytes, index * 4)).collect();
+            let m352: Vec<Option<f32>> = (0..16)
+                .map(|index| float_at(&bytes, 352 + index * 4))
+                .collect();
+            eprintln!(
+                "COMPOSITE-STATE CBV cell=2 src={} bytes_src={source} words={cbv:08x?} base={cbv_base:#x} bytes={cbv_bytes} read={} m0={m0:?} m352={m352:?}",
+                if cbv_record.is_some() {
+                    "record"
+                } else {
+                    "descriptor"
+                },
+                bytes.len()
+            );
+        }
+        None => eprintln!(
+            "COMPOSITE-STATE CBV cell=2 words={cbv:08x?} base={cbv_base:#x} bytes={cbv_bytes} unreadable"
+        ),
+    }
+    let srv = cell(0);
+    let srv_record = record_at(srv);
+    let srv_base = srv_record
+        .and_then(|record| record.view)
+        .map(|view| view.base)
+        .or_else(|| {
+            crate::hle::rdna_desc::decode_buffer([srv[0], srv[1], srv[2], srv[3]])
+                .map(|buffer| buffer.base)
+        });
+    match srv_base.and_then(|base| read_gpu_bytes(base, 64).map(|read| (base, read))) {
+        Some((base, (source, bytes))) => {
+            let first: Vec<u8> = bytes.iter().take(16).copied().collect();
+            let floats: Vec<Option<f32>> =
+                (0..4).map(|index| float_at(&bytes, index * 4)).collect();
+            eprintln!(
+                "COMPOSITE-STATE SRV cell=0 src={} bytes_src={source} words={srv:08x?} base={base:#x} read={} first16={first:02x?} floats={floats:?}",
+                if srv_record.is_some() {
+                    "record"
+                } else {
+                    "descriptor"
+                },
+                bytes.len()
+            );
+        }
+        None => eprintln!("COMPOSITE-STATE SRV cell=0 words={srv:08x?} unreadable"),
+    }
+}
+
+/// Read `len` bytes at `gpu` from the memory the device sees: a loader constant
+/// upload's persistent mapping, or the title's mapped shadow. Labels the source
+/// so a stale copy is visible.
+fn read_gpu_bytes(gpu: u64, len: usize) -> Option<(&'static str, Vec<u8>)> {
+    {
+        let uploads = constant_uploads()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(upload) = uploads.upload_covering_gpu(gpu) {
+            let delta = usize::try_from(gpu.saturating_sub(upload.gpu)).unwrap_or(usize::MAX);
+            if upload.cpu != 0 && delta.saturating_add(len) <= upload.host_bytes as usize {
+                let mut out = vec![0u8; len];
+                // SAFETY: the persistent mapping covers `host_bytes`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        (upload.cpu as *const u8).add(delta),
+                        out.as_mut_ptr(),
+                        len,
+                    )
+                };
+                return Some(("upload", out));
+            }
+        }
+    }
+    let (resource, offset, _gpu, size) = resource_containing_gpu(gpu)?;
+    let (title, _gpu, _desc) = resource_by_host(resource as usize)?;
+    if offset.saturating_add(len as u64) > size {
+        return None;
+    }
+    let at = title.saturating_add(offset);
+    if !desc_readable(at as usize, len) {
+        return None;
+    }
+    let mut out = vec![0u8; len];
+    // SAFETY: the title range is committed and readable.
+    unsafe { std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), len) };
+    Some(("title", out))
+}
+
+/// `RIPTIDE_COMPOSITE_STATE=1`: the one-shot composite state dump.
+fn composite_state_enabled(setting: Option<&str>) -> bool {
+    setting.is_some_and(|value| value.trim() == "1")
 }
 
 /// The composite's cell 1 from the bound table, or `None` when the table is
@@ -24731,7 +24964,9 @@ fn composite_cell1(
 /// host PSO. Same root signature, VS, input layout, blend, depth and formats;
 /// only the pixel shader differs.
 fn composite_red_pso(this: *mut ListObject, native: &crate::hle::native_bind::ListNative) -> usize {
-    if std::env::var_os("RIPTIDE_COMPOSITE_RED").is_none() {
+    let fixed_vs =
+        composite_fixed_vs_enabled(std::env::var("RIPTIDE_COMPOSITE_FIXED_VS").ok().as_deref());
+    if !fixed_vs && std::env::var_os("RIPTIDE_COMPOSITE_RED").is_none() {
         return 0;
     }
     let Some(words) = composite_cell1(this, native) else {
@@ -24744,7 +24979,12 @@ fn composite_red_pso(this: *mut ListObject, native: &crate::hle::native_bind::Li
     if original == 0 {
         return 0;
     }
-    if let Some(&cached) = composite_red_psos()
+    let cache = if fixed_vs {
+        composite_fixed_vs_psos()
+    } else {
+        composite_red_psos()
+    };
+    if let Some(&cached) = cache
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&original)
@@ -24802,6 +25042,14 @@ fn composite_red_pso(this: *mut ListObject, native: &crate::hle::native_bind::Li
             },
         )
         .collect();
+    // The fixed VS reads only SV_VertexID, so its PSO declares no inputs.
+    let input_layout: &[riptide_render::pso::InputElementDesc<'_>] =
+        if fixed_vs { &[] } else { &layout };
+    let vs_dxil: &[u8] = if fixed_vs {
+        COMPOSITE_FIXED_VS
+    } else {
+        vs.dxil.as_slice()
+    };
     let mut render_target = [riptide_render::pso::RenderTargetBlendDesc {
         blend_enable: false,
         logic_op_enable: false,
@@ -24836,14 +25084,14 @@ fn composite_red_pso(this: *mut ListObject, native: &crate::hle::native_bind::Li
     let root = pipeline.root as *mut c_void;
     let desc = riptide_render::pso::GraphicsPipelineDesc {
         root_signature: &root,
-        vs: Some(vs.dxil.as_slice()),
+        vs: Some(vs_dxil),
         ps: Some(COMPOSITE_RED_PS),
         ds: None,
         hs: None,
         gs: None,
         ms: None,
         as_: None,
-        input_layout: &layout,
+        input_layout,
         blend_state: riptide_render::pso::BlendDesc {
             alpha_to_coverage_enable: pipeline.alpha_to_coverage,
             independent_blend_enable: false,
@@ -24918,12 +25166,13 @@ fn composite_red_pso(this: *mut ListObject, native: &crate::hle::native_bind::Li
             return 0;
         }
     };
-    composite_red_psos()
+    cache
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .insert(original, object);
     eprintln!(
-        "COMPOSITE-RED pso={object:#x} original={original:#x} first_frame={}",
+        "COMPOSITE-{} pso={object:#x} original={original:#x} first_frame={}",
+        if fixed_vs { "FIXED-VS" } else { "RED" },
         frame_count()
     );
     object
@@ -26496,6 +26745,15 @@ fn draw_rectangles(
         0
     };
     if composite {
+        maybe_composite_state(
+            this,
+            native,
+            vertices,
+            instances,
+            first,
+            expanded.len() / stride as usize,
+            stride,
+        );
         COMPOSITE_LIST.store(this as usize, Ordering::Relaxed);
         PLANE_HOST.store(target, Ordering::Relaxed);
         let probe = std::env::var_os("RIPTIDE_COMPOSITE_CLEAR_RED").is_some()
@@ -44106,6 +44364,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_composite_fixed_vs_asset_is_dxil_without_an_embedded_root_signature() {
+        // The PSO supplies `pipeline.root`; an embedded RTS0 here would have to
+        // match it, and this diagnostic shader reads nothing.
+        assert!(
+            COMPOSITE_FIXED_VS.len() > 4 && &COMPOSITE_FIXED_VS[..4] == b"DXBC",
+            "the checked-in blob is a DXBC container"
+        );
+        assert!(
+            COMPOSITE_FIXED_VS
+                .windows(4)
+                .any(|window| window == b"DXIL"),
+            "the checked-in blob carries a DXIL part"
+        );
+        assert!(
+            !COMPOSITE_FIXED_VS
+                .windows(4)
+                .any(|window| window == b"RTS0"),
+            "the diagnostic VS must not embed a root signature"
+        );
+    }
+
+    #[test]
+    fn the_composite_switches_are_off_unless_they_are_one() {
+        assert!(!composite_fixed_vs_enabled(None));
+        assert!(!composite_fixed_vs_enabled(Some("0")));
+        assert!(composite_fixed_vs_enabled(Some("1")));
+        assert!(composite_fixed_vs_enabled(Some(" 1 ")));
+        assert!(!composite_state_enabled(None));
+        assert!(!composite_state_enabled(Some("0")));
+        assert!(composite_state_enabled(Some("1")));
     }
 
     #[test]
