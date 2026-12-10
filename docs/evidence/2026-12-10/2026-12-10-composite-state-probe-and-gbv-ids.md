@@ -138,3 +138,54 @@ the fixed VS and the title's VS both write the full plane with the red PS. The
 black plane comes from the sampled offscreen: `d3d12_xs.rs:19293` reads it all
 zero, and the two `OFFSCREEN-PRODUCER` draws write nothing. The next slice is
 the offscreen producer pass. No behavioural fix is in this commit.
+
+## screen-s / screen-t: the present-offscreen and cell 1 are the same resource
+
+At `17c30927`, pack-new-13, `STOP_AT_FRAME=100`, with
+`RIPTIDE_PRESENT_OFFSCREEN=1 RIPTIDE_COMPOSITE_VA=1 RIPTIDE_READBACK_VA=0xd5cd70000
+RIPTIDE_READBACK_OFFSCREEN=1` (screen-s) and `RIPTIDE_READBACK_PRODUCER=1`
+(screen-t):
+
+```text
+COMPOSITE-VA frame=2 present_off=host=0x2953414dcc0 title=0xd5cd70000 gpu=0x0
+  reg=61/107 dim=3 fmt=28 3840x2160 flags=0x300001
+COMPOSITE-VA cell1 words=[eea00000,...] record_host=0x2953414dcc0 record_title=0x0
+  host_title=0xd5cd70000 record_reg=Some(61) newest_at_title=Some(61)
+  wrappers_at_title=1 current=Some((...,0xd5cd70000)) present_is_record=true
+  record_is_newest=true
+D3D12-POST-DRAW-ARM resource=0x2953414dcc0 ...            (after the producer's list)
+D3D12-POST-DRAW source=0x2953414dcc0 nonzero=8294400 rgb_nonzero=0
+  max_rgb=[0,0,0] first_rgba=[0,0,0,255] uv=[0,0,0,255] x3
+D3D12-READBACK-VA resource=0x2953414dcc0 nonzero=0 first_rgba=None
+D3D12-PRESENT offscreen resource=0x2953414dcc0 nonzero=0 first_rgba=None
+```
+
+Verdict:
+
+- **(a) refuted.** The stopgap target and cell 1's srv-key host are the same
+  pointer (`present_is_record=true`), the record is the newest and only wrapper
+  at title `0xd5cd70000` (`record_is_newest=true`, `wrappers_at_title=1`). The
+  record is not stale in this run. `0x1062120000` is not created in this run.
+- **(b) holds for the readback.** The same host reads `[0,0,0,255]` everywhere
+  when copied after the producer's list (`POST-DRAW`, `arm_post_draw_readback`
+  `d3d12_xs.rs:26148`) and all zero at present (`D3D12-READBACK-VA`
+  `:19351`, present copy `:19293`). The present copy (`PRESENT-ORDER ...
+  composite_submit=200 present_submit=200 waited=200`) does not reflect the
+  producer's final state; it is not the composite's input time.
+- **(c) the producer's content is black.** The draw does execute; after it the
+  target is fully opaque black (`alpha=255`, `rgb_nonzero=0`). The composite's
+  blend is `ONE / INV_SRC_ALPHA` (`src=2 dst=6`, COMPOSITE-STATE), so a source
+  of `[0,0,0,1]` yields `0 + dst*(1-1) = black`. The composite and its blend
+  are correct; the scene producer writes RGB 0.
+
+LARP keeps a generation word in its cell record and makes the host view at bind
+(`larp-notes/2026-12-10-composite-vs-larp.md`: `descriptor.rs:1200-1232`,
+`:185-206`, `host.rs:1661`), so a reused placed VA cannot serve an old view. Our
+`SrvRecord` has no generation and `resource_at` (`d3d12_xs.rs:35000`) returns the
+first wrapper at a title VA; release invalidates by host pointer
+(`null_cells_naming` `:8211`). The class is possible if a new placed resource
+takes a VA while the old wrapper stays registered, but it is not this run's
+cause.
+
+No behavioural fix is committed: the black is the producer's output, not the
+composite path.
