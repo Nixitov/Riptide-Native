@@ -5542,8 +5542,27 @@ mod windows_impl {
                         let foreign = begin == 0 || end <= begin || node < begin || node >= end;
                         let rsp = (*context).Rsp as usize;
                         let at = |offset: usize| -> usize { read(rsp.wrapping_add(offset)) };
+                        // The fault is a write into the region `r10` points at;
+                        // its size tells whether the insert ran past its own
+                        // allocation (a latent title bug the environment layout
+                        // can expose).
+                        let target = (*context).R10 as usize;
+                        let mut mbi = std::mem::zeroed::<
+                            windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION,
+                        >();
+                        let region = if target != 0
+                            && VirtualQuery(
+                                target as *const _,
+                                &mut mbi,
+                                std::mem::size_of_val(&mbi),
+                            ) != 0
+                        {
+                            mbi.RegionSize
+                        } else {
+                            0
+                        };
                         eprintln!(
-                            "INSERT-FAULT node={node:#x} node0={:#x} node8={:#x} node10={:#x} begin={begin:#x} end={end:#x} bucket={bucket:#x} table={table:#x} foreign={foreign} stack_b8={:#x} c0={:#x} c8={:#x} d0={:#x} d8={:#x} e0={:#x}",
+                            "INSERT-FAULT node={node:#x} node0={:#x} node8={:#x} node10={:#x} begin={begin:#x} end={end:#x} bucket={bucket:#x} table={table:#x} foreign={foreign} target={target:#x} region={region:#x} stack_b8={:#x} c0={:#x} c8={:#x} d0={:#x} d8={:#x} e0={:#x}",
                             read(node),
                             read(node.wrapping_add(8)),
                             read(node.wrapping_add(0x10)),
@@ -5976,6 +5995,25 @@ mod windows_impl {
             .with_max_level(tracing::Level::INFO)
             .with_writer(std::io::stderr)
             .init();
+        // Fingerprint the environment block: its size and layout shift with any
+        // added variable, and a latent title-side OOB write can depend on it
+        // (RIPTIDE_D3D12_WARP=1 crashed 4/4 with no WARP code run).
+        {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            let mut count = 0u64;
+            for (name, value) in std::env::vars_os() {
+                for unit in name.to_string_lossy().bytes().chain([0u8]) {
+                    hash ^= u64::from(unit);
+                    hash = hash.wrapping_mul(0x1000_0000_01b3);
+                }
+                for unit in value.to_string_lossy().bytes().chain([0u8]) {
+                    hash ^= u64::from(unit);
+                    hash = hash.wrapping_mul(0x1000_0000_01b3);
+                }
+                count += 1;
+            }
+            eprintln!("ENV-FINGERPRINT vars={count} hash={hash:016x}");
+        }
 
         let mut exe = None;
         let mut cache = None;
