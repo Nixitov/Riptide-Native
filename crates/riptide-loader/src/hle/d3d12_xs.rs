@@ -24114,13 +24114,17 @@ extern "system" fn list_targets(
                 .copied()
                 .unwrap_or(0);
             // A bound target is a use: refresh its idle clock and revive a
-            // retired backing (the target map then names the new host).
-            if resource != 0
-                && let Some(pointer) = resource_pointer_by_host(resource)
-            {
-                stamp_use(pointer, frame_count());
-                // SAFETY: the registry holds live wrappers.
-                resource = unsafe { (*pointer).host as usize };
+            // retired backing (the target map then names the new host). A
+            // retired target's map entry still holds the old host pointer, so
+            // the view's title VA is the fallback that finds the wrapper.
+            if resource != 0 {
+                let pointer = resource_pointer_by_host(resource)
+                    .or_else(|| crate::hle::gpu_only::view_title_va(title).and_then(resource_at));
+                if let Some(pointer) = pointer {
+                    stamp_use(pointer, frame_count());
+                    // SAFETY: the registry holds live wrappers.
+                    resource = unsafe { (*pointer).host as usize };
+                }
             }
             // SAFETY: checked non-null; the list lives for the call.
             unsafe {
