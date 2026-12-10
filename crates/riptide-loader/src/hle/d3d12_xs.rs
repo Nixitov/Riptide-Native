@@ -8503,6 +8503,17 @@ fn depth_resources() -> &'static Mutex<HashMap<u64, usize>> {
     DEPTH_RESOURCES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Whether a backing with `flags` may host this view kind. D3D12 refuses a
+/// RenderTargetView on a resource without `ALLOW_RENDER_TARGET` (id=42) and a
+/// DepthStencilView without `ALLOW_DEPTH_STENCIL`; either removes the device.
+fn view_target_allows(is_depth: bool, flags: u32) -> bool {
+    if is_depth {
+        flags & 0x2 != 0
+    } else {
+        flags & 0x1 != 0
+    }
+}
+
 /// Rebuild every CPU view (RTV/DSV) that names `host` on the newest backing at
 /// `address`. True when no view names it any more (or none ever did).
 fn redirect_views_naming(host: usize, address: u64) -> bool {
@@ -8534,11 +8545,15 @@ fn redirect_views_naming(host: usize, address: u64) -> bool {
         return false;
     };
     // SAFETY: the registry holds live wrappers.
-    let new_host = unsafe { (*newest).host };
+    let (new_host, new_flags) = unsafe { ((*newest).host, (*newest).desc.flags) };
     if new_host.is_null() {
         return false;
     }
-    let mut rebuilt = Vec::with_capacity(handles.len());
+    // The newest backing at the address may be another kind entirely (address
+    // copy shares a VA): D3D12 refuses an RTV on a resource without
+    // ALLOW_RENDER_TARGET (id=42) and removes the device. Keep the old host
+    // rather than build an illegal view.
+    let mut plans = Vec::with_capacity(handles.len());
     for (handle, depth) in handles {
         let Some(view) = view_descs()
             .lock()
@@ -8548,9 +8563,23 @@ fn redirect_views_naming(host: usize, address: u64) -> bool {
         else {
             return false;
         };
+        if !view_target_allows(depth, new_flags) {
+            static INCOMPATIBLE: AtomicU64 = AtomicU64::new(0);
+            let n = INCOMPATIBLE.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_multiple_of(1024) {
+                eprintln!(
+                    "D3D12-RESOURCE retire-view-incompatible n={n} handle={handle:#x} depth={depth} flags={new_flags:#x} va={address:#x} (host kept)"
+                );
+            }
+            return false;
+        }
         let Some((host_handle, record)) = view_handle("Device.RetireView", handle) else {
             return false;
         };
+        plans.push((handle, depth, view, host_handle, record));
+    }
+    let mut rebuilt = Vec::with_capacity(plans.len());
+    for (handle, depth, view, host_handle, record) in plans {
         // SAFETY: a live device, the newest host resource, the description this
         // handle was created with, and a descriptor cell the handle owns.
         unsafe {
@@ -36445,6 +36474,17 @@ mod address_copy_tests {
         unregister_resource(newest);
         // SAFETY: the Box came from `Box::into_raw` in `wrapper`.
         unsafe { drop(Box::from_raw(newest)) };
+    }
+
+    #[test]
+    fn a_view_is_rebuilt_only_on_a_backing_that_allows_it() {
+        // D3D12 id=42: an RTV on a resource without ALLOW_RENDER_TARGET removes
+        // the device; a DSV without ALLOW_DEPTH_STENCIL is the same.
+        assert!(view_target_allows(false, 0x1));
+        assert!(!view_target_allows(false, 0x0));
+        assert!(!view_target_allows(false, 0x2));
+        assert!(view_target_allows(true, 0x2));
+        assert!(!view_target_allows(true, 0x1));
     }
 
     #[test]
