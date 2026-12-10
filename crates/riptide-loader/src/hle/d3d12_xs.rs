@@ -4291,7 +4291,7 @@ extern "system" fn create_console_pipeline(
     // lookup and is not dumped.
     let _ = dump_slot67_container(container.as_deref(), dxbc);
     if !dxbc && let Some(container) = container.as_deref() {
-        match crate::hle::native_pack::translated(container, 1, 0) {
+        match crate::hle::native_pack::translated(container, PACK_LOOKUP_NODE_MASK, 0) {
             Ok(host_shader) => {
                 let host = if this.is_null() {
                     std::ptr::null_mut()
@@ -4918,7 +4918,7 @@ fn stream_pipeline(
         label: &str,
         container: &[u8],
     ) -> Result<riptide_shader::emit::HostShader, i32> {
-        match crate::hle::shader::prepare_with_state(container, 0, 0) {
+        match crate::hle::shader::prepare_with_state(container, pack_lookup_mask_for_stream(), 0) {
             Ok(crate::hle::shader::Prepared::Translated(host)) => Ok(host),
             Ok(_) => {
                 eprintln!("D3D12-PSO graphics {label} is not a translated native shader");
@@ -5578,6 +5578,16 @@ fn write_shader_dump(hash_prefix: &str, name: &str, bytes: &[u8]) -> bool {
 fn dump_shader_container(bytes: &[u8]) -> bool {
     let short = &blake3::hash(bytes).to_hex()[..16];
     write_shader_dump(short, &format!("{short}.bin"), bytes)
+}
+
+/// The console node mask every pack lookup asks with. The slot-67 path and the
+/// stream (slot 86) path must agree: a dump/merge keyed for one mask is a miss
+/// for the other (`screen-long-b`: Ms keyed at mask 0 while the pack held 1).
+const PACK_LOOKUP_NODE_MASK: u32 = 1;
+
+/// The mask the stream (slot 86) path uses for its pack key.
+fn pack_lookup_mask_for_stream() -> u32 {
+    PACK_LOOKUP_NODE_MASK
 }
 
 /// Dump a stream (slot 86) pipeline's shader containers the way
@@ -47157,6 +47167,16 @@ mod shader_dump_tests {
 
     fn short(bytes: &[u8]) -> String {
         blake3::hash(bytes).to_hex()[..16].to_string()
+    }
+
+    #[test]
+    fn the_stream_and_slot_67_pack_lookups_use_the_same_node_mask() {
+        assert_eq!(pack_lookup_mask_for_stream(), PACK_LOOKUP_NODE_MASK);
+        assert_ne!(
+            pack_lookup_mask_for_stream(),
+            0,
+            "a graphics stream keyed at mask 0 misses the mask-1 pack entry"
+        );
     }
 
     #[test]
