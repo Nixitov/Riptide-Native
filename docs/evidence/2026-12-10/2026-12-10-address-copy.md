@@ -435,3 +435,22 @@ debug error id (only the pre-existing 646/527/822), so it is no longer a
 destroyed-resource read; a CPU-side nulling race or a null RTV still in a
 ecorded list is the remaining suspect. Switch stays off; no 1500 numbers.
 
+
+### Frame-23 dump, title-shadow writes, and the stale pack
+
+Dump: d3d10warp!UMDevice::CreateRenderTargetView12+0x15e (mov [rbx],rax,
+bx=0) <- D3D12Core!CDevice::CreateRenderTargetView <-
+un!revive_view_at_bind <- un!list_targets. Revival passed the format/flag gate
+and WARP still null-stored, so revival on WARP is not usable as-is.
+
+Audit: write_null_view zeroed the title-visible shadow cell when
+start != host_start (14501), and revive copied into it. Fixed in cce272c0:
+etirement uses write_null_view_with(..., false) (host cell only, red test with
+two buffers), and revive no longer writes the shadow.
+
+Default control after 60da640a: WARP 1500, STOP-AT-FRAME, live 6.63 GB at 1380 —
+no regression.
+
+The next B run did not reach the release: NATIVE-PACK STALE FINGERPRINT`n(pack-new-16.hsh, sidecar mismatch), every SHADER-PREPARE failed and the run
+timed out at load. The nulling switch stays off.
+
