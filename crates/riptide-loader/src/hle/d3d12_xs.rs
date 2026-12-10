@@ -8484,19 +8484,38 @@ fn view_redirect_target(address: u64) -> Option<*mut ResourceObject> {
     (!host.is_null()).then_some(newest)
 }
 
+/// DSV handle -> host resource, so retirement rebuilds depth views too (the RTV
+/// map does not carry them, and an all-zero DSV is an invalid call).
+static DEPTH_RESOURCES: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+
+fn depth_resources() -> &'static Mutex<HashMap<u64, usize>> {
+    DEPTH_RESOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Rebuild every CPU view (RTV/DSV) that names `host` on the newest backing at
 /// `address`. True when no view names it any more (or none ever did).
 fn redirect_views_naming(host: usize, address: u64) -> bool {
-    let handles: Vec<u64> = {
+    let mut handles: Vec<(u64, bool)> = {
         let targets = rtv_resources()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         targets
             .iter()
             .filter(|(_, mapped)| **mapped == host)
-            .map(|(handle, _)| *handle)
+            .map(|(handle, _)| (*handle, false))
             .collect()
     };
+    {
+        let depth = depth_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        handles.extend(
+            depth
+                .iter()
+                .filter(|(_, mapped)| **mapped == host)
+                .map(|(handle, _)| (*handle, true)),
+        );
+    }
     if handles.is_empty() {
         return true;
     }
@@ -8509,7 +8528,7 @@ fn redirect_views_naming(host: usize, address: u64) -> bool {
         return false;
     }
     let mut rebuilt = Vec::with_capacity(handles.len());
-    for handle in handles {
+    for (handle, depth) in handles {
         let Some(view) = view_descs()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -8533,21 +8552,28 @@ fn redirect_views_naming(host: usize, address: u64) -> bool {
             );
         }
         copy_view_to_shadow(record, host_handle, handle);
-        rebuilt.push((handle, host_handle));
+        rebuilt.push((handle, host_handle, depth));
     }
     {
         let mut targets = rtv_resources()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let mut depth = depth_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let mut words = rtv_words()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        for (handle, host_handle) in rebuilt {
-            targets.insert(handle, new_host as usize);
-            if desc_readable(host_handle as usize, 24) {
-                // SAFETY: 24 bytes at the host cell were just written and read.
-                let fresh = unsafe { std::ptr::read_unaligned(host_handle as *const [u32; 6]) };
-                words.insert(handle, fresh);
+        for (handle, host_handle, is_depth) in rebuilt {
+            if is_depth {
+                depth.insert(handle, new_host as usize);
+            } else {
+                targets.insert(handle, new_host as usize);
+                if desc_readable(host_handle as usize, 24) {
+                    // SAFETY: 24 bytes at the host cell were just written and read.
+                    let fresh = unsafe { std::ptr::read_unaligned(host_handle as *const [u32; 6]) };
+                    words.insert(handle, fresh);
+                }
             }
             note_shadow_cell(handle, host_handle, new_host as usize);
         }
@@ -8586,6 +8612,18 @@ fn retire_target_views(host: usize) -> usize {
 /// released, and retire its words so a mirror cannot restore them. A cell
 /// rewritten since the record was made is left alone.
 fn null_cells_naming(host: usize) -> u64 {
+    null_cells_naming_with(host, true)
+}
+
+/// The bookkeeping half of [`null_cells_naming`] without writing the cells: a
+/// title-owned cell may still be bound by a recorded list, and an all-zero DSV
+/// is an invalid call. The mirror moves the retired bytes to the newest backing
+/// instead; the records only stop a later mirror from restoring the old words.
+fn retire_cells_naming(host: usize) -> u64 {
+    null_cells_naming_with(host, false)
+}
+
+fn null_cells_naming_with(host: usize, write_cells: bool) -> u64 {
     if host == 0 {
         return 0;
     }
@@ -8629,18 +8667,22 @@ fn null_cells_naming(host: usize) -> u64 {
     }
     retire_host_words(&words);
     let mut nulled = 0;
-    for (cell, named) in taken {
-        if cell == 0 || !desc_readable(cell as usize, 32) {
-            continue;
+    if write_cells {
+        for (cell, named) in taken {
+            if cell == 0 || !desc_readable(cell as usize, 32) {
+                continue;
+            }
+            // SAFETY: the 32-byte cell was checked readable.
+            let current = unsafe { std::ptr::read_unaligned(cell as *const [u32; 8]) };
+            let Some(null) = null_cell_words(current, named.words) else {
+                continue;
+            };
+            // SAFETY: the same 32-byte cell, now the null descriptor.
+            with_descriptor_write(|| unsafe {
+                std::ptr::write_unaligned(cell as *mut [u32; 8], null)
+            });
+            nulled += 1;
         }
-        // SAFETY: the 32-byte cell was checked readable.
-        let current = unsafe { std::ptr::read_unaligned(cell as *const [u32; 8]) };
-        let Some(null) = null_cell_words(current, named.words) else {
-            continue;
-        };
-        // SAFETY: the same 32-byte cell, now the null descriptor.
-        with_descriptor_write(|| unsafe { std::ptr::write_unaligned(cell as *mut [u32; 8], null) });
-        nulled += 1;
     }
     if nulled > 0 {
         crate::hle::cpu_profile::note_retire_cells_nulled(nulled);
@@ -14705,6 +14747,12 @@ fn create_view_impl(
                     words,
                 },
             );
+        if host_slot == pc::device::CREATE_DEPTH_STENCIL_VIEW {
+            depth_resources()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(handle, host_resource as usize);
+        }
     }
     // The console description that produced this host descriptor, so a table
     // cell the title later writes itself can be translated by content.
@@ -35145,8 +35193,15 @@ fn release_superseded_resources() {
             }
         }
         // A live descriptor cell may still name this host resource. Null those
-        // cells before the memory goes away so the GPU cannot read it.
-        null_cells_naming(item.host);
+        // cells before the memory goes away so the GPU cannot read it. A
+        // title-owned cell is only retired (records and words), never written:
+        // the mirror moves it to the newest backing, and an all-zero DSV is an
+        // invalid call (screen-addr-b4).
+        if item.pointer == 0 {
+            null_cells_naming(item.host);
+        } else {
+            retire_cells_naming(item.host);
+        }
         // SAFETY: the host resource of an unregistered loader-owned wrapper;
         // both submit boundaries that could name it have passed.
         unsafe { host_release(item.host as *mut c_void) };
