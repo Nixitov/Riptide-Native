@@ -8170,6 +8170,15 @@ impl NamedCells {
         self.cells.insert(cell, NamedCell { words, resource });
     }
 
+    /// Every recorded cell, so one submit boundary can test many hosts without
+    /// locking the table per host.
+    fn snapshot(&self) -> Vec<(u64, [u32; 8], usize)> {
+        self.cells
+            .iter()
+            .map(|(&cell, named)| (cell, named.words, named.resource))
+            .collect()
+    }
+
     /// The cells naming `resource`, removed from the registry so no later
     /// release writes through the same slot twice.
     fn take_for(&mut self, resource: usize) -> Vec<(u64, NamedCell)> {
@@ -8193,6 +8202,34 @@ impl NamedCells {
 /// means the cell was rewritten since the record was made and is left alone.
 fn null_cell_words(current: [u32; 8], recorded: [u32; 8]) -> Option<[u32; 8]> {
     (current == recorded).then_some([0u32; 8])
+}
+
+/// Whether the descriptor cell at `cell` is readable and still holds exactly
+/// `recorded`. An unreadable cell names nothing we can prove, so it does not
+/// keep a host alive.
+fn cell_names(cell: u64, recorded: [u32; 8]) -> bool {
+    if cell == 0 || !desc_readable(cell as usize, 32) {
+        return false;
+    }
+    // SAFETY: desc_readable checked 32 bytes at the cell.
+    unsafe { std::ptr::read_unaligned(cell as *const [u32; 8]) == recorded }
+}
+
+/// How many recorded cells still hold exactly the words they were recorded
+/// with. Such a cell names the host now, and the title may bind it again:
+/// freeing the host (or nulling the cell) would hand the GPU a dead resource
+/// (screen-addr-iso: OMSetRenderTargets on a nulled RTV cell crashed the
+/// driver reading a null resource).
+fn still_named_in(snapshot: &[(u64, [u32; 8], usize)], resource: usize) -> usize {
+    if resource == 0 {
+        return 0;
+    }
+    // The read may commit a title page, so it happens outside the table lock.
+    snapshot
+        .iter()
+        .filter(|(_, _, owner)| *owner == resource)
+        .filter(|(cell, words, _)| cell_names(*cell, *words))
+        .count()
 }
 
 /// The title bytes each logical table cell last held, keyed by table offset and
@@ -10997,6 +11034,25 @@ mod desc_translate_tests {
                 .is_none(),
             "a released resource must not leave its SRV record resolvable"
         );
+    }
+
+    #[test]
+    fn a_cell_still_holding_the_descriptor_keeps_its_host_named() {
+        let mut cell = [0u32; 8];
+        cell[0] = 0x1234;
+        let address = cell.as_ptr() as u64;
+        let mut named = super::NamedCells::default();
+        named.set(address, cell, 0x2000);
+        let snapshot = named.snapshot();
+        assert_eq!(
+            super::still_named_in(&snapshot, 0x2000),
+            1,
+            "a cell the title has not rewritten still names its host"
+        );
+        // The title rewrote the cell with a new view: the old host is free.
+        cell[0] = 0x5678;
+        assert_eq!(super::still_named_in(&snapshot, 0x2000), 0);
+        assert_eq!(super::still_named_in(&snapshot, 0x9999), 0);
     }
 
     #[test]
@@ -34722,6 +34778,10 @@ struct SupersededResource {
     address: u64,
     /// The release reason: "superseded", "freed" or "record".
     kind: &'static str,
+    /// The title-owned wrapper whose host this is (0 for a resource that was
+    /// already unregistered). Its destructive release waits until no recorded
+    /// descriptor cell still names the host.
+    pointer: usize,
 }
 
 #[derive(Default)]
@@ -34829,6 +34889,7 @@ fn supersede_loader_resources(address: u64, keep: *mut ResourceObject) {
             bytes,
             address,
             kind: "superseded",
+            pointer: 0,
         });
     }
 }
@@ -34836,12 +34897,62 @@ fn supersede_loader_resources(address: u64, keep: *mut ResourceObject) {
 /// Release what has been superseded for two submit boundaries. Called at a
 /// submit start, so the submit that could still name it has had its fence wait.
 fn release_superseded_resources() {
-    let mut queue = superseded_resources()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     static LOGGED: AtomicU64 = AtomicU64::new(0);
-    let SupersededQueue { retired, aging } = &mut *queue;
-    for item in age_superseded(retired, aging) {
+    static DEFERRED_LOGGED: AtomicU64 = AtomicU64::new(0);
+    let release = {
+        let mut queue = superseded_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let SupersededQueue { retired, aging } = &mut *queue;
+        age_superseded(retired, aging)
+    };
+    // One pass over the recorded cells, and only if a title-owned host is due.
+    let cells = if release.iter().any(|item| item.pointer != 0) {
+        desc_named_cells()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .snapshot()
+    } else {
+        Vec::new()
+    };
+    let mut postponed = Vec::new();
+    for item in release {
+        if item.pointer != 0 {
+            let registered = resource_registry()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains(&item.pointer);
+            if !registered {
+                // The title released the wrapper itself; that Release already
+                // freed the host.
+                continue;
+            }
+            let named = still_named_in(&cells, item.host);
+            if named > 0 {
+                // A recorded descriptor cell still holds this host's
+                // descriptor, and the title may bind it again. Freeing the host
+                // (or nulling the cell) is the screen-addr-iso crash; try again
+                // at the next boundary.
+                let n = DEFERRED_LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_multiple_of(1024) {
+                    eprintln!(
+                        "D3D12-RESOURCE retire-deferred n={n} va={:#x} bytes={} cells={named}",
+                        item.address, item.bytes
+                    );
+                }
+                postponed.push(item);
+                continue;
+            }
+            // Nothing names it now: drop the view map entry, then clear the
+            // wrapper's host so a later title Release cannot free it twice.
+            retire_target_views(item.host);
+            let pointer = item.pointer as *mut ResourceObject;
+            // SAFETY: the registry says the wrapper is live.
+            if unsafe { (*pointer).host as usize } == item.host {
+                // SAFETY: same wrapper, still registered.
+                unsafe { (*pointer).host = std::ptr::null_mut() };
+            }
+        }
         // A live descriptor cell may still name this host resource. Null those
         // cells before the memory goes away so the GPU cannot read it.
         null_cells_naming(item.host);
@@ -34857,6 +34968,14 @@ fn release_superseded_resources() {
                 item.address, item.bytes
             );
         }
+    }
+    if !postponed.is_empty() {
+        // Back into the aging set: retried at the next submit boundary.
+        superseded_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .aging
+            .extend(postponed);
     }
 }
 
@@ -35319,17 +35438,11 @@ fn retire_title_backing(resource: *mut ResourceObject) -> bool {
     if host_is_shared(host as usize) {
         return false;
     }
-    // A live descriptor cell may still name this host resource. Null those
-    // cells before the memory goes away; the target map drops the views first
-    // and remembers them so a later clear can skip instead of failing.
-    retire_target_views(host as usize);
-    null_cells_naming(host as usize);
-    // SAFETY: clear the host pointer so nothing can release it twice; the
-    // wrapper stays registered and is marked retired for revival. State is
-    // only in the side table: the title reads this object's header on Release.
-    unsafe {
-        (*resource).host = std::ptr::null_mut();
-    }
+    // Nothing destructive happens here: the title is inside its own
+    // placement/erase path, and a nulled cell or dropped view it still binds is
+    // a dead descriptor (screen-addr-b/b2 title erase walk, screen-addr-iso
+    // OMSetRenderTargets). Mark for redirection only; the empty host release
+    // runs at a submit boundary once no recorded cell still names it.
     mark_retired(
         resource,
         RetiredBacking {
@@ -35351,6 +35464,7 @@ fn retire_title_backing(resource: *mut ResourceObject) -> bool {
             bytes,
             address,
             kind: "title-superseded",
+            pointer: resource as usize,
         });
     let n = HOST_BACKING_RETIRED.fetch_add(1, Ordering::Relaxed) + 1;
     HOST_BACKING_RETIRED_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -36184,6 +36298,7 @@ fn page_backing_release(host_device: *mut c_void, page_key: u64) {
             bytes: backing.bytes,
             address: backing.page * PAGE_BYTES,
             kind: "page",
+            pointer: 0,
         });
 }
 
@@ -36739,6 +36854,7 @@ pub(crate) fn title_pages_replaced(start: u64, end: u64) {
             bytes,
             address: unsafe { (*pointer).title_address },
             kind: "freed",
+            pointer: 0,
         });
     }
 }
@@ -36920,6 +37036,7 @@ fn release_record_resource(pointer: usize) {
             bytes,
             address,
             kind: "record",
+            pointer: 0,
         });
 }
 
