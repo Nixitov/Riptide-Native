@@ -3201,7 +3201,7 @@ mod windows_impl {
                 // from which title caller. The WARP crash inserts into a
                 // zero-header container; the init hook that must precede it is
                 // identified by diffing this log between the two runs.
-                let account_site = matches!(index, 30..=33 | 58 | 61..=65);
+                let account_site = matches!(index, 34..=36 | 45..=49 | 55..=70);
                 if std::env::var_os("RIPTIDE_HOOK_ORDER").is_some() && (hits < 400 || account_site)
                 {
                     let tid =
