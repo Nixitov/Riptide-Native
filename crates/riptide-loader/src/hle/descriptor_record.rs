@@ -1,0 +1,494 @@
+//! Our own 32-byte descriptor record, written into the title's descriptor cells.
+//!
+//! Slice 1 of `docs/design/descriptor-records.md`: the record type, its encode and
+//! decode, and the recognition that tells a record from a title-built RDNA
+//! descriptor or from bytes that are neither. Nothing writes a record yet, so the
+//! module is unused until slice 2; the `allow` goes with the wiring.
+//!
+//! A cell holds a *description* of a view (its entry in the view-record table, or a
+//! constant buffer view named whole), never a host descriptor. The host view is made
+//! from the record at bind, from the resource that is current at the record's console
+//! address at that moment, so a re-placed console resource is found instead of a
+//! stale host copy.
+//!
+//! Words of a view record (32 bytes), and of a sampler record (16 bytes, w0..w3):
+//!
+//! ```text
+//! w0      tag, little-endian `rVID`
+//! w1      entry index, or a constant view's payload low 32 bits
+//! w2      bits 29:0 entry generation (>= 1), or a constant view's payload high bits;
+//!         bits 31:30 must be 0 (a record is never an image descriptor, which needs
+//!         bit 31 of w2 set: `rdna_desc::decode_image`)
+//! w3      bits 31:29 kind (0 entry, 1 constant, 2 placed, 3 mip), bits 28:12 must be
+//!         zero, bits 11:0 carried[0]
+//! w4..w7  carried[1..4] (the layer's alone, zero until a slice needs them)
+//! ```
+//!
+//! The layout is chosen so a record can never decode as an RDNA buffer or image: the
+//! image decoders need w2 bit 31 (resource level) and an image type in w3 bits 31:28,
+//! the Xbox image needs `w3 >> 24 == 0x30`, and the buffer decoder needs a nonzero
+//! format field in w3 bits 18:12. A record holds all of those at zero or below their
+//! range. Recognition is still tag first, and a wrong recognition is safe in one
+//! direction only: a record only names a table entry and a generation, so a forged one
+//! resolves to nothing rather than to another view.
+
+#![allow(dead_code)] // slice 2 wires this in; see docs/design/descriptor-records.md §7.1
+
+use crate::hle::rdna_desc::{
+    BufferDesc, ImageDesc, decode_buffer, decode_image, decode_xbox_image,
+};
+
+/// The record tag, little-endian bytes `rVID`.
+pub(crate) const TAG: u32 = u32::from_le_bytes(*b"rVID");
+
+/// Bytes in a view record: the console's image/buffer descriptor (and the title's
+/// table stride).
+pub(crate) const VIEW_BYTES: usize = 32;
+/// Bytes in a sampler record: the console's sampler descriptor.
+pub(crate) const SAMPLER_BYTES: usize = 16;
+/// Words in a view record.
+pub(crate) const VIEW_WORDS: usize = 8;
+/// Words in a sampler record.
+pub(crate) const SAMPLER_WORDS: usize = 4;
+
+/// Bits of the generation word that hold the generation (or a constant's payload).
+const GENERATION_BITS: u32 = 30;
+/// The highest generation a record may name; 0 is never one.
+pub(crate) const GENERATIONS: u32 = (1 << GENERATION_BITS) - 1;
+/// Where the kind sits in the carried word (w3 bits 31:29).
+const KIND_SHIFT: u32 = 29;
+/// The bits of w3 that are neither kind nor carried: they stay zero so a record is
+/// never an Xbox image (`decode_xbox_image` needs `w3 >> 24 == 0x30`, and the kind
+/// shift makes those bits 0x00/0x20/0x40/0x60) nor an RDNA buffer (`format` is w3
+/// bits 18:12, held at zero here).
+const W3_RESERVED: u32 = 0x1fff_f000;
+/// The carried bits of the kind word, below the buffer-format field.
+const CARRIED_MASK: u32 = 0xfff;
+/// Bits of a constant buffer view's address in its payload: any address a program
+/// can have.
+const CONSTANT_ADDRESS_BITS: u32 = 47;
+/// The size code above `CONSTANT_LARGE` is in units of 256 bytes.
+const CONSTANT_LARGE: u32 = 1 << 14;
+/// The size field has 15 bits.
+const CONSTANT_SIZE_LIMIT: u32 = 1 << 15;
+
+/// What a record's payload words name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordKind {
+    /// `index`/`generation` name an entry of the view-record table.
+    Entry,
+    /// The payload is a constant buffer view named whole: address and size.
+    Constant,
+    /// A view of placed memory named whole (reserved until slice 3).
+    Placed,
+    /// A view of a streamed mip handle (reserved).
+    Mip,
+}
+
+impl RecordKind {
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            RecordKind::Entry => 0,
+            RecordKind::Constant => 1,
+            RecordKind::Placed => 2,
+            RecordKind::Mip => 3,
+        }
+    }
+
+    pub(crate) fn from_code(code: u32) -> Option<RecordKind> {
+        match code {
+            0 => Some(RecordKind::Entry),
+            1 => Some(RecordKind::Constant),
+            2 => Some(RecordKind::Placed),
+            3 => Some(RecordKind::Mip),
+            _ => None,
+        }
+    }
+}
+
+/// The record a cell holds. For [`RecordKind::Entry`] the two payload words are an
+/// entry index and that entry's generation; for the other kinds they are the whole
+/// view, read through the accessors rather than the fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Record {
+    pub(crate) kind: RecordKind,
+    pub(crate) index: u32,
+    pub(crate) generation: u32,
+    pub(crate) carried: [u32; 5],
+}
+
+impl Record {
+    /// A record of table entry `index` at `generation`. `None` for generation 0 or
+    /// one past [`GENERATIONS`]: neither is a view this layer made.
+    pub(crate) fn entry(index: u32, generation: u32) -> Option<Record> {
+        (generation != 0 && generation <= GENERATIONS).then_some(Record {
+            kind: RecordKind::Entry,
+            index,
+            generation,
+            carried: [0; 5],
+        })
+    }
+
+    /// A record naming the constant buffer view of `size` bytes at `address` whole.
+    /// `None` for a null view (address 0), an address past 47 bits, or a size the
+    /// 15-bit code cannot hold (16 KiB or more that is not a multiple of 256, or
+    /// reaches 4 MiB): such a view is a table entry.
+    pub(crate) fn constant(address: u64, size: u32) -> Option<Record> {
+        if address == 0 || address >> CONSTANT_ADDRESS_BITS != 0 {
+            return None;
+        }
+        let code = if size < CONSTANT_LARGE {
+            size
+        } else if size.is_multiple_of(256) && size >> 8 < CONSTANT_LARGE {
+            CONSTANT_LARGE | (size >> 8)
+        } else {
+            return None;
+        };
+        debug_assert!(code < CONSTANT_SIZE_LIMIT);
+        let payload = u64::from(code) << CONSTANT_ADDRESS_BITS | address;
+        Some(Record {
+            kind: RecordKind::Constant,
+            index: payload as u32,
+            generation: (payload >> 32) as u32,
+            carried: [0; 5],
+        })
+    }
+
+    /// The host cell cache key: the generation above the index, or the whole constant
+    /// payload. Never 0 for a record this layer made.
+    pub(crate) fn key(&self) -> u64 {
+        u64::from(self.generation) << 32 | u64::from(self.index)
+    }
+
+    /// The view's address, for a constant record.
+    pub(crate) fn constant_address(&self) -> Option<u64> {
+        (self.kind == RecordKind::Constant)
+            .then(|| self.key() & ((1u64 << CONSTANT_ADDRESS_BITS) - 1))
+    }
+
+    /// The view's size in bytes, for a constant record.
+    pub(crate) fn constant_size(&self) -> Option<u32> {
+        (self.kind == RecordKind::Constant).then(|| {
+            let code = (self.key() >> CONSTANT_ADDRESS_BITS) as u32;
+            if code < CONSTANT_LARGE {
+                code
+            } else {
+                (code & (CONSTANT_LARGE - 1)) << 8
+            }
+        })
+    }
+
+    /// The eight words of a view record.
+    pub(crate) fn encode(&self) -> [u32; VIEW_WORDS] {
+        let mut words = [0u32; VIEW_WORDS];
+        words[0] = TAG;
+        words[1] = self.index;
+        words[2] = self.generation;
+        words[3] = self.kind.code() << KIND_SHIFT | (self.carried[0] & CARRIED_MASK);
+        words[4..].copy_from_slice(&self.carried[1..]);
+        words
+    }
+
+    /// The four words of a sampler record (16 bytes; nothing past them).
+    pub(crate) fn encode_sampler(&self) -> [u32; SAMPLER_WORDS] {
+        let words = self.encode();
+        [words[0], words[1], words[2], words[3]]
+    }
+
+    /// The record `words` holds, if their first four words are one of ours.
+    pub(crate) fn decode(words: &[u32]) -> Option<Record> {
+        if !Self::is_record(words) {
+            return None;
+        }
+        let [tag, index, generation, held] = [words[0], words[1], words[2], words[3]];
+        debug_assert_eq!(tag, TAG);
+        let kind = RecordKind::from_code(held >> KIND_SHIFT)?;
+        let mut carried = [0u32; 5];
+        carried[0] = held & CARRIED_MASK;
+        for (slot, word) in carried[1..].iter_mut().zip(words.iter().skip(4)) {
+            *slot = *word;
+        }
+        Some(Record {
+            kind,
+            index,
+            generation,
+            carried,
+        })
+    }
+
+    /// Whether `words` starts with a record of ours. The cheap half of [`decode`].
+    pub(crate) fn is_record(words: &[u32]) -> bool {
+        if words.len() < SAMPLER_WORDS || words[0] != TAG {
+            return false;
+        }
+        let generation = words[2];
+        // A record is never an image descriptor: those need this bit set (resource
+        // level), and it is above the generation field.
+        if generation >> GENERATION_BITS != 0 {
+            return false;
+        }
+        let held = words[3];
+        // Nor a buffer or an Xbox image: the kind word holds no `format` field and
+        // no image marker.
+        if held & W3_RESERVED != 0 {
+            return false;
+        }
+        match RecordKind::from_code(held >> KIND_SHIFT) {
+            Some(RecordKind::Entry) => generation != 0,
+            // A constant's payload is its address: a null view is an empty cell.
+            Some(RecordKind::Constant) => generation != 0 || words[1] != 0,
+            Some(RecordKind::Placed | RecordKind::Mip) => true,
+            None => false,
+        }
+    }
+}
+
+/// What a descriptor cell holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CellForm {
+    /// All zero: no view (the title's null descriptor).
+    Empty,
+    /// One of our records.
+    Record(Record),
+    /// A title-built image descriptor, in either layout we decode.
+    Image(ImageDesc),
+    /// A title-built buffer descriptor.
+    Buffer(BufferDesc),
+    /// Neither: native descriptor bytes, a partial write, or something we do not
+    /// know. It is never treated as a record.
+    Foreign,
+}
+
+/// Classify a cell. A record is recognised by its tag and shape before the RDNA
+/// decoders run; a record can never decode as either (see the module docs).
+pub(crate) fn classify(words: &[u32]) -> CellForm {
+    if words.iter().all(|&word| word == 0) {
+        return CellForm::Empty;
+    }
+    let mut cell = [0u32; VIEW_WORDS];
+    for (slot, word) in cell.iter_mut().zip(words.iter()) {
+        *slot = *word;
+    }
+    if let Some(record) = Record::decode(&cell) {
+        return CellForm::Record(record);
+    }
+    if let Some(image) = decode_image(cell) {
+        return CellForm::Image(image);
+    }
+    if let Some(image) = decode_xbox_image(cell) {
+        return CellForm::Image(image);
+    }
+    if let Some(buffer) = decode_buffer([cell[0], cell[1], cell[2], cell[3]]) {
+        return CellForm::Buffer(buffer);
+    }
+    CellForm::Foreign
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CellForm, GENERATIONS, Record, RecordKind, SAMPLER_WORDS, TAG, VIEW_WORDS, classify,
+    };
+    use crate::hle::rdna_desc::{decode_buffer, decode_image, decode_xbox_image};
+
+    fn entry(index: u32, generation: u32) -> Record {
+        Record::entry(index, generation).expect("a valid entry record")
+    }
+
+    fn constant(address: u64, size: u32) -> Record {
+        Record::constant(address, size).expect("an encodable constant view")
+    }
+
+    #[test]
+    fn a_view_record_round_trips() {
+        for (index, generation) in [(0u32, 1u32), (7, 0x1234), (u32::MAX, GENERATIONS)] {
+            let record = entry(index, generation);
+            let words = record.encode();
+            assert_eq!(words[0], TAG);
+            assert_eq!(words.len(), VIEW_WORDS);
+            assert_eq!(Record::decode(&words), Some(record), "{index}/{generation}");
+        }
+    }
+
+    #[test]
+    fn carried_words_survive_a_round_trip() {
+        let mut record = entry(3, 9);
+        record.carried = [0x0abc, 0x1111_1111, 2, 3, 4];
+        let words = record.encode();
+        assert_eq!(Record::decode(&words), Some(record));
+        // Only the 12 carried bits below the buffer-format field are ours: the rest of
+        // the kind word stays zero, so a record never gains a buffer's format field.
+        record.carried[0] = 0x0fed_cba9;
+        let back = Record::decode(&record.encode()).expect("a record");
+        assert_eq!(back.carried[0], 0x0fed_cba9 & 0xfff);
+        assert_eq!(back.carried[1..], record.carried[1..]);
+    }
+
+    #[test]
+    fn an_entry_generation_of_zero_is_refused() {
+        assert_eq!(Record::entry(3, 0), None, "0 is 'no record'");
+        assert_eq!(Record::entry(3, GENERATIONS + 1), None, "past the field");
+        assert!(Record::entry(3, GENERATIONS).is_some());
+    }
+
+    #[test]
+    fn a_constant_record_keeps_its_address_and_size() {
+        let cases: [(u64, u32); 6] = [
+            (0x1000, 0),
+            (0x1000, 4),
+            (0x3_033c_e000, 0x100),
+            ((1u64 << 47) - 1, 0x3fff),
+            (0x10_0000, 0x4000),
+            (0x10_0000, 0x3f_ff00),
+        ];
+        for (address, size) in cases {
+            let record = constant(address, size);
+            assert_eq!(record.kind, RecordKind::Constant);
+            assert_eq!(record.constant_address(), Some(address), "{address:#x}");
+            assert_eq!(record.constant_size(), Some(size), "{address:#x}/{size:#x}");
+            let back = Record::decode(&record.encode()).expect("a record");
+            assert_eq!(back, record);
+            assert_eq!(back.constant_address(), Some(address));
+            assert_eq!(back.constant_size(), Some(size));
+        }
+    }
+
+    #[test]
+    fn a_constant_record_refuses_what_it_cannot_name() {
+        assert_eq!(Record::constant(0, 0x100), None, "a null view");
+        assert_eq!(Record::constant(1 << 47, 0x100), None, "past 47 bits");
+        assert_eq!(
+            Record::constant(0x1000, 0x4001),
+            None,
+            "not a multiple of 256"
+        );
+        assert_eq!(Record::constant(0x1000, 4 << 20), None, "reaches 4 MiB");
+        assert!(Record::constant(0x1000, (4 << 20) - 256).is_some());
+    }
+
+    #[test]
+    fn a_record_never_decodes_as_an_rdna_descriptor() {
+        let mut records = Vec::new();
+        for (index, generation) in [(0u32, 1u32), (5, 77), (u32::MAX, GENERATIONS)] {
+            records.push(entry(index, generation));
+        }
+        for (address, size) in [
+            (0x1000u64, 0u32),
+            (0x2_f6a0_0000, 0x1000),
+            ((1 << 47) - 1, 0x3fff),
+        ] {
+            records.push(constant(address, size));
+        }
+        for kind in [RecordKind::Placed, RecordKind::Mip] {
+            records.push(Record {
+                kind,
+                index: 0xdead_beef,
+                generation: 0x00ab_cdef,
+                carried: [0; 5],
+            });
+        }
+        for record in records {
+            let words = record.encode();
+            assert!(
+                decode_image(words).is_none(),
+                "an image: {words:08x?} ({record:?})"
+            );
+            assert!(
+                decode_xbox_image(words).is_none(),
+                "an Xbox image: {words:08x?} ({record:?})"
+            );
+            assert!(
+                decode_buffer([words[0], words[1], words[2], words[3]]).is_none(),
+                "a buffer: {words:08x?} ({record:?})"
+            );
+            assert_eq!(classify(&words), CellForm::Record(record));
+        }
+    }
+
+    #[test]
+    fn the_logged_console_cells_classify_as_rdna_descriptors() {
+        // The composite's cell 1: the Xbox image from probe-a (rdna_desc tests).
+        let composite = [
+            0xf6a0_0000u32,
+            0x0000_0002,
+            0x0007_0020,
+            0x3008_0b1a,
+            0x1542_0eff,
+            0x0000_086f,
+            0x0300_0000,
+            0,
+        ];
+        assert!(matches!(classify(&composite), CellForm::Image(_)));
+        // The packed vertex V# from the strict-host-bytes evidence.
+        let vertex = [0x1f9b_b000u32, 0, 0x100, 0x1bcb_6b7d, 0, 0, 0, 0];
+        assert!(matches!(classify(&vertex), CellForm::Buffer(_)));
+        // A GFX10 image built from the field table in rdna_desc's tests.
+        let base = 0x10_6212_0000u64 >> 8;
+        let width = 3840u32 - 1;
+        let height = 2160u32 - 1;
+        let gfx10 = [
+            base as u32,
+            ((base >> 32) as u32 & 0xFF) | (56 << 20) | ((width & 3) << 30),
+            ((width >> 2) & 0xFFF) | ((height & 0x3FFF) << 14) | (1 << 31),
+            4u32 | (5 << 3) | (6 << 6) | (7 << 9) | (9 << 28),
+            0,
+            0,
+            0,
+            0,
+        ];
+        assert!(matches!(classify(&gfx10), CellForm::Image(_)));
+    }
+
+    #[test]
+    fn a_cell_that_is_not_ours_is_foreign_or_empty() {
+        assert_eq!(classify(&[0u32; 8]), CellForm::Empty);
+        assert_eq!(classify(&[0u32; 4]), CellForm::Empty);
+        assert_eq!(
+            classify(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            CellForm::Foreign,
+            "neither a record nor a descriptor we decode"
+        );
+        assert_eq!(classify(&[0xdead_beef, 0, 0, 0]), CellForm::Foreign);
+    }
+
+    #[test]
+    fn the_tag_alone_is_not_a_record() {
+        // Generation 0 on an entry is 'no record'.
+        assert!(!Record::is_record(&[TAG, 5, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(classify(&[TAG, 5, 0, 0, 0, 0, 0, 0]), CellForm::Foreign);
+        // A generation word with bit 31 set would be an image's resource level.
+        assert!(!Record::is_record(&[TAG, 5, 0x8000_0000, 0, 0, 0, 0, 0]));
+        // A kind past 3 is not one of ours.
+        assert!(!Record::is_record(&[TAG, 5, 7, 0xf000_0000, 0, 0, 0, 0]));
+        // The tag with a valid shape is.
+        assert!(Record::is_record(&[TAG, 5, 7, 0, 0, 0, 0, 0]));
+        assert_eq!(
+            classify(&[TAG, 5, 7, 0, 0, 0, 0, 0]),
+            CellForm::Record(entry(5, 7))
+        );
+    }
+
+    #[test]
+    fn a_sampler_record_fits_sixteen_bytes() {
+        let record = entry(0x40, 3);
+        let words = record.encode_sampler();
+        assert_eq!(words.len(), SAMPLER_WORDS);
+        assert_eq!(Record::decode(&words), Some(record));
+        assert_eq!(classify(&words), CellForm::Record(record));
+    }
+
+    #[test]
+    fn the_generation_is_part_of_the_key() {
+        assert_ne!(entry(4, 1).key(), entry(4, 2).key());
+        assert_ne!(entry(4, 1).key(), entry(5, 1).key());
+        assert_eq!(entry(4, 1).key(), u64::from(1u32) << 32 | 4);
+        assert_ne!(entry(0, 1).key(), 0, "a made record never keys as nothing");
+        assert_ne!(constant(0x1000, 0x100).key(), 0);
+    }
+
+    #[test]
+    fn only_a_constant_record_has_an_address_and_size() {
+        assert_eq!(entry(4, 1).constant_address(), None);
+        assert_eq!(entry(4, 1).constant_size(), None);
+    }
+}

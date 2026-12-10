@@ -11,6 +11,9 @@ pub(crate) mod census;
 pub mod copy_size;
 pub(crate) mod cpu_profile;
 pub mod d3d12_xs;
+// Slice 1 of docs/design/descriptor-records.md: records in descriptor cells.
+// Unused until slice 2 writes them; the module allows its own dead code.
+pub(crate) mod descriptor_record;
 pub mod dsp;
 pub mod dstorage;
 pub(crate) mod failure;
