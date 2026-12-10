@@ -496,3 +496,22 @@ ative_pack --merge-manifest into pack-warp-1.hsh and rerun the
 control (target: misses near the real-GPU count). No real-GPU run while the user
 is away; WARP only.
 
+
+### pack-warp-1: built, loaded, still misses every key
+
+Manifest from the exact lookup inputs (	ranslated() writes <hash>.bin +
+<path>\\t<mask>\\t<flags> while RIPTIDE_SHADER_DUMP is set): 7,965 rows.
+
+ative_pack --merge-manifest with RIPTIDE_PACK_CAPS=warp (vendor 0x1414,
+wave 0) merged 5,898, failed 2,066 (SHADER-HOP volatile hop), and wrote
+pack-warp-1.hsh (322 MB).
+
+WARP control 600 with it: loaded as ccepted-for-warp (built caps
+3f420f…, device caps ff3f0c…), pointer 600 presents, adapter Microsoft
+Basic Render Driver, and **63,389 misses over 7,965 distinct keys — exactly the
+dumped set, zero matches**. So the merge's key/profile does not equal the
+runtime's derivation; the next check is 
+ative_pack --keys on the manifest
+versus NATIVE-PACK runtime key=… (RIPTIDE_KEY_LOG=1) for one container.
+No real-GPU run.
+
