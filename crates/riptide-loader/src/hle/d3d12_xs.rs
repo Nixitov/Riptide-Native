@@ -14914,14 +14914,16 @@ extern "system" fn create_unordered_access_view(
     }
     oracle_after_call(device.host, "Device.CreateUnorderedAccessView");
     copy_view_to_shadow(record, host_handle, handle);
-    // Console UAV words -> the host descriptor we built.
+    // Console UAV words -> the host descriptor we built. The record must name
+    // the host the descriptor actually uses (the parent or its depth twin), or
+    // retirement cannot null this cell.
     if source_len != 0 {
         note_console_descriptor(
             descriptor_key(&source_words[..source_len]),
             host_handle,
             record.kind,
             device.host as usize,
-            0,
+            host_resource as usize,
             None,
         );
     }
