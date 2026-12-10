@@ -387,6 +387,21 @@ try {
     # different cwd at launch.
     if ($null -ne $nativePack) { $env:RIPTIDE_NATIVE_PACK = $nativePack }
     if ($null -ne $shaderDump) { $env:RIPTIDE_SHADER_DUMP = $shaderDump }
+    # Record the exact launch beside the logs. The title's load is
+    # state-dependent, so two runs are only comparable when their switches
+    # match: a missing RIPTIDE_*/VICTORY_* changes how far the title gets.
+    $envLines = [System.Collections.Generic.List[string]]::new()
+    $envLines.Add("exe=$Exe")
+    $envLines.Add("cache=$cacheFull")
+    $envLines.Add("runner=$runner")
+    $envLines.Add("runner_sha256=$built")
+    $envLines.Add("real_device=$([bool]$RealDevice)")
+    $envLines.Add("arguments=--exe `"$Exe`" --cache `"$cacheFull`" --runner-hash $built")
+    Get-ChildItem Env: |
+        Where-Object { $_.Name -like 'RIPTIDE_*' -or $_.Name -like 'VICTORY_*' } |
+        Sort-Object Name |
+        ForEach-Object { $envLines.Add("$($_.Name)=$($_.Value)") }
+    Set-Content -LiteralPath (Join-Path $cacheFull 'run-env.txt') -Value $envLines -Encoding utf8
     Write-Output "real-device=$([bool]$RealDevice)"
 
     $process = Start-Process -FilePath $runner -ArgumentList @(
