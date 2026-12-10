@@ -287,3 +287,28 @@ never ran when the request was absent. Next: step-log `warp_adapter()` (after
 Factory4 QI, after EnumWarpAdapter, after GetDesc, before/after
 D3D12CreateDevice) to find the call that corrupts; the WARP pair stays blocked
 until then.
+
+### WARP unblocked (`c6c9423f`): slot 27, verified against dxgi1_4.h
+
+`EnumWarpAdapter` is IDXGIFactory4 slot 27 (26 is `EnumAdapterByLuid`); the SDK
+header `Windows Kits\10\Include\10.0.26100.0\shared\dxgi1_4.h` confirms the
+order and the constant test pins 27.
+
+WARP pair (`-Warp` flag file, debug layer in both, STOP 200, vars=108 both):
+
+| run | frames | end | adapter |
+|---|---|---|---|
+| control | 200 | STOP-AT-FRAME | "Microsoft Basic Render Driver" vendor=0x1414 |
+| B | 60 report, 109 | `DXGI_ERROR_INVALID_CALL` frame=109 | same |
+
+B-only debug error (verbatim): `id=38 ID3D12Device::CreateRenderTargetView: The
+Format (0x1c, R8G8B8A8_UNORM) is invalid when creating a View; it is not a fully
+qualified format within the same family as the Format of the Resource (0x2,
+R32G32B32A32_FLOAT)`, then `id=232 RemoveDevice`.
+
+Scheduler: 6 released (`title-superseded-release`), 0 held, 7
+`release-refused reason=already-released`, 8 `retire-view-incompatible`, 8
+`retire-deferred`, and **18 `D3D12-RELEASE-VIOLATION`**, all `site=stamp_use`:
+a wrapper still reaches a host after its release. The release is not safe yet;
+next fix the format check in the view rebuild and the stale wrapper->host at
+`stamp_use`.
