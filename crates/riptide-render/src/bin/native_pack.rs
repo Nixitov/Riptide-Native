@@ -47,6 +47,11 @@ usage: native_pack <container> <out.hsh> [node_mask] [flags]
 Translate one native console container into a one-entry pack, merge packs,
 or print the translation profile.
 
+The translator bakes every VICTORY_* switch into the fingerprint and into the
+emitted DXIL. Build the pack (and merge into it) with the same VICTORY_* values
+the runtime uses, or the runtime refuses it as a stale fingerprint. native_pack
+prints the values it bakes in on its first line.
+
   --fingerprint            Print the derived translation fingerprint as one line:
                            source-hash prefix, every VICTORY_* switch value,
                            host wave/RDNA, view-heap/raw-view/loop limits, and
@@ -364,6 +369,24 @@ fn escape_switch(value: &str) -> String {
     out
 }
 
+/// One line naming the `VICTORY_*` switches this process bakes into the
+/// fingerprint, and so into every entry key. An unset switch is not named.
+fn env_line(switches: &[(String, Option<String>)]) -> String {
+    let set: Vec<String> = switches
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .as_ref()
+                .map(|value| format!("{name}={}", escape_switch(value)))
+        })
+        .collect();
+    if set.is_empty() {
+        "NATIVE-PACK env switches=(none)".to_owned()
+    } else {
+        format!("NATIVE-PACK env switches={}", set.join(","))
+    }
+}
+
 fn parse_switches(bytes: &[u8]) -> Vec<(String, Option<String>)> {
     bytes
         .split(|byte| *byte == 0)
@@ -625,6 +648,9 @@ fn run(args: impl Iterator<Item = String>) -> ExitCode {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
+    let baked = riptide_shader::emit::translation_fingerprint();
+    let (_, _, _, switches) = fingerprint_parts(&baked);
+    eprintln!("{}", env_line(&switches));
     if let Command::Fingerprint {
         pack,
         source,
@@ -1304,9 +1330,9 @@ fn single_pack(input: PathBuf, output: PathBuf, node_mask: u32, pso_flags: u32) 
 mod tests {
     use super::{
         Command, ExitCode, FINGERPRINT_TAIL, HostShader, ManifestRow, MergeCounts, PackBuilder,
-        PackLine, ProfileLine, RowResult, escape_switch, fingerprint_parts, first_pack_key,
-        manifest_row_outcome, merge_exit, parse_args, parse_key_args, parse_manifest, profile_line,
-        run,
+        PackLine, ProfileLine, RowResult, env_line, escape_switch, fingerprint_parts,
+        first_pack_key, manifest_row_outcome, merge_exit, parse_args, parse_key_args,
+        parse_manifest, profile_line, run,
     };
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -1356,6 +1382,22 @@ mod tests {
 
     fn amd_profile() -> riptide_render::host::HostWaves {
         riptide_render::host::waves_for_vendor(riptide_render::host::VENDOR_AMD)
+    }
+
+    #[test]
+    fn the_env_line_names_only_the_set_switches() {
+        let switches = vec![
+            (
+                "VICTORY_VIEW_HEAP_LIMIT".to_owned(),
+                Some("999999".to_owned()),
+            ),
+            ("VICTORY_BVH_BOUNDS".to_owned(), None),
+        ];
+        assert_eq!(
+            env_line(&switches),
+            "NATIVE-PACK env switches=VICTORY_VIEW_HEAP_LIMIT=999999"
+        );
+        assert_eq!(env_line(&[]), "NATIVE-PACK env switches=(none)");
     }
 
     #[test]
