@@ -189,3 +189,46 @@ cause.
 
 No behavioural fix is committed: the black is the producer's output, not the
 composite path.
+
+## screen-u/v/w/x: the 600-frame window is the title's black boot
+
+At `b7b396af`, pack-new-13. Producer readback every 50 frames
+(`RIPTIDE_PRODUCER_EVERY=50`, the first depth-target draw, copied after its
+list) plus the plane after the composite:
+
+```text
+POST-DRAW frame=50  source=0x20012eb2690 nonzero=8294400 rgb_nonzero=0 first_rgba=[0,0,0,255]
+POST-DRAW frame=100 source=0x20012eb2690 nonzero=8294400 rgb_nonzero=0 first_rgba=[0,0,0,255]
+POST-DRAW frame=150 source=0x20012eb2690 nonzero=8294400 rgb_nonzero=0 first_rgba=[0,0,0,255]
+POST-DRAW frame=200 nonzero=0 first_rgba=None
+POST-DRAW frame=250 nonzero=8294400 first_rgba=[0,0,0,255]
+POST-DRAW frame=300..400 nonzero=0 first_rgba=None
+PLANE-AFTER frame=586 nonzero=0 red=0 first=[0,0,0,0]   (screen-u, STOP 600)
+```
+
+No producer or plane sample in the window is non-black. The documented black
+boot is ~80-100 s (`2026-12-08-black-phase-is-the-title-drawing-black.md`); at
+the measured 10-16 fps, 600 frames is 37-61 s, inside it.
+
+Producer PSO at that window (`RIPTIDE_PRODUCER_SRV=1`):
+
+```text
+PRODUCER-PROBE rtv=28 dsv=20 vs=3035 ps=1983 blend=false src=2 dst=1 write_mask=15
+  target=0xd5cd70000 b0=[] ps_srvs=[] vs_srvs=[0]
+PRODUCER-ROOT slot=0 address=0x1463ff80 title=0x3ca20000 offset=0x3ff80 readable=true
+  title_nonzero=28
+ROOT-SRV-VERT offset=0x3ff80 positions=[(-1,1,0),(-1,-3,0),(3,1,0)]
+  second=[[0,0,0,1],[0,0,0,1],[0,0,0,1]]
+```
+
+The producer is a fullscreen rectangle (`vs=3035`, `ps=1983`, one root SRV, no
+`b0`, no PS SRVs) whose vertex colour is `[0,0,0,1]`: black in, black out. It is
+the title's boot background, not a pass that loses colour.
+
+Old content windows, for comparison: `diag-b`/`diag-d`/`diag-e` offscreen
+`[32,32,44,255]` at frames 60-75 (warm-cache builds); `slot57-run-541`..`564`
+`TARGET-READBACK label=B/present` `[32,32,44,255]`. Their frame numbering is not
+comparable to this build's runtime-translated boot.
+
+No first black-from-non-black pass exists in the 600-frame window, so no fix is
+committed. The content window needs a later frame cap (or wall-time stop).
