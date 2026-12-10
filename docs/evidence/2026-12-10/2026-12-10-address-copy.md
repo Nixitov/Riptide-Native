@@ -515,3 +515,21 @@ ative_pack --keys on the manifest
 versus NATIVE-PACK runtime key=… (RIPTIDE_KEY_LOG=1) for one container.
 No real-GPU run.
 
+
+### Key fix works; the WARP pack still faults the device (heap clamp)
+
+The pack key embeds the translator fingerprint (roots.rs:18-22), so the same
+Cs container keyed three ways: runtime 000297e9, packer 32-lane 20cb6fa7,
+packer warp 43585f85.  f7be316 derives the lookup key with the pack's sidecar
+fingerprint (native_pack_key_with); packer unchanged, pack-new-16 keys
+byte-identical.
+
+WARP control 600 with pack-warp-1: distinct misses 7,965 -> 5,362 (2,603
+now found), total 59,550, no has no translation; but DEVICE_REMOVED
+(0x887a0005) at frame 410 from fence-watch. Flags off, so this is the
+pack/shaders, not the release path. Suspect: the pack was translated with
+VICTORY_VIEW_HEAP_LIMIT=999999 while the WARP heap holds 802,816 slots, so
+the baked clamp index can point past the heap. Next: build pack-warp-2 with
+VICTORY_VIEW_HEAP_LIMIT=802815 (pack + run), which also changes the
+fingerprint prefix on both sides. Stopped after the removal.
+
