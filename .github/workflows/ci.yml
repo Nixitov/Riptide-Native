@@ -63,6 +63,12 @@ jobs:
       - name: Check the documentation citations
         run: python tools/citation-check.py
 
+      # The bounds-only checker cannot see a symbol move inside a cited file.
+      # This pins each glossary d3d12_xs citation to the symbol its sentence
+      # names; a move or an unmapped citation fails (#1334, claim #1432).
+      - name: Check the glossary citation symbols
+        run: python tools/glossary-citation-symbols.py
+
       - name: Self-test anchor-check
         run: python tools/anchor-check.test.py
 

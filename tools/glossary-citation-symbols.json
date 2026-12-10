@@ -1,0 +1,1204 @@
+[
+ {
+  "doc_line": 45,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "9",
+  "symbol": "RIPTIDE_D3D12_REAL=1",
+  "marker": "//! - **real** (`RIPTIDE_D3D12_REAL=1`): a host `ID3D12Device` created with"
+ },
+ {
+  "doc_line": 77,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "7662-7683,28253-28263",
+  "symbol": "refresh_constant_upload; desc_readable",
+  "marker": "fn refresh_constant_upload(upload: &ConstantUpload) -> bool {"
+ },
+ {
+  "doc_line": 77,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "444-455",
+  "symbol": "title_pointer",
+  "marker": "pub(super) fn title_pointer(address: usize, len: usize) -> Result<usize, &'static str> {"
+ },
+ {
+  "doc_line": 85,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "23953-24028",
+  "symbol": "ShadowBuffer",
+  "marker": "struct ShadowBuffer {"
+ },
+ {
+  "doc_line": 85,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "24086-24129",
+  "symbol": "map_shadow",
+  "marker": "fn map_shadow(this: *mut ResourceObject) -> Option<(*mut c_void, usize, usize)> {"
+ },
+ {
+  "doc_line": 85,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "24182-24196",
+  "symbol": "failed host Map -> UMA shadow record",
+  "marker": "&& let Some((shadow, data_len, alloc_len)) = map_shadow(this)"
+ },
+ {
+  "doc_line": 85,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "24201-24248",
+  "symbol": "resource_unmap",
+  "marker": "extern \"system\" fn resource_unmap("
+ },
+ {
+  "doc_line": 127,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "2216-2225,5320-5341",
+  "symbol": "HostComputePipelineDesc node_mask; ComputePipelineDesc create call",
+  "marker": "struct HostComputePipelineDesc {"
+ },
+ {
+  "doc_line": 177,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "18466",
+  "symbol": "host_method Dispatch",
+  "marker": "let call = unsafe { host_method::<HostDispatch>(host, pc::list::DISPATCH) };"
+ },
+ {
+  "doc_line": 177,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "19699",
+  "symbol": "list_resolve_query stub",
+  "marker": "missing_list!(list_resolve_query, \"List.ResolveQueryData\");"
+ },
+ {
+  "doc_line": 177,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20172",
+  "symbol": "host_method ClearRenderTargetView",
+  "marker": "host_method::<HostClearRenderTargetView>(host, pc::list::CLEAR_RENDER_TARGET_VIEW)"
+ },
+ {
+  "doc_line": 177,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20713",
+  "symbol": "console list DISPATCH",
+  "marker": "table[pc::list::DISPATCH] = list_dispatch as *const () as usize;"
+ },
+ {
+  "doc_line": 177,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20719",
+  "symbol": "console list slot 19 list_resolve",
+  "marker": "table[19] = list_resolve as *const () as usize;"
+ },
+ {
+  "doc_line": 177,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20747",
+  "symbol": "console list slot 47 mapping",
+  "marker": "table[47] = list_index_buffer as *const () as usize;"
+ },
+ {
+  "doc_line": 177,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20755",
+  "symbol": "console list slot 30",
+  "marker": "table[30] = list_resolve_query as *const () as usize;"
+ },
+ {
+  "doc_line": 177,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20765",
+  "symbol": "console list slot 52 list_clear_rtv",
+  "marker": "table[52] = list_clear_rtv as *const () as usize;"
+ },
+ {
+  "doc_line": 177,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "28063",
+  "symbol": "console device slot 62",
+  "marker": "table[62] = create_compute_pipeline_state_x as *const () as usize;"
+ },
+ {
+  "doc_line": 177,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "2814",
+  "symbol": "host_method CreateComputePipelineState",
+  "marker": "pc::device::CREATE_COMPUTE_PIPELINE_STATE,"
+ },
+ {
+  "doc_line": 177,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "155-162",
+  "symbol": "pc module",
+  "marker": "pub mod pc {"
+ },
+ {
+  "doc_line": 177,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "262",
+  "symbol": "RESOLVE_QUERY_DATA = 54",
+  "marker": "pub const RESOLVE_QUERY_DATA: usize = 54;"
+ },
+ {
+  "doc_line": 179,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20719",
+  "symbol": "console list slot 19 maps list_resolve",
+  "marker": "table[19] = list_resolve as *const () as usize;"
+ },
+ {
+  "doc_line": 179,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20747",
+  "symbol": "console list slot 47 mapping",
+  "marker": "table[47] = list_index_buffer as *const () as usize;"
+ },
+ {
+  "doc_line": 179,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20755",
+  "symbol": "console list slot 30 maps list_resolve_query",
+  "marker": "table[30] = list_resolve_query as *const () as usize;"
+ },
+ {
+  "doc_line": 179,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20765",
+  "symbol": "console list slot 52 maps list_clear_rtv",
+  "marker": "table[52] = list_clear_rtv as *const () as usize;"
+ },
+ {
+  "doc_line": 179,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "28062-28063",
+  "symbol": "console device slot 62 maps create_compute_pipeline_state_x",
+  "marker": "table[62] = create_compute_pipeline_state_x as *const () as usize;"
+ },
+ {
+  "doc_line": 179,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "31447-31448",
+  "symbol": "host clear pins 47/48",
+  "marker": "assert_eq!(pc::list::CLEAR_DEPTH_STENCIL_VIEW, 47);"
+ },
+ {
+  "doc_line": 179,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "155-162",
+  "symbol": "pc module",
+  "marker": "pub mod pc {"
+ },
+ {
+  "doc_line": 179,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "250",
+  "symbol": "DISPATCH = 14",
+  "marker": "pub const DISPATCH: usize = 14;"
+ },
+ {
+  "doc_line": 179,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "251-253",
+  "symbol": "copy constants",
+  "marker": "pub const COPY_BUFFER_REGION: usize = 15;"
+ },
+ {
+  "doc_line": 179,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "257-258",
+  "symbol": "clear constants",
+  "marker": "pub const CLEAR_DEPTH_STENCIL_VIEW: usize = 47;"
+ },
+ {
+  "doc_line": 179,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "260",
+  "symbol": "BEGIN_QUERY = 52",
+  "marker": "pub const BEGIN_QUERY: usize = 52;"
+ },
+ {
+  "doc_line": 179,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "262",
+  "symbol": "RESOLVE_QUERY_DATA = 54",
+  "marker": "pub const RESOLVE_QUERY_DATA: usize = 54;"
+ },
+ {
+  "doc_line": 181,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "19692",
+  "symbol": "List.ResolveSubresource refusal",
+  "marker": "note_missing(\"List.ResolveSubresource\");"
+ },
+ {
+  "doc_line": 181,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20172",
+  "symbol": "host list slot 48 ClearRenderTargetView",
+  "marker": "host_method::<HostClearRenderTargetView>(host, pc::list::CLEAR_RENDER_TARGET_VIEW)"
+ },
+ {
+  "doc_line": 181,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20719",
+  "symbol": "console list slot 19",
+  "marker": "table[19] = list_resolve as *const () as usize;"
+ },
+ {
+  "doc_line": 181,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20765",
+  "symbol": "console list slot 52",
+  "marker": "table[52] = list_clear_rtv as *const () as usize;"
+ },
+ {
+  "doc_line": 181,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "28062-28063",
+  "symbol": "console device slot 62",
+  "marker": "table[62] = create_compute_pipeline_state_x as *const () as usize;"
+ },
+ {
+  "doc_line": 181,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "2814",
+  "symbol": "host compute pipeline create call",
+  "marker": "pc::device::CREATE_COMPUTE_PIPELINE_STATE,"
+ },
+ {
+  "doc_line": 181,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "28779-28784",
+  "symbol": "the_compute_pipeline_slot_is_62",
+  "marker": "fn the_compute_pipeline_slot_is_62() {"
+ },
+ {
+  "doc_line": 181,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "31447-31448",
+  "symbol": "host clear pins 47/48",
+  "marker": "assert_eq!(pc::list::CLEAR_DEPTH_STENCIL_VIEW, 47);"
+ },
+ {
+  "doc_line": 181,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "177",
+  "symbol": "CREATE_COMPUTE_PIPELINE_STATE = 11",
+  "marker": "pub const CREATE_COMPUTE_PIPELINE_STATE: usize = 11;"
+ },
+ {
+  "doc_line": 195,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "14651",
+  "symbol": "DISPATCH_CALLS",
+  "marker": "static DISPATCH_CALLS: AtomicU64 = AtomicU64::new(0);"
+ },
+ {
+  "doc_line": 195,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "14703",
+  "symbol": "D3D12-STREAM fields",
+  "marker": "\"D3D12-STREAM {context}: lists={lists} lists_per_frame={per_frame} frames={frames} calls={calls} draws={draws} skipped_v"
+ },
+ {
+  "doc_line": 195,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "18429-18468",
+  "symbol": "list_dispatch",
+  "marker": "extern \"system\" fn list_dispatch("
+ },
+ {
+  "doc_line": 195,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20713",
+  "symbol": "list vtable DISPATCH",
+  "marker": "table[pc::list::DISPATCH] = list_dispatch as *const () as usize;"
+ },
+ {
+  "doc_line": 195,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "250",
+  "symbol": "DISPATCH = 14",
+  "marker": "pub const DISPATCH: usize = 14;"
+ },
+ {
+  "doc_line": 211,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "13544-13563",
+  "symbol": "CommandSignatureDesc shape",
+  "marker": "struct CommandSignatureDesc {"
+ },
+ {
+  "doc_line": 211,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "13572-13615",
+  "symbol": "decode_command_signature",
+  "marker": "unsafe fn decode_command_signature("
+ },
+ {
+  "doc_line": 211,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "13629-13710",
+  "symbol": "create_command_signature refusals/host create",
+  "marker": "extern \"system\" fn create_command_signature("
+ },
+ {
+  "doc_line": 235,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5122-5136",
+  "symbol": "slot-62 entry",
+  "marker": "extern \"system\" fn create_compute_pipeline_state_x("
+ },
+ {
+  "doc_line": 235,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5227-5283",
+  "symbol": "prepare_with_state and failures",
+  "marker": "eprintln!("
+ },
+ {
+  "doc_line": 235,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5319-5409",
+  "symbol": "host create, registration and log",
+  "marker": "if let Some(host_shader) = translated.take() {"
+ },
+ {
+  "doc_line": 243,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5272-5282",
+  "symbol": "SHADER-PREPARE log",
+  "marker": "eprintln!("
+ },
+ {
+  "doc_line": 251,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "28024",
+  "symbol": "device table default",
+  "marker": "let mut table = [device_missing_unknown as *const () as usize; 160];"
+ },
+ {
+  "doc_line": 251,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "28054-28063",
+  "symbol": "slots 57/86/67/62 mapped",
+  "marker": "table[57] = create_graphics_pipeline_state_x as *const () as usize;"
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3072-3084",
+  "symbol": "slot-57 entry",
+  "marker": "extern \"system\" fn create_graphics_pipeline_state_x("
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3114-3127",
+  "symbol": "guarded pair read",
+  "marker": "let words = unsafe { std::slice::from_raw_parts(desc as *const u64, 14) };"
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3132-3158",
+  "symbol": "CachedGraphics match/reuse",
+  "marker": "\"D3D12-PSO graphics slot57 reuse object={:#x} root={:#x} vs={} ps={}\","
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3164-3177",
+  "symbol": "RIPTIDE_PSO57_REUSE_ANY",
+  "marker": "static REUSE: AtomicU64 = AtomicU64::new(0);"
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3190-3192",
+  "symbol": "slot-57 E_NOTIMPL",
+  "marker": "note_missing_hr(\"Device.CreateGraphicsPipelineStateX\", E_NOTIMPL);"
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3360-3386",
+  "symbol": "console_pipeline_pairs",
+  "marker": "fn console_pipeline_pairs(desc: usize, max_pairs: usize) -> (u64, Vec<(usize, usize)>) {"
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3388-3445",
+  "symbol": "slot67_container",
+  "marker": "fn slot67_container(pairs: &[(usize, usize)]) -> Option<Vec<u8>> {"
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3481-3492",
+  "symbol": "slot-67 description",
+  "marker": "extern \"system\" fn create_console_pipeline("
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3503",
+  "symbol": "slot 67 reads four pairs",
+  "marker": "let (root, pairs) = console_pipeline_pairs(desc as usize, 4);"
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3577-3583",
+  "symbol": "rebuild call and native pack lookup",
+  "marker": "if !dxbc && let Some(container) = container.as_deref() {"
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3669",
+  "symbol": "named slot-67 pack miss",
+  "marker": "Err(error) => eprintln!(\"D3D12-PSO slot67 is not in the pack: {error}\"),"
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3682-3694",
+  "symbol": "Device.ConsolePipeline refusal",
+  "marker": "note_missing_hr("
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "3749",
+  "symbol": "slot 86 calls stream_pipeline",
+  "marker": "let status = stream_pipeline(host as *mut c_void, iid, stream_desc, out);"
+ },
+ {
+  "doc_line": 259,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "4640-4653",
+  "symbol": "slot 86 fills the cache",
+  "marker": "*slot = Some(CachedGraphics {"
+ },
+ {
+  "doc_line": 267,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "9229-9244",
+  "symbol": "create_render_target_view host mapping",
+  "marker": "extern \"system\" fn create_render_target_view("
+ },
+ {
+  "doc_line": 275,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "9246-9261",
+  "symbol": "create_depth_stencil_view host mapping",
+  "marker": "extern \"system\" fn create_depth_stencil_view("
+ },
+ {
+  "doc_line": 289,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20005-20017",
+  "symbol": "console list slot 52 and CPU-handle rule",
+  "marker": "extern \"system\" fn list_clear_rtv("
+ },
+ {
+  "doc_line": 289,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20023-20047",
+  "symbol": "RTV registry and colour array",
+  "marker": "let Some(resource) = rtv_resources()"
+ },
+ {
+  "doc_line": 289,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20107-20109",
+  "symbol": "view_handle resolve",
+  "marker": "let Some((host_handle, _record)) = view_handle(\"ClearRenderTargetView\", handle) else {"
+ },
+ {
+  "doc_line": 289,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20117-20188",
+  "symbol": "barrier, host call, clear handle, log",
+  "marker": "\"D3D12-LIST ClearRenderTargetView barrier resource={resource:#x} {before:#x} -> {D3D12_RESOURCE_STATE_RENDER_TARGET:#x}\""
+ },
+ {
+  "doc_line": 289,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20154-20169",
+  "symbol": "host/scratch clear handle",
+  "marker": "\"D3D12-LIST ClearRenderTargetView uses the host RTV for the console target stand-in (no scratch; named deviation)\""
+ },
+ {
+  "doc_line": 289,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20171-20176",
+  "symbol": "host ClearRenderTargetView call",
+  "marker": "host_method::<HostClearRenderTargetView>(host, pc::list::CLEAR_RENDER_TARGET_VIEW)"
+ },
+ {
+  "doc_line": 289,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20180-20187",
+  "symbol": "clear log",
+  "marker": "eprintln!("
+ },
+ {
+  "doc_line": 289,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20566-20621",
+  "symbol": "list_probe_slot",
+  "marker": "fn list_probe_slot("
+ },
+ {
+  "doc_line": 289,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20747",
+  "symbol": "console slot 47 table entry",
+  "marker": "table[47] = list_index_buffer as *const () as usize;"
+ },
+ {
+  "doc_line": 289,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20765",
+  "symbol": "console slot 52 maps list_clear_rtv",
+  "marker": "table[52] = list_clear_rtv as *const () as usize;"
+ },
+ {
+  "doc_line": 289,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "31447-31448",
+  "symbol": "host slot pins",
+  "marker": "assert_eq!(pc::list::CLEAR_DEPTH_STENCIL_VIEW, 47);"
+ },
+ {
+  "doc_line": 289,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "257-258",
+  "symbol": "host list slots 47/48",
+  "marker": "pub const CLEAR_DEPTH_STENCIL_VIEW: usize = 47;"
+ },
+ {
+  "doc_line": 297,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "11295-11302",
+  "symbol": "present_copy_and_readback",
+  "marker": "fn present_copy_and_readback("
+ },
+ {
+  "doc_line": 297,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "11557-11560",
+  "symbol": "CopyResource into back buffer",
+  "marker": "let copy = host_method::<HostCopyResource>(pipeline.list, pc::list::COPY_RESOURCE);"
+ },
+ {
+  "doc_line": 297,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "11757-11758,12033-12050",
+  "symbol": "plane readback and hashes",
+  "marker": "\"D3D12-PRESENT image tid={} width={width} height={height} bytes={bytes} nonzero={nonzero} equal={equal} psnr_db={psnr:.3"
+ },
+ {
+  "doc_line": 297,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "12244-12257",
+  "symbol": "present_plane_prefix",
+  "marker": "fn present_plane_prefix(planes: u32, plane_parameters: *const c_void) -> (u64, u32, *mut c_void) {"
+ },
+ {
+  "doc_line": 297,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "12293-12309",
+  "symbol": "host resolve and plane log",
+  "marker": "Some(unsafe { (*plane_wrapper).desc })"
+ },
+ {
+  "doc_line": 297,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "12328-12360",
+  "symbol": "swapchain description and creation",
+  "marker": "\"D3D12-PRESENT swapchain created width={swap_width} height={swap_height} format={swap_format} buffers=2 queue={host:p} ("
+ },
+ {
+  "doc_line": 297,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "12369-12372,12404-12410",
+  "symbol": "size/format match and copy call",
+  "marker": "if state.width == desc.width as u32"
+ },
+ {
+  "doc_line": 345,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20968-21014",
+  "symbol": "descriptor heap section and types",
+  "marker": "pub struct DescriptorHeapDesc {"
+ },
+ {
+  "doc_line": 369,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "2327-2343,2351-2384,2694-2706,2733-2737,2768-2773,2781-2783,4131-4163,4475,4561-4563",
+  "symbol": "HostInputElementDesc/HostInputLayoutDesc; conversion; host create",
+  "marker": "struct HostInputElementDesc {"
+ },
+ {
+  "doc_line": 369,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5005-5012,5040-5048,5059-5075",
+  "symbol": "kind-12 dump and InputLayoutDesc/InputElement",
+  "marker": "let layout = unsafe { &*(desc.stream.add(at + 8) as *const InputLayoutDesc) };"
+ },
+ {
+  "doc_line": 377,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "4154-4159",
+  "symbol": "semantic name and index copied separately",
+  "marker": "inputs.push(riptide_render::pso::InputElementDesc {"
+ },
+ {
+  "doc_line": 385,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5040-5048",
+  "symbol": "slot/class/step dump",
+  "marker": "text.push_str(&format!("
+ },
+ {
+  "doc_line": 393,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "15071-15087",
+  "symbol": "ConsoleVertexBufferView/ConsoleIndexBufferView",
+  "marker": "struct ConsoleVertexBufferView {"
+ },
+ {
+  "doc_line": 393,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "15390-15393",
+  "symbol": "D3D12-IA log",
+  "marker": "\"D3D12-IA {label} address={address:#x} location={location:#x} size={size} stride={stride} title_va={title_va:#x} dimensi"
+ },
+ {
+  "doc_line": 393,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "17071-17157",
+  "symbol": "dump_ia_reality",
+  "marker": "fn dump_ia_reality(vertices: u32, first: u32) {"
+ },
+ {
+  "doc_line": 393,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5724-5726",
+  "symbol": "ia_upload_eligible",
+  "marker": "fn ia_upload_eligible(size: u32) -> bool {"
+ },
+ {
+  "doc_line": 393,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "6744-6759",
+  "symbol": "skip an already recorded IA range",
+  "marker": "if let Some(state) = states.iter_mut().find(|state| {"
+ },
+ {
+  "doc_line": 393,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "6828-6842",
+  "symbol": "COPY_DEST -> CopyBufferRegion -> COMMON",
+  "marker": "let barrier = unsafe { host_method::<HostResourceBarrier>(list, pc::list::RESOURCE_BARRIER) };"
+ },
+ {
+  "doc_line": 393,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "6843-6845",
+  "symbol": "IA-UPLOAD total",
+  "marker": "eprintln!("
+ },
+ {
+  "doc_line": 401,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "15395-15472,18063-18082,20712,20747",
+  "symbol": "IASetIndexBuffer handler; DrawIndexedInstanced handler; draw and index-buffer vtable slots",
+  "markers": [
+   "extern \"system\" fn list_index_buffer(",
+   "extern \"system\" fn list_draw_indexed(",
+   "table[pc::list::DRAW_INDEXED_INSTANCED] = list_draw_indexed as *const () as usize;",
+   "table[47] = list_index_buffer as *const () as usize;"
+  ]
+ },
+ {
+  "doc_line": 412,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5466-5507",
+  "symbol": "view_handle shadow bound",
+  "marker": "fn view_handle(label: &'static str, handle: u64) -> Option<(u64, HeapRecord)> {"
+ },
+ {
+  "doc_line": 419,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "21251-21270",
+  "symbol": "heap_cpu_start",
+  "marker": "extern \"system\" fn heap_cpu_start(this: *mut DescriptorHeapObject) -> u64 {"
+ },
+ {
+  "doc_line": 419,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "21540-21547",
+  "symbol": "start = placement.address",
+  "marker": "// A placed heap's CPU handle is the title's own 32-bit address; the host"
+ },
+ {
+  "doc_line": 419,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "387-394",
+  "symbol": "HeapRecord start/host_start",
+  "marker": "pub(super) struct HeapRecord {"
+ },
+ {
+  "doc_line": 427,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "21538-21551",
+  "symbol": "host_start from host heap; start selection",
+  "marker": "\"D3D12-DESC placement address={:#x} size={} expected={size} placed={placed} host_start={host_start:#x} start={start:#x}\""
+ },
+ {
+  "doc_line": 427,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "24258-24268",
+  "symbol": "resource_gpu_address",
+  "marker": "extern \"system\" fn resource_gpu_address(this: *mut ResourceObject) -> u64 {"
+ },
+ {
+  "doc_line": 427,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs/common.rs",
+  "parts": "387-394",
+  "symbol": "HeapRecord start/host_start",
+  "marker": "pub(super) struct HeapRecord {"
+ },
+ {
+  "doc_line": 435,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "21410-21430",
+  "symbol": "heap placement and size match",
+  "marker": "host_method::<HostDescriptorIncrement>("
+ },
+ {
+  "doc_line": 435,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "21503-21553",
+  "symbol": "commit then start = placement.address",
+  "marker": "\"D3D12-DESC placement commit address={:#x} logical={} backed={}\","
+ },
+ {
+  "doc_line": 435,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "24825-24848",
+  "symbol": "CreatePlacedResourceX request and title address",
+  "marker": "\"D3D12-RESOURCE request va={address:#x} dimension={} width={} height={} depth={} mips={} format={} sample={} quality={} "
+ },
+ {
+  "doc_line": 443,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "21552-21567",
+  "symbol": "shadow_count from shadow.backed",
+  "marker": "let shadow_count = if placed {"
+ },
+ {
+  "doc_line": 459,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "21508-21531",
+  "symbol": "zero backing fails; watch covers backed",
+  "marker": "eprintln!("
+ },
+ {
+  "doc_line": 467,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "9574-9639",
+  "symbol": "RegisterPagePool/UnregisterPagePool",
+  "marker": "extern \"system\" fn register_page_pool("
+ },
+ {
+  "doc_line": 475,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "9342-9399",
+  "symbol": "on-demand resource record/create/log",
+  "marker": "Some(resource) => resource,"
+ },
+ {
+  "doc_line": 475,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "9352-9359",
+  "symbol": "title placed it and did not call the creator",
+  "marker": "// The title placed the resource itself and never called"
+ },
+ {
+  "doc_line": 483,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "19059-19060,19111-19112,19132-19141",
+  "symbol": "descriptor_heap_parts GPU start and set_heap_start",
+  "marker": "gpu_start = Some(start);"
+ },
+ {
+  "doc_line": 483,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "21251-21270",
+  "symbol": "heap_cpu_start",
+  "marker": "extern \"system\" fn heap_cpu_start(this: *mut DescriptorHeapObject) -> u64 {"
+ },
+ {
+  "doc_line": 483,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "21273-21302",
+  "symbol": "heap_gpu_start",
+  "marker": "extern \"system\" fn heap_gpu_start(this: *mut DescriptorHeapObject) -> u64 {"
+ },
+ {
+  "doc_line": 789,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "2892-2900",
+  "symbol": "pipe_census::label stage map",
+  "marker": "pub fn label(stage: HwStage) -> &'static str {"
+ },
+ {
+  "doc_line": 797,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "11161-11169",
+  "symbol": "fnv1a",
+  "marker": "fn fnv1a(bytes: &[u8]) -> u64 {"
+ },
+ {
+  "doc_line": 797,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "14634",
+  "symbol": "UI_STATE_ONCE",
+  "marker": "static UI_STATE_ONCE: AtomicU64 = AtomicU64::new(0);"
+ },
+ {
+  "doc_line": 797,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "17792-17822",
+  "symbol": "DrawInstanced UI-STATE emitter",
+  "marker": "eprintln!("
+ },
+ {
+  "doc_line": 797,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "17823-17866",
+  "symbol": "UI-ROOT-SRV and UI-VERTEX",
+  "marker": "if let Some((host, title, offset, desc)) = resource_by_gpu(*address) {"
+ },
+ {
+  "doc_line": 797,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "18159-18189",
+  "symbol": "DrawIndexedInstanced UI-STATE emitter",
+  "marker": "eprintln!("
+ },
+ {
+  "doc_line": 825,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "12060",
+  "symbol": "PRESENTS",
+  "marker": "static PRESENTS: AtomicU64 = AtomicU64::new(0);"
+ },
+ {
+  "doc_line": 825,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "12452,12519-12523",
+  "symbol": "present increment and log",
+  "marker": "\"D3D12-PRESENT accepted presents={presents} (see the image line above; 0 draws is still not a frame)\""
+ },
+ {
+  "doc_line": 825,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "14703",
+  "symbol": "D3D12-STREAM fields",
+  "marker": "\"D3D12-STREAM {context}: lists={lists} lists_per_frame={per_frame} frames={frames} calls={calls} draws={draws} skipped_v"
+ },
+ {
+  "doc_line": 825,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "27828-27830",
+  "symbol": "frame_count",
+  "marker": "pub(crate) fn frame_count() -> u64 {"
+ },
+ {
+  "doc_line": 825,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "27939-27946",
+  "symbol": "FRAMES origin tick",
+  "marker": "let mut frame = FRAMES.load(Ordering::Relaxed);"
+ },
+ {
+  "doc_line": 833,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "14016",
+  "symbol": "DRAW_CALLS",
+  "marker": "static DRAW_CALLS: AtomicU64 = AtomicU64::new(0);"
+ },
+ {
+  "doc_line": 833,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "14703",
+  "symbol": "D3D12-STREAM field",
+  "marker": "\"D3D12-STREAM {context}: lists={lists} lists_per_frame={per_frame} frames={frames} calls={calls} draws={draws} skipped_v"
+ },
+ {
+  "doc_line": 833,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "17696-17710",
+  "symbol": "list_draw",
+  "marker": "extern \"system\" fn list_draw("
+ },
+ {
+  "doc_line": 833,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "18063-18082",
+  "symbol": "list_draw_indexed",
+  "marker": "extern \"system\" fn list_draw_indexed("
+ },
+ {
+  "doc_line": 833,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "20711-20712",
+  "symbol": "draw vtable slots",
+  "marker": "table[pc::list::DRAW_INSTANCED] = list_draw as *const () as usize;"
+ },
+ {
+  "doc_line": 841,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "14651",
+  "symbol": "DISPATCH_CALLS",
+  "marker": "static DISPATCH_CALLS: AtomicU64 = AtomicU64::new(0);"
+ },
+ {
+  "doc_line": 841,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "14703",
+  "symbol": "D3D12-STREAM fields",
+  "marker": "\"D3D12-STREAM {context}: lists={lists} lists_per_frame={per_frame} frames={frames} calls={calls} draws={draws} skipped_v"
+ },
+ {
+  "doc_line": 841,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "18429-18468",
+  "symbol": "list_dispatch",
+  "marker": "extern \"system\" fn list_dispatch("
+ },
+ {
+  "doc_line": 849,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "14703",
+  "symbol": "D3D12-STREAM field",
+  "marker": "\"D3D12-STREAM {context}: lists={lists} lists_per_frame={per_frame} frames={frames} calls={calls} draws={draws} skipped_v"
+ },
+ {
+  "doc_line": 849,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5417",
+  "symbol": "VIEWS_SKIPPED",
+  "marker": "static VIEWS_SKIPPED: AtomicU64 = AtomicU64::new(0);"
+ },
+ {
+  "doc_line": 849,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "8141",
+  "symbol": "view skip increment (format)",
+  "marker": "VIEWS_SKIPPED.fetch_add(1, Ordering::Relaxed);"
+ },
+ {
+  "doc_line": 849,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "8208",
+  "symbol": "view skip increment (rejected)",
+  "marker": "VIEWS_SKIPPED.fetch_add(1, Ordering::Relaxed);"
+ },
+ {
+  "doc_line": 849,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "8642",
+  "symbol": "view skip increment (null depth)",
+  "marker": "VIEWS_SKIPPED.fetch_add(1, Ordering::Relaxed);"
+ },
+ {
+  "doc_line": 849,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "8724",
+  "symbol": "view skip increment (stencil UAV)",
+  "marker": "VIEWS_SKIPPED.fetch_add(1, Ordering::Relaxed);"
+ },
+ {
+  "doc_line": 857,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "4186",
+  "symbol": "graphics no VS/MS",
+  "marker": "\"D3D12-PSO graphics stream has no VS/MS size={} kinds={:?} from={}\","
+ },
+ {
+  "doc_line": 857,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "4210",
+  "symbol": "graphics stage not translated",
+  "marker": "eprintln!(\"D3D12-PSO graphics {label} is not a translated native shader\");"
+ },
+ {
+  "doc_line": 857,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "4214",
+  "symbol": "graphics stage error",
+  "marker": "eprintln!(\"D3D12-PSO graphics {label} {error}\");"
+ },
+ {
+  "doc_line": 857,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "4561-4693",
+  "symbol": "graphics create and logs",
+  "marker": "if let Some(key) = cache_key {"
+ },
+ {
+  "doc_line": 857,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5152-5155",
+  "symbol": "compute desc unreadable",
+  "marker": "eprintln!(\"D3D12-PSO compute desc={desc:p} unreadable -> E_INVALIDARG\");"
+ },
+ {
+  "doc_line": 857,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5160-5165",
+  "symbol": "compute cs unreadable",
+  "marker": "\"D3D12-PSO compute cs={:#x} len={} unreadable -> E_INVALIDARG\","
+ },
+ {
+  "doc_line": 857,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5347-5408",
+  "symbol": "compute result and logs",
+  "marker": "if let Some(host_shader) = translated.take() {"
+ },
+ {
+  "doc_line": 865,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "12289",
+  "symbol": "fence_oracle(Queue)",
+  "marker": "fence_oracle(\"Queue\");"
+ },
+ {
+  "doc_line": 865,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "13174-13203",
+  "symbol": "fence_oracle_init",
+  "marker": "fn fence_oracle_init(host: *mut c_void, queue: *mut c_void) {"
+ },
+ {
+  "doc_line": 865,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "13236-13255",
+  "symbol": "fence_oracle",
+  "marker": "fn fence_oracle(stage: &'static str) {"
+ },
+ {
+  "doc_line": 865,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "5343",
+  "symbol": "fence_oracle(PSOs)",
+  "marker": "fence_oracle(\"PSOs\");"
+ },
+ {
+  "doc_line": 873,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "11161-11169",
+  "symbol": "fnv1a",
+  "marker": "fn fnv1a(bytes: &[u8]) -> u64 {"
+ },
+ {
+  "doc_line": 873,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "11757-11758,12045-12050",
+  "symbol": "presented/plane read and hash log",
+  "marker": "\"D3D12-PRESENT image tid={} width={width} height={height} bytes={bytes} nonzero={nonzero} equal={equal} psnr_db={psnr:.3"
+ },
+ {
+  "doc_line": 881,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "11758,11964",
+  "symbol": "plane read and presented nonzero",
+  "marker": "let plane_pixels = read(pipeline.plane_readback)?;"
+ },
+ {
+  "doc_line": 881,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "12045-12050",
+  "symbol": "D3D12-PRESENT image fields",
+  "marker": "\"D3D12-PRESENT image tid={} width={width} height={height} bytes={bytes} nonzero={nonzero} equal={equal} psnr_db={psnr:.3"
+ },
+ {
+  "doc_line": 889,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "11758,12033",
+  "symbol": "plane read and equality compare",
+  "marker": "let plane_pixels = read(pipeline.plane_readback)?;"
+ },
+ {
+  "doc_line": 889,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "12045-12050",
+  "symbol": "D3D12-PRESENT image log",
+  "marker": "\"D3D12-PRESENT image tid={} width={width} height={height} bytes={bytes} nonzero={nonzero} equal={equal} psnr_db={psnr:.3"
+ },
+ {
+  "doc_line": 897,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "11758",
+  "symbol": "plane read",
+  "marker": "let plane_pixels = read(pipeline.plane_readback)?;"
+ },
+ {
+  "doc_line": 897,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "12045-12050",
+  "symbol": "both hashes logged",
+  "marker": "\"D3D12-PRESENT image tid={} width={width} height={height} bytes={bytes} nonzero={nonzero} equal={equal} psnr_db={psnr:.3"
+ },
+ {
+  "doc_line": 905,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "11757-11758,12033-12050",
+  "symbol": "readbacks, equal, PSNR, log",
+  "marker": "\"D3D12-PRESENT image tid={} width={width} height={height} bytes={bytes} nonzero={nonzero} equal={equal} psnr_db={psnr:.3"
+ },
+ {
+  "doc_line": 905,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "12045-12050",
+  "symbol": "D3D12-PRESENT image line",
+  "marker": "\"D3D12-PRESENT image tid={} width={width} height={height} bytes={bytes} nonzero={nonzero} equal={equal} psnr_db={psnr:.3"
+ },
+ {
+  "doc_line": 913,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "12918-12929",
+  "symbol": "device_removed_reason_name",
+  "marker": "fn device_removed_reason_name(reason: i32) -> &'static str {"
+ },
+ {
+  "doc_line": 913,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "13073-13096",
+  "symbol": "DEVICE-REMOVED-TRANSITION",
+  "marker": "fn bracket_call<T>(host: *mut c_void, label: &'static str, call: impl FnOnce() -> T) -> T {"
+ },
+ {
+  "doc_line": 913,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "13101-13117",
+  "symbol": "DEVICE-REMOVED observation",
+  "marker": "fn probe_device_removed(host: *mut c_void, label: &'static str) {"
+ },
+ {
+  "doc_line": 913,
+  "path": "crates/riptide-loader/src/hle/d3d12_xs.rs",
+  "parts": "13250-13254",
+  "symbol": "fence oracle removed=",
+  "marker": "eprintln!("
+ }
+]

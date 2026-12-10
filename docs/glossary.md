@@ -18,7 +18,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** `QueryApiImpl` is the console runtime export that returns one runtime area object for a provider GUID and interface IID; QAPI is the project's shorthand for the call and the provider/interface pair it looks up.
 
-**Source.** `crates/riptide-loader/src/hle/xgameruntime.rs:1-15,144-159`; the signature claim at `crates/riptide-loader/src/bind.rs:206-210`.
+**Source.** `crates/riptide-loader/src/hle/xgameruntime.rs:1-15,174-346`; the signature claim at `crates/riptide-loader/src/bind.rs:206-210`.
 
 **Example.** `docs/evidence/2026-12-02/2026-12-02-loader-live-4.md:47` records the title asking for five runtime areas through `QueryApiImpl`.
 
@@ -74,7 +74,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** A committed console range has two representations behind one [console VA](#console-va): the **host mapping**, the process memory at the title VA that the [XMem](#xmem) `XMemVirtualAlloc` call commits (and `commit_range` backs for a [placement](#placement)), which the title's own CPU writes hit, and the **model shadow**, the page-table backing `model_commit` records for the same range, which starts zeroed, is not kept in sync with the host mapping, and is what `xmem::read` returns. When the range is directly readable, a loader read that feeds the GPU (an upload, a copy source, an IA view) must read the host mapping and use the shadow only as a fallback: **do not feed the GPU from the shadow when the VA is directly readable.** Otherwise the GPU receives zeros or stale bytes while the title's bytes sit at the same VA, and no API error reports the split.
 
-**Source.** `crates/riptide-loader/src/hle/xmem.rs:328-343,438-552,1138-1277` (`model_commit`; `XMemVirtualAlloc` maps the host range at the title VA and calls `model_reserve`/`model_commit`; `commit_range` commits a placement and calls `model_commit`); `crates/riptide-mem/src/space.rs:161-181,390-413` (a commit allocates zeroed backing, and `read` returns that backing); `crates/riptide-loader/src/hle/d3d12_xs.rs:3260-3283,12507-12548` (`refresh_constant_upload`, an upload read that takes the title VA directly, and `desc_readable`/`title_pointer`, the direct-readability test). The IA-side `read_ia_bytes` that chooses the host mapping over the shadow, and the `xmem::read` it falls back to, are on `research/483-pso-gap`, not on `e69daa4`.
+**Source.** `crates/riptide-loader/src/hle/xmem.rs:328-343,438-552,1138-1277` (`model_commit`; `XMemVirtualAlloc` maps the host range at the title VA and calls `model_reserve`/`model_commit`; `commit_range` commits a placement and calls `model_commit`); `crates/riptide-mem/src/space.rs:161-181,390-413` (a commit allocates zeroed backing, and `read` returns that backing); `crates/riptide-loader/src/hle/d3d12_xs.rs:7662-7683,28253-28263; crates/riptide-loader/src/hle/d3d12_xs/common.rs:444-455` (`refresh_constant_upload`, an upload read that takes the title VA directly, and `desc_readable`/`title_pointer`, the direct-readability test). The IA-side `read_ia_bytes` that chooses the host mapping over the shadow, and the `xmem::read` it falls back to, are on `research/483-pso-gap`, not on `e69daa4`.
 
 **Example (branch-only).** On `research/483-pso-gap`, Run 540 in `docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md` records ten IA ranges with `model_nonzero=0` from the shadow and `hash == upload_hash`, while the host mapping at the same VAs held the vertex and index bytes (`20202cff…` in the first 64 bytes of `0xd07684a80`); `xmem::read`, the upload source, returned the zero shadow, so the upload and the IA views fed the GPU zeros until the read was switched to the host mapping. The `master` copy of the file does not contain Run 540.
 
@@ -82,7 +82,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** A UMA shadow is the loader-owned, host-mappable CPU allocation that stands in for a console `Map` of a GPU-local resource when the PC host's `Map` fails (the observed case is `E_INVALIDARG`, `hr=0x80070057`, on a GPU-local heap): `map_shadow` allocates or reuses a page-aligned `ShadowBuffer` and returns its pointer with its data and allocation lengths, or `None` when it cannot size the resource or the retained set already holds 512 other resources. When the resource has a title VA, `Map` attempts to fill the shadow's `data_len` bytes from the page-table backing with `xmem::read`, and `Unmap` attempts to write them back with `xmem::write`; an unbacked range keeps its previous bytes, and the buffer is retained for the next map of the same resource. The `map UMA shadow` line reports `data=` (the shadow's data length and the intended copy-in/out byte count), `alloc=` (the allocation length, `data=` rounded up to at least one 4 KiB page), and `range=` (the allocation's half-open `start..end`, where the end is `start + alloc_len`); the `unmap UMA shadow` line reports `bytes=` (the same data length) and `alloc=`, and marks the buffer `(retained)`. It is not the page-table [model shadow](#model-shadow-and-host-mapping): the UMA shadow is a separate process-heap allocation keyed by the resource object and exists only for the resource's `Map`/`Unmap` path, while the model shadow is the page-table backing of the console range itself.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:21634-21672` (the console-`Map` shadow, `ShadowBuffer` and its page-aligned zeroed allocation), `:21767-21810` (`map_shadow` sizes and fills it), `:21863-21877` (the failed host `Map` fallback and the `map UMA shadow` record), `:21882-21929` (`resource_unmap`, the write-back and the `unmap UMA shadow` record); `crates/riptide-loader/src/hle/xmem.rs:180-193` (`read` and `write` through the page-table backing).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:23953-24028` (the console-`Map` shadow, `ShadowBuffer` and its page-aligned zeroed allocation), `:24086-24129` (`map_shadow` sizes and fills it), `:24182-24196` (the failed host `Map` fallback and the `map UMA shadow` record), `:24201-24248` (`resource_unmap`, the write-back and the `unmap UMA shadow` record); `crates/riptide-loader/src/hle/xmem.rs:180-193` (`read` and `write` through the page-table backing).
 
 **Example.** Run 556 maps the 256x1 R32 LUT at title VA `0xdcb788000` and records `map UMA shadow ... data=1024 alloc=4096 range=0x19bbcf5b000..0x19bbcf5c000` and `unmap ... bytes=1024 alloc=4096 (retained)`: the 4,096-byte title write fits inside the 4,096-byte allocation (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:15453-15455`).
 
@@ -124,7 +124,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** A node mask is the console D3D12 adapter-node bitmask that selects which GPU node runs a pipeline; on this single-GPU title node 0 is bit 0, so its mask value is `1` and `0` names no node, while the loader passes the compute PSO's descriptor mask into `native_pack::translated` unchanged.
 
-**Source.** `crates/riptide-render/src/roots.rs:17-23` (the mask joins the pack flags); `crates/riptide-loader/src/hle/native_pack.rs:187-192` (the mask joins the key); `crates/riptide-loader/src/hle/shader.rs:208-221` (the value reaches `translated` unchanged); `crates/riptide-loader/src/hle/d3d12_xs.rs:1901-1912,2957-2962,3007` (the compute descriptor and its call); `crates/riptide-render/src/bin/native_pack.rs:65-83` (the builder default).
+**Source.** `crates/riptide-render/src/roots.rs:17-23` (the mask joins the pack flags); `crates/riptide-loader/src/hle/native_pack.rs:187-192` (the mask joins the key); `crates/riptide-loader/src/hle/shader.rs:208-221` (the value reaches `translated` unchanged); `crates/riptide-loader/src/hle/d3d12_xs.rs:2216-2225,5320-5341` (the compute descriptor and its call); `crates/riptide-render/src/bin/native_pack.rs:65-83` (the builder default).
 
 **Example.** Run 519 missed 3,893 distinct compute keys while all 3,818 graphics keys resolved: the pack builder of the time stored compute entries at `node_mask = 0` and the runtime queried `1`, so the same container produced different keys (`docs/evidence/2026-12-06/2026-12-06-compute-node-mask.md:9-16`).
 
@@ -174,11 +174,11 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 ### Console slot vs host slot
 
-**Definition.** A console slot is the index in the console object's vtable as the title invokes it; a host slot is the index in the host D3D12 object's vtable that the loader calls. The `pc` module holds the PC `ID3D12*` vtable slots in SDK order and excludes console slots (`:519-525`), so the `pc::list` and `pc::device` constants name host slots; the loader reaches the used ones through `host_method` (`:8077`, `:9084`, `:2293`), while `RESOLVE_QUERY_DATA = 54` is a host slot whose console handler is still the `list_resolve_query` stub (`:626`, `:8722`, `:9564`). A console slot is the number the title uses and appears in the console tables as a literal (`:17619`, `:17639`, `:17657`, `:23435`), whether or not the host number matches; a console table reuses a `pc::list` constant only where the two numbers coincide, as `DISPATCH` does at `:17613`. The same number can therefore name different methods in the two schemes (console 52 is `ClearRenderTargetView`, host 52 is `BeginQuery`), so a slot number is meaningless without saying which object's vtable it indexes. Never compare or store a console slot where a host slot is expected, or the reverse; prefer the call name that follows `D3D12-LIST` in the log line, because it identifies the method in either scheme.
+**Definition.** A console slot is the index in the console object's vtable as the title invokes it; a host slot is the index in the host D3D12 object's vtable that the loader calls. The `pc` module holds the PC `ID3D12*` vtable slots in SDK order and excludes console slots (`crates/riptide-loader/src/hle/d3d12_xs/common.rs:155-162`), so the `pc::list` and `pc::device` constants name host slots; the loader reaches the used ones through `host_method` (`crates/riptide-loader/src/hle/d3d12_xs.rs:18466`, `:20172`, `:2814`), while `RESOLVE_QUERY_DATA = 54` is a host slot whose console handler is still the `list_resolve_query` stub (`crates/riptide-loader/src/hle/d3d12_xs/common.rs:262`, `crates/riptide-loader/src/hle/d3d12_xs.rs:19699`, `:20755`). A console slot is the number the title uses and appears in the console tables as a literal (`crates/riptide-loader/src/hle/d3d12_xs.rs:20719`, `:20747`, `:20765`, `:28063`), whether or not the host number matches; a console table reuses a `pc::list` constant only where the two numbers coincide, as `DISPATCH` does at `:20713`. The same number can therefore name different methods in the two schemes (console 52 is `ClearRenderTargetView`, host 52 is `BeginQuery`), so a slot number is meaningless without saying which object's vtable it indexes. Never compare or store a console slot where a host slot is expected, or the reverse; prefer the call name that follows `D3D12-LIST` in the log line, because it identifies the method in either scheme.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:519-525` (the `pc` module is the host vtable slots and excludes console slots), `:614` (`DISPATCH = 14`), `:615-617` (the copy constants), `:621-622` (the clear constants, including `CLEAR_RENDER_TARGET_VIEW = 48`), `:624` (`BEGIN_QUERY = 52` is the host slot whose number collides with console 52), `:626` (`RESOLVE_QUERY_DATA = 54` is the host slot, while console list slot 30 maps `list_resolve_query` at `:17647`), `:17619` (console list slot 19 maps `list_resolve`), `:17639` (console list slot 47 is a probe), `:17657` (console list slot 52 maps `list_clear_rtv`), `:23434-23435` (console device slot 62 maps `create_compute_pipeline_state_x`), `:14176-14177` (the host clear pins 47/48). See [Vtable](#vtable) for the array layout and [Slot-67 console pipeline](#slot-67-console-pipeline) for a console slot with no host equivalent.
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs/common.rs:155-162` (the `pc` module is the host vtable slots and excludes console slots), `crates/riptide-loader/src/hle/d3d12_xs/common.rs:250` (`DISPATCH = 14`), `crates/riptide-loader/src/hle/d3d12_xs/common.rs:251-253` (the copy constants), `crates/riptide-loader/src/hle/d3d12_xs/common.rs:257-258` (the clear constants, including `CLEAR_RENDER_TARGET_VIEW = 48`), `crates/riptide-loader/src/hle/d3d12_xs/common.rs:260` (`BEGIN_QUERY = 52` is the host slot whose number collides with console 52), `crates/riptide-loader/src/hle/d3d12_xs/common.rs:262` (`RESOLVE_QUERY_DATA = 54` is the host slot, while console list slot 30 maps `list_resolve_query` at `crates/riptide-loader/src/hle/d3d12_xs.rs:20755`), `:20719` (console list slot 19 maps `list_resolve`), `:20747` (console list slot 47 is a probe), `:20765` (console list slot 52 maps `list_clear_rtv`), `:28062-28063` (console device slot 62 maps `create_compute_pipeline_state_x`), `:31447-31448` (the host clear pins 47/48). See [Vtable](#vtable) for the array layout and [Slot-67 console pipeline](#slot-67-console-pipeline) for a console slot with no host equivalent.
 
-**Example.** `ClearRenderTargetView` is console list slot 52 (`crates/riptide-loader/src/hle/d3d12_xs.rs:17771`) but host list slot 48 (`:9084`, pinned at `:14176-14177`); `ResolveSubresource` is console list slot 19 (`:17619`) and returns `E_NOTIMPL` through the named refusal `List.ResolveSubresource` (`:16662`); `CreateComputePipelineStateX` is console device slot 62 (`:23434-23435`, test `:12651-12656`), while the host pipeline is created at host device slot 11 (`:541`, `:2293`).
+**Example.** `ClearRenderTargetView` is console list slot 52 (`crates/riptide-loader/src/hle/d3d12_xs.rs:20765`) but host list slot 48 (`:20172`, pinned at `:31447-31448`); `ResolveSubresource` is console list slot 19 (`:20719`) and returns `E_NOTIMPL` through the named refusal `List.ResolveSubresource` (`:19692`); `CreateComputePipelineStateX` is console device slot 62 (`:28062-28063`, test `:28779-28784`), while the host pipeline is created at host device slot 11 (`crates/riptide-loader/src/hle/d3d12_xs/common.rs:177`, `crates/riptide-loader/src/hle/d3d12_xs.rs:2814`).
 
 ### PSO
 
@@ -192,7 +192,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** `Dispatch(x, y, z)` is the console command-list call, list slot 14, that runs the currently bound compute PSO over `x` by `y` by `z` thread groups; the loader increments `DISPATCH_CALLS`, calls the host `Dispatch` only when a registered compute pipeline is bound, and otherwise returns `E_NOTIMPL` without a host call, logging `Dispatch without a bound host pipeline` when no pipeline is bound.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:614` (the slot), `:8041-8080` (the handler and both refusals), `:9534` (the vtable entry), `:7630` and `:7685` (the counter and the `D3D12-STREAM` field).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs/common.rs:250` (the slot), `crates/riptide-loader/src/hle/d3d12_xs.rs:18429-18468` (the handler and both refusals), `:20713` (the vtable entry), `:14651` and `:14703` (the counter and the `D3D12-STREAM` field).
 
 **Example.** Run 480 records `dispatches=1764` in `docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5,34`.
 
@@ -208,7 +208,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** A command signature is the D3D12 object that says which argument type an `ExecuteIndirect` call reads and the byte stride between records; the loader decodes the console `0x18`-byte descriptor, accepts one root-free argument of type DRAW, DRAW_INDEXED, DISPATCH (including console `0x69`) or DISPATCH_MESH (`0xa`) with its required stride, and creates the host signature at device slot 41, refusing any other count, type, stride or root signature by name.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:7176-7194` (the descriptor shape), `:7204-7247` (the decode, types and strides), `:7271-7341` (the host create and named refusals).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:13544-13563` (the descriptor shape), `:13572-13615` (the decode, types and strides), `:13629-13710` (the host create and named refusals).
 
 **Example.** `crates/riptide-render/tests/gpu_indirect.rs:96-124` builds the same `0x18`-byte descriptor for a stride-20 DRAW_INDEXED argument and creates a real host command signature through device slot 41.
 
@@ -232,7 +232,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** A compute PSO is the `D3D12_COMPUTE_PIPELINE_STATE_DESC` pipeline with one CS shader, a root signature, a node mask and flags; `CreateComputePipelineStateX` prepares the CS container with `shader::prepare_with_state`, which for a native FSSM/XBCH container resolves the pre-translated shader from the native pack (it never translates at runtime), registers the translated pipeline for `SetPipelineState`, and logs `D3D12-PSO compute object=` on success or a named failure otherwise.
 
-**Source.** `crates/riptide-render/src/pso.rs:42-49,67-70`; `crates/riptide-loader/src/hle/d3d12_xs.rs:2914-2921` (the slot-62 entry), `:3007-3055` (the pack prepare and its failures), `:3085-3119` (the host create, registration and log).
+**Source.** `crates/riptide-render/src/pso.rs:42-49,67-70`; `crates/riptide-loader/src/hle/d3d12_xs.rs:5122-5136` (the slot-62 entry), `:5227-5283` (the pack prepare and its failures), `:5319-5409` (the host create, registration and log).
 
 **Example.** `docs/evidence/2026-12-03/2026-12-03-native-pack-live.md:46-54` loads a one-entry CS pack, registers the translated pipeline and records `D3D12-PSO compute object=` with `node_mask=1`.
 
@@ -240,7 +240,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** `SHADER-PREPARE` is the loader log line for a failed `shader::prepare_with_state`: it names the `PrepareError` reason, root signature, container address, byte length, magic and BLAKE3, then returns `E_FAIL`; for a native console shader the reason is `native console shader: native container <key> is not in the translation pack`, so the line marks a shader that produced no host pipeline.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:3045-3053`; `crates/riptide-loader/src/hle/shader.rs:136-165,208-221`.
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:5272-5282`; `crates/riptide-loader/src/hle/shader.rs:136-165,208-221`.
 
 **Example.** `docs/evidence/2026-12-03/2026-12-03-native-pagebatch-graphics.md:92-95` quotes `SHADER-PREPARE native console shader: native container <key> is not in the translation pack: pipeline <key> (Cs) is not in the pack`.
 
@@ -248,7 +248,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** The slot-67 console pipeline is the console-only pipeline creation at device vtable slot 67 (byte offset `0x218`), whose description is the same class as slot 57: a root signature word followed by `{address, length}` pairs carrying console register state and shader machine code, not the written subobject stream of slot 86. Master leaves slot 67 at `device_missing_unknown`; `research/483-pso-gap` maps it to `create_console_pipeline`, which assembles the packets into a container, looks it up in the pack with node mask 1, creates a compute PSO on a hit, and names a miss instead of fabricating one.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:23911` (the table default) and `:23942-23950` (slots 57, 86, 67 and 62 are mapped); `docs/evidence/2026-12-06/2026-12-06-compute-node-mask.md:31-36` (the research-branch slot-67 compute path and its `translated(container, 1, 0)` call); `docs/evidence/2026-12-03/2026-12-03-native-draw-phase-menu.md:29,34-39` (the reference's `unknown_pipeline` description).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:28024` (the table default) and `:28054-28063` (slots 57, 86, 67 and 62 are mapped); `docs/evidence/2026-12-06/2026-12-06-compute-node-mask.md:31-36` (the research-branch slot-67 compute path and its `translated(container, 1, 0)` call); `docs/evidence/2026-12-03/2026-12-03-native-draw-phase-menu.md:29,34-39` (the reference's `unknown_pipeline` description).
 
 **Example.** Run 159-160 decodes 42 calls to device slot 67 as the retried/other console pipeline, while the reference documents slots 57 and 67 as `unknown_pipeline` (`docs/evidence/2026-12-03/2026-12-03-native-draw-phase-menu.md:24-39`).
 
@@ -256,7 +256,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** A stream pipeline is a pipeline the title requests by handing over a console pipeline stream: device slot 57's `CreateGraphicsPipelineStateX` description is the root signature word plus six packets (pair0 pipeline/stage state, pair1 the stage-signature/input-layout blob, pair2/pair3 pixel code and metadata, pair4/pair5 vertex code and metadata), and device slot 67's `Device.ConsolePipeline` description is the root signature word plus four packets (pipeline registers, a 20-byte hash, GFX10 code and metadata). The loader can satisfy such a request from the written-stream cache or a translated pack entry; it does not translate the console packets at runtime. The runtime does not decode the slot-57 state packet and does not assemble the six packets, so by default a slot-57 call only reuses the last host graphics PSO cached from device slot 86's written stream when the pair2 and pair4 fragments match the cached console containers; the recorded fragments are not byte substrings of the stored containers, compressed or decompressed, so it returns `E_NOTIMPL`, and the env-gated `RIPTIDE_PSO57_REUSE_ANY` diagnostic can return the cached object without a match. For the recorded non-DXBC packets, slot 67 rebuilds its four packets into an `FSPX`/`ACCC` container, looks the container up in the native pack and, when the key is absent, logs `D3D12-PSO slot67 is not in the pack` and returns `E_NOTIMPL` as `Device.ConsolePipeline`. A stream pipeline is distinct from a translated pack entry: the stream pipeline is the title's request form, while a translated pack entry is a pre-translated shader or pipeline blob, keyed by the console container and node mask, that can satisfy the request. It is also distinct from the six-packet FSSM path, the offline `assemble_slot57` that builds an FSSM/DXBC container from the six packets for offline translation; that path has no pack entry or runtime lookup, the cache translates nothing at runtime, and slot 57 remains `E_NOTIMPL` at runtime.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:2762-2774` (the slot-57 entry), `:2804-2817` (the guarded pair read for the cache match), `:2822-2847` (the `CachedGraphics` match and reuse), `:2854-2867` (the env-gated bypass), `:2880-2882` (the slot-57 `E_NOTIMPL` refusal), `:3050-3076` (the guarded pair reader), `:3171-3176` (the slot-67 description), `:3193` (slot 67 reads four pairs), `:3078-3129` (the `FSPX`/`ACCC` rebuild), `:3267-3273` (the rebuild call and native-pack lookup), `:3339` (the named pack miss), `:3352-3364` (the named `Device.ConsolePipeline` refusal), `:3413` (slot 86 calls the stream builder), `:4080-4092` (slot 86 fills the cache); `crates/riptide-shader/src/native.rs:568-572` (the four packets become `FSPX` offline), `:698-700` (pair1 is the input layout), `:975-985` (the offline six-packet assembler), `:1015-1018` (pixel is pair2/3 and vertex is pair4/5); `crates/riptide-loader/src/hle/native_pack.rs:172-191` (a translated entry is keyed from the container and node mask); `docs/plans/slot57-fssm-assembly.md:3-5` (offline only, no pack entry, runtime `E_NOTIMPL`); `docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:7507-7510,7515-7525,7522-7523` (the slot-67 packet kinds, sizes and non-DXBC blobs), `:7934-7948` (pair1 is the signature blob), `:11134-11141` (the corrected stage pairing).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:3072-3084` (the slot-57 entry), `:3114-3127` (the guarded pair read for the cache match), `:3132-3158` (the `CachedGraphics` match and reuse), `:3164-3177` (the env-gated bypass), `:3190-3192` (the slot-57 `E_NOTIMPL` refusal), `:3360-3386` (the guarded pair reader), `:3481-3492` (the slot-67 description), `:3503` (slot 67 reads four pairs), `:3388-3445` (the `FSPX`/`ACCC` rebuild), `:3577-3583` (the rebuild call and native-pack lookup), `:3669` (the named pack miss), `:3682-3694` (the named `Device.ConsolePipeline` refusal), `:3749` (slot 86 calls the stream builder), `:4640-4653` (slot 86 fills the cache); `crates/riptide-shader/src/native.rs:568-572` (the four packets become `FSPX` offline), `:698-700` (pair1 is the input layout), `:975-985` (the offline six-packet assembler), `:1015-1018` (pixel is pair2/3 and vertex is pair4/5); `crates/riptide-loader/src/hle/native_pack.rs:172-191` (a translated entry is keyed from the container and node mask); `docs/plans/slot57-fssm-assembly.md:3-5` (offline only, no pack entry, runtime `E_NOTIMPL`); `docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:7507-7510,7515-7525,7522-7523` (the slot-67 packet kinds, sizes and non-DXBC blobs), `:7934-7948` (pair1 is the signature blob), `:11134-11141` (the corrected stage pairing).
 
 **Example.** Run 427's slot-57 record 01 has `pair0` 388 bytes of pipeline/stage state, `pair1` 188 bytes of signature/input-layout data naming `POSITION`, `COLOR` and `TEXCOORD` (Run 436), `pair2`/`pair3` 512-byte pixel code and 208-byte metadata, and `pair4`/`pair5` 512-byte vertex code and 176-byte metadata (Run 498 corrects the stage labels); the code pairs are GFX10, not DXBC, and the raw fragments are not byte substrings of the stored containers, so no `CachedGraphics` match is made and the slot-57 calls return `E_NOTIMPL` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:7657-7663,7665-7666,7669-7679,7934-7948,11134-11141`).
 
@@ -264,7 +264,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** A render target view is the descriptor that binds a resource as a render target for output-merger writes.
 
-**Source.** Microsoft, [ID3D12Device::CreateRenderTargetView](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createrendertargetview), updated 2024-02-22, accessed 2026-12-06; `crates/riptide-loader/src/hle/d3d12_xs.rs:3806`, which maps the title's create call to the host method.
+**Source.** Microsoft, [ID3D12Device::CreateRenderTargetView](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createrendertargetview), updated 2024-02-22, accessed 2026-12-06; `crates/riptide-loader/src/hle/d3d12_xs.rs:9229-9244`, which maps the title's create call to the host method.
 
 **Example.** `docs/evidence/2026-12-03/2026-12-03-native-clear-rtv-and-reset-wall.md:15` follows an RTV CPU handle into the host clear.
 
@@ -272,7 +272,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** A depth stencil view is the descriptor that binds a resource as the depth and stencil target.
 
-**Source.** Microsoft, [ID3D12Device::CreateDepthStencilView](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createdepthstencilview), updated 2024-02-22, accessed 2026-12-06; `crates/riptide-loader/src/hle/d3d12_xs.rs:7452`.
+**Source.** Microsoft, [ID3D12Device::CreateDepthStencilView](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createdepthstencilview), updated 2024-02-22, accessed 2026-12-06; `crates/riptide-loader/src/hle/d3d12_xs.rs:9246-9261`.
 
 **Example.** `docs/evidence/2026-12-03/2026-12-03-native-depth-format-53-and-skipped-views.md:15` selects the host format for a DSV.
 
@@ -286,7 +286,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** Clear is the command-list method that writes a colour, or depth and stencil values, over a bound render target or depth-stencil target: `ClearRenderTargetView` is host list slot 48 and is reached from console list slot 52, while `ClearDepthStencilView` is host list slot 47 and the tree defines and pins that host slot but has no clear implementation for it (console slot 47 is a probe). For a render-target clear the loader resolves the title's RTV CPU handle through `view_handle` to the host descriptor heap, reads the four floats at the colour pointer, validates the rects, and transitions the resource to `RENDER_TARGET` once; it then records `ClearRenderTargetView` on the open host list with the host clear handle (`clear_handle`, the host RTV or a scratch RTV), that colour array, the rect count and the rect pointer, and logs `D3D12-LIST ClearRenderTargetView ... color=[...]` at record time (the tree has no `D3D12-CLEAR` line). The host list runs the recorded clear at submission. A clear to `[0,0,0,0]` writes zero-valued bytes over its target, so a present copied from that target reads `nonzero=0` even when draws ran; a draw changes the present only if it writes the present plane after the clear or its result is copied into that plane (see [nonzero](#nonzero--plane_nonzero)).
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:621-622` (host list slots 47 and 48), `:8943-8946` (console list slot 52 and the CPU-handle rule), `:8961-8985` (the RTV registry and the colour array), `:9019-9021` (the `view_handle` resolve), `:9029-9095` (the one-time barrier, the host call at `:9083-9088`, the host or scratch clear handle at `:9066-9081` and the log at `:9092-9095`), `:9446-9456` and `:9556` (console slot 47 is a probe), `:9574` (console slot 52 maps the handler), `:14176-14177` (the host slot pin). Microsoft, [ID3D12GraphicsCommandList::ClearRenderTargetView](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-clearrendertargetview), updated 2024-02-22, accessed 2026-12-06.
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs/common.rs:257-258` (host list slots 47 and 48), `crates/riptide-loader/src/hle/d3d12_xs.rs:20005-20017` (console list slot 52 and the CPU-handle rule), `:20023-20047` (the RTV registry and the colour array), `:20107-20109` (the `view_handle` resolve), `:20117-20188` (the one-time barrier, the host call at `:20171-20176`, the host or scratch clear handle at `:20154-20169` and the log at `:20180-20187`), `:20566-20621` and `:20747` (console slot 47 is a probe), `:20765` (console slot 52 maps the handler), `:31447-31448` (the host slot pin). Microsoft, [ID3D12GraphicsCommandList::ClearRenderTargetView](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-clearrendertargetview), updated 2024-02-22, accessed 2026-12-06.
 
 **Example.** Run 120 records `D3D12-LIST ClearRenderTargetView barrier resource=0x... 0x0 -> 0x4` and `handle=0x... host_handle=0x... resource=0x... color=[0.000,0.000,0.000,0.000] rects=0` but leaves the clear list open, so the clear is recorded and never submitted (`docs/evidence/2026-12-03/2026-12-03-native-clear-rtv-and-reset-wall.md:32-33,63-70`); Run 480 records `draws=19499` and 1,837 presents with `nonzero=0` (`docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5,30-34`).
 
@@ -294,7 +294,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** The present plane is the title's swapchain buffer for `Queue.PresentX`: the resource named by `D3D12-PRESENT plane wrapper=<wrapper> host=<host> dim=<dimension> width=<width> height=<height> format=<format> flags=<flags>`, which the loader resolves from the present prefix's first resource through `host_view_resource`, creates the hidden host swapchain at that size and format, and, when the plane matches it, copies into the back buffer before presenting. It is distinct from an offscreen colour target, a separate resource with its own host allocation that a pass draws into: a pass writing an offscreen target does not change the present plane unless something copies or composites that target into the plane. `plane_hash` is computed over this plane's readback, and `plane_nonzero` would count the same bytes, not an offscreen target's; the run-counter entries [plane_hash](#plane_hash), [nonzero / plane_nonzero](#nonzero--plane_nonzero) and [equal](#equal) define those fields.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:5638-5640` (the copy function), `:5819-5832` (the `CopyResource` into the current back buffer), `:5947-5967` (the plane readback and the hashes), `:6000-6012` (the first resource selection), `:6046-6064` (the host resolve and the log line), `:6077-6091` (the swapchain description and creation), `:6111-6124` (the size/format match and the copy call).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:11295-11302` (the copy function), `:11557-11560` (the `CopyResource` into the current back buffer), `:11757-11758,12033-12050` (the plane readback and the hashes), `:12244-12257` (the first resource selection), `:12293-12309` (the host resolve and the log line), `:12328-12360` (the swapchain description and creation), `:12369-12372,12404-12410` (the size/format match and the copy call).
 
 **Example.** Run 157 logs `D3D12-PRESENT plane wrapper=0x2a24a0b18f0 host=0x2a22e5fd0a0 dim=3 width=3840 height=2160 format=28 flags=0x300005` and its copied present reads `nonzero=0 equal=true hash=0x7f2c361deb0f2325 plane_hash=0x7f2c361deb0f2325` over 33,177,600 bytes (`docs/evidence/2026-12-03/2026-12-03-native-present-image-copy.md:15,56`). Run 90 resolves the present plane and the offscreen as distinct host resources, the offscreen a third title resource with its own title VA (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:629-645`).
 
@@ -342,7 +342,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** A descriptor heap is the D3D12 allocation that holds descriptor slots and yields the CPU and GPU handles a view is written through and a draw binds; the console heap here is virtual, with the title's placement as its CPU shadow.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:9766-9799`; `docs/decisions/0017-descriptor-heap.md:1,27,62`. Microsoft, [Descriptor Heaps Overview](https://learn.microsoft.com/en-us/windows/win32/direct3d12/descriptor-heaps-overview), updated 2025-03-11, accessed 2026-12-06.
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:20968-21014`; `docs/decisions/0017-descriptor-heap.md:1,27,62`. Microsoft, [Descriptor Heaps Overview](https://learn.microsoft.com/en-us/windows/win32/direct3d12/descriptor-heaps-overview), updated 2025-03-11, accessed 2026-12-06.
 
 **Example.** `docs/evidence/2026-12-02/2026-12-02-loader-live-29.md:1,19-33` records the title's 1,245,184-slot shader-visible heap and the 1,000,000-slot host cap.
 
@@ -366,7 +366,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** A `D3D12_INPUT_LAYOUT_DESC` describes the vertex shader's inputs with one element per semantic, each with `SemanticName`, `SemanticIndex`, `Format`, `InputSlot`, `AlignedByteOffset`, `InputSlotClass` and `InstanceDataStepRate`.
 
-**Source.** The loader decodes kind 12 into `InputElementDesc` values, copies them into `HostInputElementDesc` records and passes their pointer and count as `HostInputLayoutDesc` in `HostGraphicsPipelineDesc.input_layout` to host `CreateGraphicsPipelineState` (`crates/riptide-loader/src/hle/d3d12_xs.rs:2017-2033,2042-2070,2194-2206,2226-2230,2247-2251,2260-2262,2644-2674,2706-2711,2724-2725`). The kind-12 dump reads the stream's `InputLayoutDesc` and `InputElement` structures (`crates/riptide-loader/src/hle/d3d12_xs.rs:2843-2849,2877-2885,2896-2912`). Issue #1136 reports that an unbound or zero vertex attribute makes a passthrough or tint pixel shader output black (or zero) with no API error, with the draw still counted, the target still covered, and the result detectable only by reading back the target or the attribute. Run 534 is **UNVERIFIED** in this tree, where the `ps=1983` trace and readback are from Run 116 (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:912,914-915,925-933`). [Issue #1136](https://github.com/Nixitov/Riptide-Native/issues/1136).
+**Source.** The loader decodes kind 12 into `InputElementDesc` values, copies them into `HostInputElementDesc` records and passes their pointer and count as `HostInputLayoutDesc` in `HostGraphicsPipelineDesc.input_layout` to host `CreateGraphicsPipelineState` (`crates/riptide-loader/src/hle/d3d12_xs.rs:2327-2343,2351-2384,2694-2706,2733-2737,2768-2773,2781-2783,4131-4163,4475,4561-4563`). The kind-12 dump reads the stream's `InputLayoutDesc` and `InputElement` structures (`crates/riptide-loader/src/hle/d3d12_xs.rs:5005-5012,5040-5048,5059-5075`). Issue #1136 reports that an unbound or zero vertex attribute makes a passthrough or tint pixel shader output black (or zero) with no API error, with the draw still counted, the target still covered, and the result detectable only by reading back the target or the attribute. Run 534 is **UNVERIFIED** in this tree, where the `ps=1983` trace and readback are from Run 116 (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:912,914-915,925-933`). [Issue #1136](https://github.com/Nixitov/Riptide-Native/issues/1136).
 
 **Example.** The `DRAW-STATE` layout places `POSITION0`, `COLOR0` and `TEXCOORD0` at byte offsets 0, 12 and 16 in slot 0 (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:576-579,594-597`).
 
@@ -374,7 +374,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** The `SemanticName` and `SemanticIndex` pair identifies which vertex shader input a layout element supplies, and a pixel shader input fed by a vertex shader output must match that output on both fields, which the container's `ISG1` input row carries as a name reference and a [semantic index](#semantic-index).
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:2666-2668` copies the name and index separately, and `crates/riptide-shader/src/emit/container.rs:6-10,67-75,98-114` describes stage linkage by semantic and writes the name offset and index.
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:4154-4159` copies the name and index separately, and `crates/riptide-shader/src/emit/container.rs:6-10,67-75,98-114` describes stage linkage by semantic and writes the name offset and index.
 
 **Example.** The packed-signature test represents `TEXCOORD0` and `TEXCOORD1` with the same name `TEXCOORD` and indices 0 and 1 respectively (`crates/riptide-shader/src/emit/lower.rs:14506-14516,14556-14564`).
 
@@ -382,7 +382,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** A vertex stream is the vertex-buffer binding selected by a layout element's `InputSlot`, with D3D12 reading per-vertex data for `class=0` and `step=0`, or per-instance data for `class=1` where `step=` gives the number of instances that share a record before the buffer advances.
 
-**Source.** The layout dump prints `slot=`, `class=` and `step=` from the corresponding element fields (`crates/riptide-loader/src/hle/d3d12_xs.rs:2877-2885`), and the render PSO builder requires a zero step rate for per-vertex data (`crates/riptide-render/src/pso.rs:251-260`). Microsoft, [D3D12_INPUT_CLASSIFICATION](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_input_classification) and [D3D12_INPUT_ELEMENT_DESC](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_input_element_desc).
+**Source.** The layout dump prints `slot=`, `class=` and `step=` from the corresponding element fields (`crates/riptide-loader/src/hle/d3d12_xs.rs:5040-5048`), and the render PSO builder requires a zero step rate for per-vertex data (`crates/riptide-render/src/pso.rs:251-260`). Microsoft, [D3D12_INPUT_CLASSIFICATION](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_input_classification) and [D3D12_INPUT_ELEMENT_DESC](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_input_element_desc).
 
 **Example.** The pack-coverage report's `POSITION index=0 format=6 slot=0 offset=0 class=0 step=0` describes a per-vertex position at byte offset 0 in vertex-buffer slot 0 (`docs/evidence/2026-12-03/2026-12-03-native-pack-coverage.md:37-39`).
 
@@ -390,7 +390,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** An IA (input assembler) view is the binding that `IASetVertexBuffers` or `IASetIndexBuffer` names: a console address, a byte size and a stride for a [vertex stream](#vertex-stream-input-slot) or a format for the [index buffer](#index-buffer), which the loader resolves to a host buffer, copies once into a staging UPLOAD buffer at the first bind when the range is eligible, and decodes at draw time to report the vertex positions.
 
-**Source.** The console binding is read as `ConsoleVertexBufferView { address, size, stride }` or `ConsoleIndexBufferView { address, size, format }` (`crates/riptide-loader/src/hle/d3d12_xs.rs:12735-12750`), and the `D3D12-IA` log prints the resolved `address`, `location`, `size`, `stride`, `title_va`, `dimension`, `width`, `format` and the first bytes (`:12905-12908`). `upload_ia_buffer` copies a range only when `ia_upload_eligible` accepts it (`0 < size <= 64 KiB`, `:4714-4716`), transitions `COMMON -> COPY_DEST -> COMMON` around `CopyBufferRegion` (`:5816-5822`), skips a range already recorded for the same `(host resource, offset, size)` (`:5728-5730,5738`), and counts the copy in the `IA-UPLOAD` log's `total` (`:5823-5826`). `dump_ia_reality` decodes the bound vertex range at `first * stride` and prints the vertices plus the extents at offsets 0 and 12 (`:14584-14626`).
+**Source.** The console binding is read as `ConsoleVertexBufferView { address, size, stride }` or `ConsoleIndexBufferView { address, size, format }` (`crates/riptide-loader/src/hle/d3d12_xs.rs:15071-15087`), and the `D3D12-IA` log prints the resolved `address`, `location`, `size`, `stride`, `title_va`, `dimension`, `width`, `format` and the first bytes (`:15390-15393`). `upload_ia_buffer` copies a range only when `ia_upload_eligible` accepts it (`0 < size <= 64 KiB`, `:5724-5726`), transitions `COMMON -> COPY_DEST -> COMMON` around `CopyBufferRegion` (`:6828-6842`), skips a range already recorded for the same `(host resource, offset, size)` (`:6744-6759`), and counts the copy in the `IA-UPLOAD` log's `total` (`:6843-6845`). `dump_ia_reality` decodes the bound vertex range at `first * stride` and prints the vertices plus the extents at offsets 0 and 12 (`:17071-17157`).
 
 **Example.** The `D3D12-IA` probe reads the first `IASetVertexBuffers` view as a 4080-byte, `stride=24` range at `address=0x1530ef30`, `IA-UPLOAD ... size=4080 hash=0xa9994e0771d49cc total=1` records its one copy, and `IA-REALITY ... stride=24 ... points=[(0,0,0),(0,2160,0),(3840,2160,0)] area=4147200` decodes a full-target triangle (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:492,522,585-591`).
 
@@ -398,7 +398,7 @@ If the tree does not establish a meaning, the entry says **UNVERIFIED** instead 
 
 **Definition.** An index buffer holds the 16-bit or 32-bit unsigned indices that an indexed draw (`DrawIndexedInstanced` in D3D12) reads to select vertices from the separate vertex streams.
 
-**Source.** The loader probes the title's `IASetIndexBuffer` slot, and its `DrawIndexedInstanced` handler counts the call and returns `E_NOTIMPL` (`docs/evidence/2026-12-03/2026-12-03-native-draw-gate.md:44-46`, `crates/riptide-loader/src/hle/d3d12_xs.rs:8026-8039,9532-9533,9554-9557`). Host binding for the title's index buffer is **UNVERIFIED** in this tree. Microsoft, [DrawIndexedInstanced](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-drawindexedinstanced) and [Direct3D 12.0 format support](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/hardware-support-for-direct3d-12-0-formats).
+**Source.** The loader probes the title's `IASetIndexBuffer` slot, and its `DrawIndexedInstanced` handler counts the call and returns `E_NOTIMPL` (`docs/evidence/2026-12-03/2026-12-03-native-draw-gate.md:44-46`, `crates/riptide-loader/src/hle/d3d12_xs.rs:15395-15472,18063-18082,20712,20747`). Host binding for the title's index buffer is **UNVERIFIED** in this tree. Microsoft, [DrawIndexedInstanced](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-drawindexedinstanced) and [Direct3D 12.0 format support](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/hardware-support-for-direct3d-12-0-formats).
 
 **Example.** The host GPU descriptor-table test binds a six-byte `DXGI_FORMAT_R16_UINT` index-buffer view and issues `DrawIndexedInstanced(3, 1, 0, 0, 0)` (`crates/riptide-render/tests/gpu_descriptor_table.rs:865-870`).
 
@@ -409,14 +409,14 @@ The vocabulary of the console descriptor heap's placement and its two handle kin
 **Branch note.** At `ba933b8`, `reserve_placement`, `mirror_table_range` and the GPU-start binding are not yet on `master`: they are on `research/483-pso-gap` (`297b12f` for the reserve and mirror bounds, `659e663` for the GPU start). The master-side mechanisms and the Run 64 CPU-start bug are cited in the entries below.
 
 1. A placed resource is created at its **console VA**; `xmem::reserve_placement` must reserve the whole declared range, and a later allocation inside it is a collision the loader must refuse or relocate (`crates/riptide-loader/src/hle/xmem.rs`).
-2. `commit_range` backs only the pages the range actually owns; a mirror that reads past `shadow.backed` reads another allocation (`mirror_table_range`; the stop is `crates/riptide-loader/src/hle/xmem.rs:1178-1189,1268-1277`, and `view_handle` enforces the same bound at `crates/riptide-loader/src/hle/d3d12_xs.rs:3191-3211`).
+2. `commit_range` backs only the pages the range actually owns; a mirror that reads past `shadow.backed` reads another allocation (`mirror_table_range`; the stop is `crates/riptide-loader/src/hle/xmem.rs:1178-1189,1268-1277`, and `view_handle` enforces the same bound at `crates/riptide-loader/src/hle/d3d12_xs.rs:5466-5507`).
 3. The CPU handle is where the title writes and reads descriptors; the GPU handle is the host heap's, and the table offset must be computed from the GPU start (`BindingState::record_table`, `crates/riptide-loader/src/hle/native_bind.rs:392-404`). Run 524 crashed with a null vtable when the CPU handle was moved to a private shadow, so the two cannot be swapped (issue #1087).
 
 ### Console VA
 
 **Definition.** The console VA is the address the title uses in its own console address space, printed as `va=` or `title_va`, and for a placed descriptor heap it is also the CPU handle the title writes through; the loader keeps it as the heap record's `start` while the host object has a different address.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:9814-9821` (a placed heap has a console shadow start and a distinct host start); `:10061-10080` (the CPU handle is the placement VA); `:10345-10352` (a placed heap's `start` is `placement.address`).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs/common.rs:387-394` (a placed heap has a console shadow start and a distinct host start); `crates/riptide-loader/src/hle/d3d12_xs.rs:21251-21270` (the CPU handle is the placement VA); `:21540-21547` (a placed heap's `start` is `placement.address`).
 
 **Example.** The `DESC-TABLE-CELL` line records the placed heap at `start=0x39fc0000` and the host at `host_start=0x19e86cd0000` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:295-296`).
 
@@ -424,7 +424,7 @@ The vocabulary of the console descriptor heap's placement and its two handle kin
 
 **Definition.** The host VA is the host-side virtual address of a console object, as opposed to its console VA: for a resource it is the host GPU virtual address printed as `gpu=` or `host_gpu` that a descriptor stores and a shader reads, while the console VA remains the placement key; for a descriptor heap it is the host allocation's address printed as `host_start` or `host_cpu` that the loader writes through.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:11180-11192` (the title VA is the placement key; shaders use the host GPU address); `:9814-9821` (the console shadow start and the host start are separate fields); `:10343-10354` (`host_start` is the host CPU handle).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:24258-24268` (the title VA is the placement key; shaders use the host GPU address); `crates/riptide-loader/src/hle/d3d12_xs/common.rs:387-394` (the console shadow start and the host start are separate fields); `crates/riptide-loader/src/hle/d3d12_xs.rs:21538-21551` (`host_start` is the host CPU handle).
 
 **Example.** Run 78 logs the 128-byte buffer at `va=0x1fabde20` with `gpu=0x1fc76000`, and the bound descriptor resolves `gpu=0x1fc76000 title_va=0x1fabde20` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:394-398`).
 
@@ -432,7 +432,7 @@ The vocabulary of the console descriptor heap's placement and its two handle kin
 
 **Definition.** A placement is the console address and size at which the title places an object: a resource passed to `CreatePlacedResourceX`, or a descriptor heap at the address that follows the console heap description; the loader keeps the address as the console VA (and, for a heap, as its CPU handle), and commits host backing or creates the placed host resource there.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:11658-11681` (a `CreatePlacedResourceX` request carries the title address); `:10220-10240` (the heap placement follows the description and `placed` requires its size to match); `:10300-10356` (commit, then `start = placement.address`); `crates/riptide-loader/src/hle/xmem.rs:1120-1136` (commit the placement range).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:24825-24848` (a `CreatePlacedResourceX` request carries the title address); `:21410-21430` (the heap placement follows the description and `placed` requires its size to match); `:21503-21553` (commit, then `start = placement.address`); `crates/riptide-loader/src/hle/xmem.rs:1120-1136` (commit the placement range).
 
 **Example.** The `DESC-TABLE-CELL` line records the heap at `start=0x39fc0000`, the placement, with the host at `host_start=0x19e86cd0000` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:295-296`).
 
@@ -440,7 +440,7 @@ The vocabulary of the console descriptor heap's placement and its two handle kin
 
 **Definition.** A placement record is the `PlacementShadow` that `commit_range` returns: `logical` is the declared placement size and `backed` is the part of the range the placement allocation actually owns and has committed, and the heap registry turns `backed` into `shadow_count` so the descriptor shadow stops before a foreign allocation.
 
-**Source.** `crates/riptide-loader/src/hle/xmem.rs:1120-1136` (the type and the rule that only the contiguous part owned by the placement allocation is writable shadow); `:1268-1277` (the record returned); `crates/riptide-loader/src/hle/d3d12_xs.rs:10357-10371` (`shadow_count` from `shadow.backed`).
+**Source.** `crates/riptide-loader/src/hle/xmem.rs:1120-1136` (the type and the rule that only the contiguous part owned by the placement allocation is writable shadow); `:1268-1277` (the record returned); `crates/riptide-loader/src/hle/d3d12_xs.rs:21552-21567` (`shadow_count` from `shadow.backed`).
 
 **Example.** The `DESC-TABLE-CELL` line records `shadow_backed_end=0x3a9c0000` for the placement at `0x39fc0000`, so the record backs 10 MiB of the logical range (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:295-298`).
 
@@ -456,7 +456,7 @@ The vocabulary of the console descriptor heap's placement and its two handle kin
 
 **Definition.** Committed backing is the part of a placement's logical range that is committed and owned by the placement allocation; `commit_range` counts it into `PlacementShadow.backed`, stops at the first region whose `AllocationBase` is not the placement start, and a placement with zero backing is refused because the title would write into unbacked pages.
 
-**Source.** `crates/riptide-loader/src/hle/xmem.rs:1126-1136` (only the owned contiguous part is writable shadow); `:1178-1189` (a foreign allocation stops the count); `:1268-1277` (`backed` is capped and returned); `crates/riptide-loader/src/hle/d3d12_xs.rs:10313-10336` (zero backing fails and the watch covers `backed`).
+**Source.** `crates/riptide-loader/src/hle/xmem.rs:1126-1136` (only the owned contiguous part is writable shadow); `:1178-1189` (a foreign allocation stops the count); `:1268-1277` (`backed` is capped and returned); `crates/riptide-loader/src/hle/d3d12_xs.rs:21508-21531` (zero backing fails and the watch covers `backed`).
 
 **Example.** The `DESC-TABLE-CELL` line records the placement's backed shadow ending at `0x3a9c0000`, and the title cell at `0x3ab1dea0` is in a committed region with a different allocation base, so it belongs to another allocation (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:295-302`).
 
@@ -464,7 +464,7 @@ The vocabulary of the console descriptor heap's placement and its two handle kin
 
 **Definition.** A page pool is the console `RegisterPagePool` table entry `(base, pages)` with a 64 KiB page size; `register` requires a non-zero, 64 KiB-aligned range wholly inside the modeled GPU VA, refuses an overlap with a live pool, returns a 1-based handle, and the placed-resource path uses the table to decide whether an address is inside a pool.
 
-**Source.** `crates/riptide-loader/src/hle/page_pool.rs:1-24` (the table and `PagePool`); `:67-96` (`register` validates and stores); `crates/riptide-loader/src/hle/d3d12_xs.rs:4580-4645` (`RegisterPagePool` and `UnregisterPagePool`).
+**Source.** `crates/riptide-loader/src/hle/page_pool.rs:1-24` (the table and `PagePool`); `:67-96` (`register` validates and stores); `crates/riptide-loader/src/hle/d3d12_xs.rs:9574-9639` (`RegisterPagePool` and `UnregisterPagePool`).
 
 **Example.** Run 142's last five textures take the `D3D12-PAGE-POOL committed ... outside every registered pool` fallback because their ranges are not in a registered pool (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:1757-1763`).
 
@@ -472,7 +472,7 @@ The vocabulary of the console descriptor heap's placement and its two handle kin
 
 **Definition.** An on-demand placed resource is a console resource the title placed itself and never created through `CreatePlacedResourceX`: when a view first names it, the loader reads the 14-dword resource record, creates the host resource from that record (placed at the console address, or committed for a zero-address texture), and logs `DESC-PLACED-RESOURCE created` as a named deviation until the title's creator call is implemented.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:4385-4435` (the record, the on-demand create and the log); `:4395-4402` (the title placed it and did not call the creator).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:9342-9399` (the record, the on-demand create and the log); `:9352-9359` (the title placed it and did not call the creator).
 
 **Example.** Run 78 logs `DESC-PLACED-RESOURCE created address=0x1fabde20 ... (on demand from the resource record ...)` when the bound SRV first resolves the 128-byte buffer (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:393-398`).
 
@@ -480,7 +480,7 @@ The vocabulary of the console descriptor heap's placement and its two handle kin
 
 **Definition.** The CPU descriptor handle is the address the title writes and reads descriptors through, which for a placed heap is the console placement address; the GPU descriptor handle is the host heap's shader-visible address from `GetGPUDescriptorHandleForHeapStart`; `BindingState::record_table` computes a table offset by subtracting the heap start that `set_heap_start` recorded, so the handle passed there decides whether the offset is CPU- or GPU-based, and master passes the host CPU start.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:10061-10080` (the CPU handle is the placement VA); `:10083-10113` (the GPU handle comes from the host heap and may differ); `crates/riptide-loader/src/hle/native_bind.rs:392-404` (`record_table` subtracts the heap start); `crates/riptide-loader/src/hle/d3d12_xs.rs:8290,8342,8358-8360` (master passes the host CPU start, which is the Run 64 failure).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:21251-21270` (the CPU handle is the placement VA); `:21273-21302` (the GPU handle comes from the host heap and may differ); `crates/riptide-loader/src/hle/native_bind.rs:392-404` (`record_table` subtracts the heap start); `crates/riptide-loader/src/hle/d3d12_xs.rs:19059-19060,19111-19112,19132-19141` (master passes the host CPU start, which is the Run 64 failure).
 
 **Example.** Run 64 used the host CPU start as the heap start and produced `offset=0x5658ffb82dea0`, which does not fit 32 bits; Run 66 used the GPU start `0x5678a01000000` and the table offset became `0xb5dea0` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:108-137`).
 
@@ -786,7 +786,7 @@ The DXBC part table, its parts (including the native `ACCC` part and its `FSPX` 
 
 **Definition.** MESH-BIND is the run counter for binds of a mesh-shader (`Ms`) pipeline; zero means the title bound no mesh pipeline in that run.
 
-**Source.** `docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5,25`, which equates `MESH-BIND=0` with no `Ms` bind; the stage map is at `crates/riptide-loader/src/hle/d3d12_xs.rs:1836`.
+**Source.** `docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5,25`, which equates `MESH-BIND=0` with no `Ms` bind; the stage map is at `crates/riptide-loader/src/hle/d3d12_xs.rs:2892-2900`.
 
 **Example.** `docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5` records `MESH-BIND=0` for the 300 s capture.
 
@@ -794,7 +794,7 @@ The DXBC part table, its parts (including the native `ACCC` part and its `FSPX` 
 
 **Definition.** UI-STATE is the line the `RIPTIDE_UI_STATE` gate prints for the first depth-less draw only: a draw with at least one render target whose pipeline `dsv=` format is 0. A process-wide once guard admits that draw through either the `DrawInstanced` or the `DrawIndexedInstanced` handler; every later depth-less draw prints no UI-STATE line. The line carries `target=` (the first RTV's resource address), `dsv=` and `rtv=` (the pipeline's depth-stencil and render-target formats), `blend=` with the `src=`, `dst=`, `src_a=` and `dst_a=` factors, `mask=` (the render-target write mask), `ps_len=` and `ps_hash=` (the PS DXIL byte length and its 64-bit FNV-1a hash), `vs_len=` (the VS DXIL byte length, or 0 when the pipeline has no VS), `input_layout=` (semantic, index, input slot and byte offset per element), `samples=`, `texloads=`, `loadinput=` and `cbuffer=` (counts of the `dx.op.sample`, `dx.op.textureLoad`, `dx.op.loadInput` and `dx.op.cbufferLoad` substrings in the PS DXIL text, not executed instruction counts), `roots=` (the title root state per root parameter: table offset, constants, view address or other), `dwords=` (the `b0` user-data dwords) and `descriptors=` (the number of unique translated CBV/SRV/UAV root descriptors). It then prints one `UI-ROOT-SRV` line for each non-null root view and, when slot 0 is readable, one `UI-VERTEX` line with 128 bytes. UI-STATE has its own once guard and is not `DRAW-STATE` (the first depth-less draw's PSO, raster, viewport and topology line) or `DRAW-BIND` (the shader, root, table and constant bindings under `RIPTIDE_DRAW_BIND_DUMP`).
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:12798` (the once guard), `:15589-15619` (the `DrawInstanced` emitter), `:15953-15983` (the `DrawIndexedInstanced` emitter), `:15620-15662` (the `UI-ROOT-SRV` and `UI-VERTEX` companion lines), `:9986-9992` (`fnv1a`); `crates/riptide-loader/src/hle/native_bind.rs:370-371,388-404,580-591` (the input layout, descriptor count and `b0` dwords); `crates/riptide-render/src/roots.rs:52-65` (`TitleRoot`); `docs/live-runs.md:214`.
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:14634` (the once guard), `:17792-17822` (the `DrawInstanced` emitter), `:18159-18189` (the `DrawIndexedInstanced` emitter), `:17823-17866` (the `UI-ROOT-SRV` and `UI-VERTEX` companion lines), `:11161-11169` (`fnv1a`); `crates/riptide-loader/src/hle/native_bind.rs:370-371,388-404,580-591` (the input layout, descriptor count and `b0` dwords); `crates/riptide-render/src/roots.rs:52-65` (`TitleRoot`); `docs/live-runs.md:214`.
 
 **Example.** `docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:3153-3158` records `UI-STATE target=<plane> dsv=0 rtv=28 blend=true src=2 dst=6 mask=15 ps_len=3237 ps_hash=0x2bdacc12c355f9c9 vs_len=4481 samples=0 texloads=0 loadinput=0 cbuffer=0 roots=[Some(Table{offset:0xb5dea0})]`. That recorded line lacks `src_a=`, `dst_a=`, `input_layout=`, `dwords=` and `descriptors=`, which the current emitter prints; the `samples=` and `texloads=` values are text scans, not a disassembly, and the same evidence later calls the string scan unreliable and reads the PS as a texture composite at `:3184-3187`.
 
@@ -822,7 +822,7 @@ These are the fields `docs/live-runs.md` asks a contributor to record. `MESH-BIN
 
 **Definition.** `presents` is the count of `Queue.PresentX` calls the loader has attempted, printed as `presents=N` on the last `D3D12-PRESENT` line: `accepted presents=N` when that call succeeded, `presents=N failed hr=0x...` when it failed. `N` is cumulative, so it includes earlier failed calls. It is not `frames`: `frames` is `FRAMES`, advanced only by an origin `WaitFrameEventX` tick (`D3D12-STREAM ... frames=N`), while `presents` advances on every present call, so the two are independent and `frames=0` is normal before a frame token exists.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:5976` (the `PRESENTS` counter), `:6157-6163` (increment and log), `:12123-12125` and `:12234-12241` (`frames`), `:7685` (`D3D12-STREAM` fields).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:12060` (the `PRESENTS` counter), `:12452,12519-12523` (increment and log), `:27828-27830` and `:27939-27946` (`frames`), `:14703` (`D3D12-STREAM` fields).
 
 **Example.** Run 480 records `presents=1837` (`docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5,30-33`).
 
@@ -830,7 +830,7 @@ These are the fields `docs/live-runs.md` asks a contributor to record. `MESH-BIN
 
 **Definition.** `draws` is the total of the draw-call handlers the loader maps, `DrawInstanced` and `DrawIndexedInstanced`, counted in `DRAW_CALLS` and printed as `draws=N` in `D3D12-STREAM`. The three draw forms are the non-indexed `DrawInstanced`, the indexed `DrawIndexedInstanced` and an `ExecuteIndirect` draw; on this tree only the first two handlers exist, so an indirect draw contributes only if it reaches one of them, while `Dispatch` is not a draw and is counted separately as `dispatches`. The counter advances when the call reaches the handler, not when the host GPU executes it, so it counts submitted draw calls.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:12654` (`DRAW_CALLS`), `:15442-15452` and `:15806-15816` (the two handlers), `:18337-18338` (the two vtable slots), `:12817` (`D3D12-STREAM` field).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:14016` (`DRAW_CALLS`), `:17696-17710` and `:18063-18082` (the two handlers), `:20711-20712` (the two vtable slots), `:14703` (`D3D12-STREAM` field).
 
 **Example.** Run 480 records `draws=19499` (`docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5,30-34`).
 
@@ -838,7 +838,7 @@ These are the fields `docs/live-runs.md` asks a contributor to record. `MESH-BIN
 
 **Definition.** `dispatches` is the count of `Dispatch` calls recorded by the loader, printed as `dispatches=N` in `D3D12-STREAM`. The counter is incremented before the host call and before the bound-pipeline checks, so it counts dispatch calls the title submitted, including a dispatch that returns `E_NOTIMPL` because no compute pipeline is bound; it is not a count of GPU dispatch work that completed.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:7630` (`DISPATCH_CALLS`), `:8041-8080` (`list_dispatch`), `:7685`.
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:14651` (`DISPATCH_CALLS`), `:18429-18468` (`list_dispatch`), `:14703`.
 
 **Example.** Run 480 records `dispatches=1764` (`docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5,30-34`).
 
@@ -846,7 +846,7 @@ These are the fields `docs/live-runs.md` asks a contributor to record. `MESH-BIN
 
 **Definition.** `skipped_views` is the count of view creations the loader replaced with a null descriptor, printed as `skipped_views=N` in `D3D12-STREAM`. A view is skipped when the console format has no host-compatible view (for example depth format 53 as an SRV, DSV or UAV) or the console view description cannot be widened to a host description; the counter records the named skip, not a draw or a present.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:3128` (`VIEWS_SKIPPED`), increments at `:3698`, `:3764`, `:4111`, `:4193`; `:7685`.
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:5417` (`VIEWS_SKIPPED`), increments at `:8141`, `:8208`, `:8642`, `:8724`; `:14703`.
 
 **Example.** Run 124 records `skipped_views=4282` alongside `draws=217` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:1004-1006`).
 
@@ -854,7 +854,7 @@ These are the fields `docs/live-runs.md` asks a contributor to record. `MESH-BIN
 
 **Definition.** `D3D12-PSO ... object=` is the success line for a pipeline creation: graphics prints `D3D12-PSO graphics object=...` after `CreateGraphicsPipelineState` returns `S_OK`, and compute prints `D3D12-PSO compute object=...` after `CreateComputePipelineState` returns `S_OK`. `pso=` in the wall report is the number of those `object=` lines. An attempt that fails prints a `graphics failed hr=`, `graphics VS/PS ...`, `compute failed hr=`, or unreadable/refused line and adds no object; therefore `pso=absent` or `pso=0` means no pipeline was created, and a run with 0 draws and many attempts but no `object=` line has no pipeline to draw with, so the 0 draws is not evidence that the title chose not to draw.
 
-**Source.** graphics `crates/riptide-loader/src/hle/d3d12_xs.rs:2683`, `:2690`, `:2698`, `:2725-2739`; compute `:2929`, `:2938`, `:3089-3109`; `tools/run-wall.py:29` (`PSO_OBJECT_RE`), `:135-137` (count), `:225-227` (report line).
+**Source.** graphics `crates/riptide-loader/src/hle/d3d12_xs.rs:4186`, `:4210`, `:4214`, `:4561-4693`; compute `:5152-5155`, `:5160-5165`, `:5347-5408`; `tools/run-wall.py:29` (`PSO_OBJECT_RE`), `:135-137` (count), `:225-227` (report line).
 
 **Example.** Run 480 records `pso=60735` with `draws=19499` (`docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5,30-34`); runs 73-74 record 0 graphics PSOs (53 compute) and `draws=0` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:280-288`), the case where no graphics pipeline was created.
 
@@ -862,7 +862,7 @@ These are the fields `docs/live-runs.md` asks a contributor to record. `MESH-BIN
 
 **Definition.** `stage=` is a field in a `FENCE-ORACLE` line that names the host stage the oracle had just probed, not a shader stage: Device/Queue, RootSignature, PSOs, CBV, Queue or ResourcesHeaps. `completed=` is the oracle fence value (`0xffffffffffffffff` means the device is gone), and `removed=true` marks removal at that stage. The last line names the last stage that completed; the gate is off by default and only emits with `RIPTIDE_FENCE_ORACLE=1`.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:6868-6886` (`fence_oracle`), `:6827` (init), `:3087` and `:6045` (PSOs and Queue calls), `docs/live-runs.md:142-146`.
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:13236-13255` (`fence_oracle`), `:13174-13203` (init), `:5343` and `:12289` (PSOs and Queue calls), `docs/live-runs.md:142-146`.
 
 **Example.** `FENCE-ORACLE stage=CBV completed=0x1 removed=false first=false` (`docs/evidence/2026-12-03/2026-12-03-cbv-translation.md:67`).
 
@@ -870,7 +870,7 @@ These are the fields `docs/live-runs.md` asks a contributor to record. `MESH-BIN
 
 **Definition.** `hash=` on a `D3D12-PRESENT image` line is the 64-bit FNV-1a of the presented readback, taken from the swapchain back buffer after the copy. It is a content fingerprint, not a cryptographic hash; two lines with the same `hash=` are byte-identical. The all-zero 3840x2160 image hashes to `0x7f2c361deb0f2325`.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:5629-5636` (`fnv1a`), `:5947-5966` (read presented and plane, then log `hash=` and `plane_hash=`).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:11161-11169` (`fnv1a`), `:11757-11758,12045-12050` (read presented and plane, then log `hash=` and `plane_hash=`).
 
 **Example.** Run 480 records `hash=0x7f2c361deb0f2325` with `nonzero=0` (`docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:25-26`).
 
@@ -878,7 +878,7 @@ These are the fields `docs/live-runs.md` asks a contributor to record. `MESH-BIN
 
 **Definition.** `nonzero=` is the number of bytes that are not zero in the presented readback, printed on `D3D12-PRESENT image`; it is a byte count, not a pixel count. `plane_nonzero` would be the same count for the title's plane readback, but the current tree does not emit it: the plane is read for `equal` and `plane_hash` only. A recorded `nonzero=0` says the presented copy is all-zero bytes; it does not by itself say no draw ran, and a plane non-zero count must not be inferred from it.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:5948-5949` (plane pixels and presented nonzero), `:5963` (the emitted fields); the same line has no `plane_nonzero` field.
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:11758,11964` (plane pixels and presented nonzero), `:12045-12050` (the emitted fields); the same line has no `plane_nonzero` field.
 
 **Example.** Run 480 records `nonzero=0` for 1,837 presents (`docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5,25-26`); run 139 records the same `nonzero=0` with `plane_hash=0x7f2c361deb0f2325` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:1413-1415`).
 
@@ -886,7 +886,7 @@ These are the fields `docs/live-runs.md` asks a contributor to record. `MESH-BIN
 
 **Definition.** `equal=` is a boolean on `D3D12-PRESENT image`: `true` when the presented readback bytes equal the title's plane readback bytes, so the present copy reproduced the plane (or both are the same clear). It is not a check against a reference frame and does not mean the image is correct; in the black runs `equal=true` with `nonzero=0` only says both images are the same black bytes.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:5948-5950` (plane and presented readbacks compared), `:5963` (log).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:11758,12033` (plane and presented readbacks compared), `:12045-12050` (log).
 
 **Example.** Run 139 records `equal=true` for 73 of 73 presents, all with `nonzero=0` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:1413-1415`); Run 480 records 1,837 presents with `nonzero=0` (`docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5,25-26`).
 
@@ -894,7 +894,7 @@ These are the fields `docs/live-runs.md` asks a contributor to record. `MESH-BIN
 
 **Definition.** `plane_hash=` is the FNV-1a of the title's plane readback, printed beside `hash=`; when `equal=true` the two hashes match. It lets a run show whether the present copy changed the plane's bytes without dumping the image.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:5948` (plane readback), `:5962-5967` (both hashes logged).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:11758` (plane readback), `:12045-12050` (both hashes logged).
 
 **Example.** Run 139 records `plane_hash=0x7f2c361deb0f2325` (`docs/evidence/2026-12-03/2026-12-03-present-target-instruments.md:1413-1415`).
 
@@ -902,7 +902,7 @@ These are the fields `docs/live-runs.md` asks a contributor to record. `MESH-BIN
 
 **Definition.** `psnr_db` is the peak signal-to-noise ratio, in decibels, between the presented readback (the image in the swapchain) and the plane readback (the title's present plane), computed as `10 * log10(255^2 / MSE)` from their mean squared error over 33,177,600 bytes (3840x2160 RGBA8). It is `inf` when the MSE is at or below `f64::EPSILON`, which means the two images are identical: `psnr_db=inf` is the good case, not a missing value. A finite value means they differ, and a lower value is more different. The [hash](#present-hash), [plane_hash](#plane_hash), [equal](#equal) and [nonzero](#nonzero--plane_nonzero) entries define the other fields on the same `D3D12-PRESENT image` line.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:5947-5967` (both readbacks, `equal`, the squared-error loop and the `psnr` selection, and the `D3D12-PRESENT image` line at `:5963`).
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:11757-11758,12033-12050` (both readbacks, `equal`, the squared-error loop and the `psnr` selection, and the `D3D12-PRESENT image` line at `:12045-12050`).
 
 **Example.** Run 157 records `nonzero=0 equal=true psnr_db=inf hash=0x7f2c361deb0f2325 plane_hash=0x7f2c361deb0f2325` (`docs/evidence/2026-12-03/2026-12-03-native-present-image-copy.md:56`); the offline frame comparison's differing pair records `psnr_db=12.041200 differing_pixels=1` (`docs/evidence/2026-12-02/2026-12-02-frame-compare.md:36`).
 
@@ -910,7 +910,7 @@ These are the fields `docs/live-runs.md` asks a contributor to record. `MESH-BIN
 
 **Definition.** `0x887A0005` is `DXGI_ERROR_DEVICE_REMOVED`, the HRESULT that says the host device is gone. The loader's probes emit `DEVICE-REMOVED first=... label=... reason=0x...` on the first observation with `RIPTIDE_DEVICE_REMOVED_PROBE=1`, `DEVICE-REMOVED-TRANSITION ... before=0x0 after=0x...` when a bracketed call turns `S_OK` into a failure, and `FENCE-ORACLE ... removed=true` when the oracle fence reads `0xffffffffffffffff`; `tools/run-wall.py` reports `removed=` as the number of transition lines, or observations if no transition. The `reason=` is the device's removed reason and can differ from the HRESULT that surfaced it: run 193 records `removal 0x887A0005, reason 0x887A0001` (`DXGI_ERROR_INVALID_CALL`). Record `absent` only when a probe or the oracle was on.
 
-**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:6550-6560` (the reason names), `:6719-6723` (transition line), `:6745-6748` (observation line), `:6885` (oracle `removed=`); `tools/run-wall.py:30-31` and `:139-142` (`removed` count); `docs/live-runs.md:148-151`.
+**Source.** `crates/riptide-loader/src/hle/d3d12_xs.rs:12918-12929` (the reason names), `:13073-13096` (transition line), `:13101-13117` (observation line), `:13250-13254` (oracle `removed=`); `tools/run-wall.py:30-31` and `:139-142` (`removed` count); `docs/live-runs.md:148-151`.
 
 **Example.** Run 193 records `presents=67 removed=1` and `removal 0x887A0005, reason 0x887A0001` (`docs/evidence/2026-12-03/2026-12-03-native-format-86-zero-clear-and-dispatch.md:24-27`); Run 480 records `removed=0` over 1,837 presents (`docs/evidence/2026-12-05/2026-12-05-steady-state-counters.md:5`).
 
