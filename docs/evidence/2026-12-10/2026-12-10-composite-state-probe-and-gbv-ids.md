@@ -84,3 +84,57 @@ The draw is `rect_expand`ed to six vertices before the host call
 -- -D warnings` clean; 793 loader lib tests pass; release `examples/run` and
 `riptide-cmd` build. Red-green: `the_composite_switches_are_off_unless_they_are_one`
 fails with `composite_fixed_vs_enabled` forced false, then passes.
+
+## Runs at `de0fb6cc` (pack-new-13, STOP_AT_FRAME=100)
+
+**screen-n, `RIPTIDE_COMPOSITE_STATE=1`**: the one-shot state is complete and
+matches:
+
+```text
+COMPOSITE-STATE frame=3 draw=vertices:3 instances:1 first:0 expanded:6 stride:24
+viewport=[0.0, 0.0, 3840.0, 2160.0, 0.0, 1.0] scissor=[0, 0, 3840, 2160]
+topology=console:17 host:4 pso_rtv:28 num_rt:1 dsv:0 sample:1q0 blend:true write_mask:15
+src:2 dst:6 op:1 a2c:false depth:false depth_func:8 stencil:false cull:1 fill:3
+front_ccw:true depth_clip:true primitive:3 rtv_view_fmt:28 rtv_desc:dim=3 fmt=28 3840x2160
+roots=[Some(Table { offset: 11919008 })] b0=[00,00,00,00,00,00,00,00,b5dea0,00,00,00]
+COMPOSITE-STATE CBV cell=2 src=record bytes_src=upload base=0x1fd7b000 bytes=512
+  m0=[1.0, 0.0, 0.0, 0.0]
+  m352=[0.00052083336,0,0,0, 0,-0.0009259259,0,0, 0,0,-1,0, -1,1,0,1]
+COMPOSITE-STATE SRV cell=0 ... base=0x1fd7a000 ... unreadable
+```
+
+`m0` and `m352` are read from the UPLOAD heap's persistent mapping at the CBV's
+GPU address (`0x1fd7b000`), i.e. the bytes the VS reads, and are correct. The
+plane stays black (`PLANE-AFTER nonzero=0`).
+
+**screen-o, `RIPTIDE_COMPOSITE_FIXED_VS=1`**: `COMPOSITE-FIXED-VS pso=... first_frame=3`;
+`D3D12-PLANE-AFTER frame=100 nonzero=16588800 red=8294400 first=[255, 0, 0, 255]`
+— the full 3840x2160 plane, every pixel red. Fixed-function state is good.
+
+**screen-q, `RIPTIDE_COMPOSITE_RED=1` (the title's own VS + red PS)**:
+`COMPOSITE-RED pso=...`; `PLANE-AFTER ... red=8294400 first=[255,0,0,255]` — also
+the full plane. The title's VS is *not* the cause; the earlier "a solid-red PS
+writes nothing" is not reproducible at `de0fb6cc`.
+
+**screen-p, `RIPTIDE_COMPOSITE_RED=1 RIPTIDE_RECT_SCREEN_SPACE=1`**: the rect
+vertices are pixels (`IA-REALITY ... (0,0),(0,2160),(3840,2160)`); the inverse
+viewport collapses them to `(-1,1)..(1,1)` before the VS, and the VS applies
+`m352` again: `red=1`, one pixel. The VS already applies the screen-to-clip
+matrix; the rect expansion must not.
+
+**screen-r, `RIPTIDE_READBACK_OFFSCREEN=1` (the normal PS)**: the composite
+samples cell 1 (title `0xd5cd70000`, 3840x2160 format 28) and that resource reads
+back **all zero** at every present (`nonzero=0`, `first_rgba=None`,
+`covered=[0,0,0,0]`, `uncovered=[0,0,0,0]`); the offscreen producer draws twice
+per frame with no clear (`OFFSCREEN-PRODUCER frame=100 title=0xd5cd70000
+rtv_draws=2 clears=0`). The plane is black because the scene texture it samples
+is black, not because the composite is dropped.
+
+## Cause and next target
+
+The composite draw is correct: six-vertex expansion (`d3d12_xs.rs:26086-26111`),
+full state (`maybe_composite_state`, `d3d12_xs.rs:24733`), `m0`/`m352` correct,
+the fixed VS and the title's VS both write the full plane with the red PS. The
+black plane comes from the sampled offscreen: `d3d12_xs.rs:19293` reads it all
+zero, and the two `OFFSCREEN-PRODUCER` draws write nothing. The next slice is
+the offscreen producer pass. No behavioural fix is in this commit.
