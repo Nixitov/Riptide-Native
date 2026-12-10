@@ -312,6 +312,55 @@ pub(crate) fn untrack(start: usize, end: usize) {
     }
 }
 
+/// `RIPTIDE_GPU_ONLY_DRYRUN=0` turns the guarded dry run off (the default is
+/// on): promotion only removes access, never the data, so a wrong promotion
+/// costs a fault and a counter, not a corrupted frame.
+pub(crate) fn dryrun() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RIPTIDE_GPU_ONLY_DRYRUN").is_none_or(|v| v != "0"))
+}
+
+pub(crate) static TOUCH_READ: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TOUCH_WRITE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TOUCH_READ_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TOUCH_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Remove access to the committed parts of `[start, end)` without discarding.
+fn guard_subranges(start: usize, end: usize) {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    let mut cursor = start & !0xfff;
+    let end = (end + 0xfff) & !0xfff;
+    while cursor < end {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            VirtualQuery(
+                cursor as *const _,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 {
+            break;
+        }
+        let base = mbi.BaseAddress as usize;
+        let region_end = base.saturating_add(mbi.RegionSize);
+        let sub_start = cursor.max(base) & !0xfff;
+        let sub_end = end.min(region_end) & !0xfff;
+        cursor = region_end;
+        if mbi.State == 0x1000 && sub_start < sub_end {
+            let mut old = 0u32;
+            unsafe {
+                VirtualProtect(
+                    sub_start as *const _,
+                    sub_end - sub_start,
+                    PAGE_NOACCESS,
+                    &mut old,
+                )
+            };
+        }
+    }
+}
+
 /// Mark the range holding `address` as GPU-written, so a later CPU fault is
 /// rebuilt from the readback rather than handed back empty.
 pub(crate) fn mark_gpu_written(address: usize) {
@@ -330,8 +379,11 @@ pub(crate) fn mark_gpu_written(address: usize) {
         }
     };
     if let Some((start, end)) = range {
-        // The GPU is the producer now: release the CPU copy.
-        discard_subranges(start, end);
+        if dryrun() {
+            guard_subranges(start, end);
+        } else {
+            discard_subranges(start, end);
+        }
         REDISCARDS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -378,12 +430,43 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     };
     let started = std::time::Instant::now();
     let len = end - start;
+    let rw = unsafe { (*record).ExceptionInformation[0] };
+    let rip = unsafe {
+        (*info)
+            .ContextRecord
+            .as_ref()
+            .map_or(0, |context| context.Rip as usize)
+    };
     let written = table()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .ranges
         .get(&start)
         .is_some_and(|t| t.written);
+    if written && dryrun() {
+        // Dry run: no data was removed, so give the page back and record who
+        // wanted it. A read here is what would need a readback provider.
+        let mut old = 0u32;
+        unsafe { VirtualProtect(start as *const _, len, protect, &mut old) };
+        untrack(start, end);
+        if rw == 1 {
+            TOUCH_WRITE.fetch_add(1, Ordering::Relaxed);
+            TOUCH_WRITE_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        } else {
+            TOUCH_READ.fetch_add(1, Ordering::Relaxed);
+            TOUCH_READ_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        }
+        let (module, offset) = module_of(rip);
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 {
+            eprintln!(
+                "GPU-ONLY dryrun-touch n={n} rw={} rip={rip:#x} {module}+{offset:#x} va={start:#x} bytes={len}",
+                if rw == 1 { "write" } else { "read" }
+            );
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if !written {
         // The CPU (or our own upload) is the producer: this is the title's
         // first touch, so hand the pages back instead of reading the GPU.
