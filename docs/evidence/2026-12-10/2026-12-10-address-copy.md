@@ -475,3 +475,24 @@ No B with RETIRE_NULL_VIEWS: its revive path crashes inside WARP's
 CreateRenderTargetView12, and the workload would be unrepresentative anyway.
 A pack rebuilt for this build is required before WARP can measure the release.
 
+
+### WARP coverage is a capture problem, not a caps problem
+
+The lookup key has no device caps: 	ranslated() keys on stage, container, the
+node-mask default and 
+ative_pack_flags (native_pack.rs:230-283); the
+fingerprint is checked only when the pack loads (native_pack.rs:162). After
+6297518 accepted the pack on WARP: 0 has no translation, 86,874 is not in
+the translation pack — absent entries, not caps.
+
+A WARP control 600 with RIPTIDE_SHADER_DUMP captured 11,314 containers
+(187.6 MB) under C:\\Users\\Nix\\AppData\\Local\\Temp\\opencode\\warp-dump-1. The
+pack build is deferred: --merge-manifest rows need <container> <node_mask>
+<flags>, and the dump line records only the container and a mask-0/flags-0 key.
+Building with guessed flags would key entries the runtime never asks for. Next:
+emit the mask/flags actually requested at the prepare site in the dump line,
+redump, then 
+ative_pack --merge-manifest into pack-warp-1.hsh and rerun the
+control (target: misses near the real-GPU count). No real-GPU run while the user
+is away; WARP only.
+
