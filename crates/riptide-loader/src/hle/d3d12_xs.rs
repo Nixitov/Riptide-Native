@@ -35155,6 +35155,85 @@ fn supersede_loader_resources(address: u64, keep: *mut ResourceObject) {
     }
 }
 
+/// Hosts already released down this path. A second release is a refcount
+/// underflow, which D3D12 reports as `DXGI_ERROR_INVALID_CALL`.
+static RELEASED_HOSTS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+
+fn released_hosts() -> &'static Mutex<HashSet<usize>> {
+    RELEASED_HOSTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn released_hosts_contains(host: usize) -> bool {
+    host != 0
+        && released_hosts()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&host)
+}
+
+fn mark_released_host(host: usize) {
+    if host == 0 {
+        return;
+    }
+    let mut set = released_hosts()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if set.len() >= 1 << 16 {
+        set.clear();
+    }
+    set.insert(host);
+}
+
+/// Whether `host` is a depth twin's depth or stencil resource: the wrapper owns
+/// it (`resource_release` frees it), so retirement must not.
+fn host_is_a_twin(host: usize) -> bool {
+    if host == 0 {
+        return false;
+    }
+    depth_twin_resources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .any(|twin| twin.depth == host || twin.stencil == host)
+}
+
+fn retire_release_probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RIPTIDE_RELEASE_PROBE").is_some_and(|value| value == "1"))
+}
+
+/// Read the host refcount without changing it (AddRef, then the matching
+/// Release). Only called for a host we are about to release.
+unsafe fn host_refcount(object: *mut c_void) -> u32 {
+    let addref = unsafe { host_method::<HostAddRef>(object, pc::object::ADD_REF) };
+    let release = unsafe { host_method::<HostRelease>(object, pc::object::RELEASE) };
+    // SAFETY: a live host interface; AddRef/Release are slots 1 and 2.
+    let count = unsafe { addref(object) };
+    // SAFETY: undoes the AddRef above.
+    unsafe { release(object) };
+    count
+}
+
+/// The host a release item names must be one we own and have not released yet.
+fn retirement_release_refusal(
+    host: usize,
+    shared: bool,
+    twin: bool,
+    already: bool,
+) -> Option<&'static str> {
+    if host == 0 {
+        Some("null")
+    } else if already {
+        Some("already-released")
+    } else if twin {
+        Some("twin")
+    } else if shared {
+        Some("shared")
+    } else {
+        None
+    }
+}
+
 /// Release what has been superseded for two submit boundaries. Called at a
 /// submit start, so the submit that could still name it has had its fence wait.
 fn release_superseded_resources() {
@@ -35179,6 +35258,34 @@ fn release_superseded_resources() {
                 // freed the host.
                 continue;
             }
+        }
+        // Never hand Release a host that is not ours to destroy: a deferred
+        // placeholder (host 0 / GPU 0 by design), a buffer host another wrapper
+        // borrows, a depth twin the wrapper owns, or one already released.
+        let shared = host_is_shared(item.host);
+        let twin = host_is_a_twin(item.host);
+        let already = released_hosts_contains(item.host);
+        if let Some(reason) = retirement_release_refusal(item.host, shared, twin, already) {
+            eprintln!(
+                "D3D12-RESOURCE release-refused reason={reason} host={:#x} va={:#x} bytes={} shared={shared} twin={twin} already={already}",
+                item.host, item.address, item.bytes
+            );
+            // Only a borrowed host can become ours again; the rest are dropped.
+            if reason == "shared" {
+                postponed.push(item);
+            }
+            continue;
+        }
+        if retire_release_probe() {
+            // SAFETY: the host is a live ID3D12Resource about to be released;
+            // AddRef then Release leaves the count unchanged.
+            let refs = unsafe { host_refcount(item.host as *mut c_void) };
+            eprintln!(
+                "D3D12-RESOURCE release-probe host={:#x} refs={refs} va={:#x} bytes={} kind={}",
+                item.host, item.address, item.bytes, item.kind
+            );
+        }
+        if item.pointer != 0 {
             // A CPU view (RTV/DSV) is a descriptor cell the driver reads
             // directly; move it onto the newest backing at the same console
             // address before the old host goes. Shader-visible cells are moved
@@ -35220,6 +35327,7 @@ fn release_superseded_resources() {
         // SAFETY: the host resource of an unregistered loader-owned wrapper;
         // both submit boundaries that could name it have passed.
         unsafe { host_release(item.host as *mut c_void) };
+        mark_released_host(item.host);
         crate::hle::cpu_profile::note_host_resource_released(item.bytes);
         let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 16 || n.is_multiple_of(1024) {
@@ -35693,7 +35801,24 @@ fn retire_title_backing(resource: *mut ResourceObject) -> bool {
             (*resource).gpu_address,
         )
     };
-    if loader_owned || page_key != 0 || host.is_null() {
+    if loader_owned || page_key != 0 {
+        return false;
+    }
+    // A deferred placement has no host by design: retire it by dropping the
+    // deferred record only, with no host release and no fence.
+    if resource_deferred(resource) {
+        retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take_deferred(resource as usize);
+        static DROPPED: AtomicU64 = AtomicU64::new(0);
+        let n = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 {
+            eprintln!("D3D12-RESOURCE deferred-retired n={n} va={address:#x}");
+        }
+        return false;
+    }
+    if host.is_null() {
         return false;
     }
     // A borrowed buffer still names this host; it must stay alive.
@@ -36320,6 +36445,71 @@ mod address_copy_tests {
         unregister_resource(newest);
         // SAFETY: the Box came from `Box::into_raw` in `wrapper`.
         unsafe { drop(Box::from_raw(newest)) };
+    }
+
+    #[test]
+    fn a_deferred_placement_retires_by_dropping_its_record_only() {
+        // A deferred placement has host null / GPU 0 by design (0fb2af5b):
+        // retiring it must not release anything, only drop the record.
+        let wrapper = Box::new(ResourceObject {
+            vtable: std::ptr::null(),
+            bits: 0,
+            refs: std::sync::atomic::AtomicU32::new(1),
+            desc: ResourceDesc::default(),
+            host: std::ptr::null_mut(),
+            device: std::ptr::null_mut(),
+            title_address: 0x000b_9000_2000,
+            gpu_address: 0,
+            host_bytes: 0x10_0000,
+            loader_owned: false,
+            page_key: 0,
+        });
+        let pointer = Box::into_raw(wrapper);
+        retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .defer(
+                pointer as usize,
+                DeferredBacking {
+                    address: 0x000b_9000_2000,
+                    desc: ResourceDesc::default(),
+                    layout: 0,
+                    clear: None,
+                    bytes: 0x10_0000,
+                    class: "test",
+                },
+            );
+        assert!(!retire_title_backing(pointer));
+        assert!(
+            !resource_deferred(pointer),
+            "the deferred record is dropped, not turned into a retired backing"
+        );
+        // SAFETY: the Box came from `Box::into_raw` above.
+        unsafe { drop(Box::from_raw(pointer)) };
+    }
+
+    #[test]
+    fn a_borrowed_or_twin_host_is_never_released_by_retirement() {
+        assert_eq!(
+            retirement_release_refusal(0x1000, true, false, false),
+            Some("shared")
+        );
+        assert_eq!(
+            retirement_release_refusal(0x1000, false, true, false),
+            Some("twin")
+        );
+        assert_eq!(
+            retirement_release_refusal(0x1000, false, false, true),
+            Some("already-released")
+        );
+        assert_eq!(
+            retirement_release_refusal(0, false, false, false),
+            Some("null")
+        );
+        assert_eq!(
+            retirement_release_refusal(0x1000, false, false, false),
+            None
+        );
     }
 }
 
