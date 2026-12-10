@@ -23,7 +23,9 @@ thread_local! {
 
 /// A read guard that records the read depth for the current thread.
 pub(crate) struct ReadGuard<'a> {
-    _guard: RwLockReadGuard<'a, ()>,
+    /// `None` for a nested read: the outer guard on this thread (read or
+    /// write) already excludes every writer.
+    _guard: Option<RwLockReadGuard<'a, ()>>,
     _order: Option<crate::hle::lock_order::Held>,
 }
 
@@ -64,11 +66,21 @@ pub(crate) fn held_write() -> bool {
 
 impl TitleMap {
     pub(crate) fn read(&self) -> ReadGuard<'_> {
+        // A nested read must not touch the lock: std's RwLock parks a new
+        // reader behind a waiting writer, and the writer waits for this
+        // thread's outer guard, so the thread would wait on itself.
+        if held_read() || held_write() {
+            HELD_READS.with(|depth| depth.set(depth.get().saturating_add(1)));
+            return ReadGuard {
+                _guard: None,
+                _order: None,
+            };
+        }
         let order = crate::hle::lock_order::enter(crate::hle::lock_order::TITLE_MAP);
         let guard = self.lock.read().unwrap_or_else(|error| error.into_inner());
         HELD_READS.with(|depth| depth.set(depth.get().saturating_add(1)));
         ReadGuard {
-            _guard: guard,
+            _guard: Some(guard),
             _order: order,
         }
     }
@@ -125,5 +137,41 @@ mod tests {
         assert!(!map.try_write());
         drop(first);
         assert!(map.try_write());
+    }
+
+    #[test]
+    fn a_nested_read_does_not_queue_behind_a_waiting_writer() {
+        // screen-budget-2048's dump: mirror_table_range_typed held a read guard,
+        // xmem_map_physical_pages_scatter waited for the write guard, and
+        // constant_upload on the first thread asked for a second read. The std
+        // RwLock parks a new reader behind a waiting writer, so both threads
+        // waited until the title's watchdog ended the process.
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let map: &'static TitleMap = Box::leak(Box::default());
+        let (outer_held, outer_ready) = mpsc::channel();
+        let (go_nested, nested_go) = mpsc::channel::<()>();
+        let (nested_done, nested_finished) = mpsc::channel();
+        // The reader thread: an outer read, then (once a writer queues) a
+        // nested read on the same thread.
+        std::thread::spawn(move || {
+            let _outer = map.read();
+            outer_held.send(()).ok();
+            nested_go.recv().ok();
+            let _inner = map.read();
+            nested_done.send(()).ok();
+        });
+        outer_ready.recv().unwrap();
+        let writer = std::thread::spawn(move || {
+            let _write = map.write();
+        });
+        // Let the writer reach the lock and queue behind the outer read.
+        std::thread::sleep(Duration::from_millis(100));
+        go_nested.send(()).unwrap();
+        assert!(
+            nested_finished.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "a nested read waited behind the queued writer"
+        );
+        writer.join().unwrap();
     }
 }
