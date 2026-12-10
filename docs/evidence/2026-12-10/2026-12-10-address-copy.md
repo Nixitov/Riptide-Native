@@ -271,3 +271,19 @@ insert (write at region+0x2f8, header begin=end=0). Next: symbolize the failing
 run's fault RIP (frame 0) and log the title's first calls before the hooks are
 installed; a patch now would be a guess. No WARP pair, and no ADDRESS_COPY or
 retirement run on the real GPU.
+
+### The environment-size theory is dead
+
+`a34e6b83`: the WARP request now travels as `<cache>\warp.flag` (the runner
+reads it before boot and forces the adapter); `run-bounded -Warp` adds and
+removes no environment variable. `run-env.txt` records `warp=True (flag file)`.
+
+`warp-flag` run: `ENV-FINGERPRINT vars=108 hash=085c8b9eaabe0ee6` — identical to
+the passing default run — yet WARP still crashes in the same place
+(`INSERT-FAULT`, no `D3D12-DEVICE`, no frame, debug dump written at +0x1efc57).
+So the crash is caused by the WARP request/code path, not by the environment
+block size: the extra variable earlier merely correlated because the WARP code
+never ran when the request was absent. Next: step-log `warp_adapter()` (after
+Factory4 QI, after EnumWarpAdapter, after GetDesc, before/after
+D3D12CreateDevice) to find the call that corrupts; the WARP pair stays blocked
+until then.
