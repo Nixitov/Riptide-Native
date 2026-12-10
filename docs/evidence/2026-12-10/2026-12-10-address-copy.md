@@ -52,3 +52,43 @@ backing at placement time in this code triggers the title's resource-erase path
 before frame 60. The switch stays default off. Next step: defer the actual
 retire/erase to after the placement's own submit (LARP `host::retire` per-list
 `HeldResource`), rather than clearing cells synchronously at creation.
+
+## 2026-12-10 (later): what the faults actually were, and the fix
+
+Runs at `7156ac15` (side-table state, no `bits` writes).
+
+- `screen-addr-a3` (both flags off, control): 600 → 6.10/6.70 GB,
+  1020 → 6.64/7.31, 1380 → 7.76/8.47; `VRAM-GUARD` at 1490.
+- `screen-addr-b2` (both on): fault before frame 60 at title `+0x2474400`
+  (`mov eax,[rdi+r9]`), the title's own lazy table resolve. Dump: `r9` = table
+  base, `rdx` = index word `0xd9ee0410`, table read at base + index*8. The
+  earlier `screen-addr-b` dump is the same instruction with a different index
+  (`0xda050410`): the index is not our `bits` residue, and the site is reached
+  with a table base our change left behind.
+- `screen-addr-iso` (address copy only, lazy off, 500 s): fault at 6 s in
+  **our** `list_targets` → `D3D12Core!OMSetRenderTargets` → `nvwgf2umx`
+  `mov rdx,[rax]` with `rax=0`: a bound render-target cell named nothing.
+  `note_shadow_cell` records every view cell in `NamedCells`, and
+  `retire_title_backing` nulled that cell (`null_cell_words`) and dropped the
+  view in the placement path; the title still binds it.
+
+Fix, `b58f3335`: retirement only marks the wrapper for redirection. The
+destructive part (drop views, null cells, clear `host`, release) runs at the
+submit boundary, and only when no recorded cell still holds the host's
+descriptor (`still_named_in`); otherwise the item waits at the next boundary.
+Unit test: a cell the title has not rewritten keeps the host, a rewritten one
+frees it. Gates: 838 tests debug+release, clippy, fmt.
+
+- `screen-addr-b3` (both on, `b58f3335`, 2400 s): **no fault**, frame 921.
+  600 → 5.95/6.53 GB, 840 → 7.01/7.65; `retired=589`,
+  `retired_bytes=1.28 GB`, `reused=0`, `newest_redirects=0`,
+  `revived_in_list=418`. But 404 480 `retire-deferred` retries (589 items ×
+  ~686 boundaries) and a 678 ms frame spike: the title's persistent views
+  keep naming the retired copy, so the bytes are held, not saved.
+
+**Conclusion.** Retiring a copy that a persistent descriptor names cannot free
+anything, and re-creating it breaks descriptor stability. The oracle's rule is
+the opposite: the copy belongs to the console range, and a re-placement finds
+the same host resource (`shadow.rs:3421-3434`, `lookup:4495`; note §2). Next
+slice is takeover at the same VA (`reusable_existing`, note §5.4/A), not
+retirement. Address copy stays default off.
