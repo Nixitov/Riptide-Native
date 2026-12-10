@@ -454,3 +454,24 @@ no regression.
 The next B run did not reach the release: NATIVE-PACK STALE FINGERPRINT`n(pack-new-16.hsh, sidecar mismatch), every SHADER-PREPARE failed and the run
 timed out at load. The nulling switch stays off.
 
+
+### WARP measurements are unrepresentative (correction)
+
+Every WARP run before warpR read the pack as stale: all of them reported
+NATIVE-PACK STALE FINGERPRINT (device caps: wave lanes 0, 802,815-cell
+shader-visible heap) and 50k-84k (later 168k) 
+ot in the pack lines, so almost
+no draws ran. Their 1500 passes, live/VRAM numbers and release counts do not
+represent the real workload and must not be used as measurements.
+
+6297518 accepts the pack on WARP-requested runs when only the caps tail
+differs (NATIVE-PACK accepted-for-warp, red test; real adapters still
+reject), and logs the heap clamp (802,816 vs the pack's 999,999). With the pack
+accepted the WARP control and B at 1500 still show 168,370 
+ot in the pack`nlines: the pack does not contain this title build's containers, so coverage is
+still not the real workload. Control live 6.63 / VRAM 8.85 GB at 1380; B
+(ADDRESS_COPY+LAZY) 6.23 / 8.45, 6 released, 0 violations, 19 incompatible.
+No B with RETIRE_NULL_VIEWS: its revive path crashes inside WARP's
+CreateRenderTargetView12, and the workload would be unrepresentative anyway.
+A pack rebuilt for this build is required before WARP can measure the release.
+
