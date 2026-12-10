@@ -1013,7 +1013,10 @@ mod tests {
         let (base, first) = page();
         assert!(watch(first as u64, PAGE));
         // SAFETY: our own committed page; the guard is handled by the watch.
-        let value = unsafe { first.read_volatile() };
+        // black_box keeps the read a separate instruction: in a release build
+        // LLVM folds a volatile load, add and store into one x86
+        // read-modify-write, which faults once, as a write, and no read is seen.
+        let value = std::hint::black_box(unsafe { first.read_volatile() });
         // SAFETY: the write turns the page read-only first and is handled too.
         unsafe { first.write_volatile(value.wrapping_add(1)) };
         // The second write must not be counted twice.
