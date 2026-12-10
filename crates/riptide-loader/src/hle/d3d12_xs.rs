@@ -8239,9 +8239,11 @@ fn retired_words() -> &'static Mutex<HashMap<[u32; 8], RetiredWords>> {
 }
 
 /// Remember every recorded host descriptor that names `host`, so a later mirror
-/// of those bytes can move them to the newest backing at the console range.
+/// of those bytes can move them to the newest backing at the console range. Runs
+/// at retirement, not release: a table recorded after this point must already
+/// treat the bytes as retired, or the next submit still binds them.
 fn note_retired_words(host: usize, gpu: u64, address: u64, bytes: u64) {
-    if host == 0 || gpu == 0 || address == 0 {
+    if host == 0 || address == 0 {
         return;
     }
     let words: Vec<[u32; 8]> = desc_named_cells()
@@ -8255,21 +8257,30 @@ fn note_retired_words(host: usize, gpu: u64, address: u64, bytes: u64) {
     if words.is_empty() {
         return;
     }
-    let entry = RetiredWords {
-        gpu,
-        address,
-        bytes: bytes.max(1),
-    };
-    {
+    if gpu != 0 {
+        let entry = RetiredWords {
+            gpu,
+            address,
+            bytes: bytes.max(1),
+        };
         let mut map = retired_words()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if map.len() + words.len() > RETIRED_WORDS_CAP {
             map.clear();
         }
-        for words in words {
+        for &words in &words {
             map.insert(words, entry);
         }
+    }
+    // The bytes name the old host from now on; a mirror must move or null them
+    // even before the host is freed.
+    retire_host_words(&words);
+    {
+        let mut translations = desc_translations()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        forget_retired_translations(&mut translations, &words);
     }
     // The title bytes are unchanged, so the mirror cache would skip the table
     // and keep serving the old bytes: force one re-mirror.
