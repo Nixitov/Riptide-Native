@@ -35386,7 +35386,7 @@ fn retire_overlapped_on_placement(
     if end <= start {
         return;
     }
-    let victims: Vec<*mut ResourceObject> = {
+    let candidates: Vec<*mut ResourceObject> = {
         let registry = resource_registry()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -35404,14 +35404,23 @@ fn retire_overlapped_on_placement(
                     || object.host.is_null()
                     || object.page_key != 0
                     || object.loader_owned
-                    || resource_retired(pointer)
-                    || resource_deferred(pointer)
                 {
                     return None;
                 }
                 let old_bytes = resource_range_bytes(object);
                 let old_end = object.title_address.saturating_add(old_bytes);
                 (object.title_address < end && start < old_end).then_some(pointer)
+            })
+            .collect()
+    };
+    let victims: Vec<*mut ResourceObject> = {
+        let state = retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        candidates
+            .into_iter()
+            .filter(|&pointer| {
+                !state.is_retired(pointer as usize) && !state.is_deferred(pointer as usize)
             })
             .collect()
     };
@@ -35428,31 +35437,37 @@ fn retire_overlapped_on_placement(
 /// The newest live buffer backing that fully covers `[start, end)` and can be
 /// borrowed at a byte offset, with that offset.
 fn buffer_cover_for(start: u64, end: u64) -> Option<(*mut ResourceObject, u64)> {
-    let registry = resource_registry()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    for &entry in registry.iter().rev() {
-        let pointer = entry as *mut ResourceObject;
-        if pointer.is_null() {
+    let candidates: Vec<(*mut ResourceObject, u64, u64, usize)> = {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry
+            .iter()
+            .filter_map(|&entry| {
+                let pointer = entry as *mut ResourceObject;
+                if pointer.is_null() {
+                    return None;
+                }
+                // SAFETY: the registry holds live resource objects.
+                let object = unsafe { &*pointer };
+                if object.title_address == 0
+                    || object.host.is_null()
+                    || object.page_key != 0
+                    || object.desc.dimension != 1
+                {
+                    return None;
+                }
+                let bytes = resource_range_bytes(object).max(object.desc.width);
+                Some((pointer, object.title_address, bytes, object.host as usize))
+            })
+            .collect()
+    };
+    for (pointer, old_start, old_bytes, host) in candidates.into_iter().rev() {
+        if resource_retired(pointer) || resource_deferred(pointer) || host_is_shared(host) {
             continue;
         }
-        // SAFETY: the registry holds live resource objects.
-        let object = unsafe { &*pointer };
-        if object.title_address == 0
-            || object.host.is_null()
-            || object.page_key != 0
-            || object.desc.dimension != 1
-            || resource_retired(pointer)
-            || resource_deferred(pointer)
-            || host_is_shared(object.host as usize)
-        {
-            continue;
-        }
-        let old_bytes = resource_range_bytes(object).max(object.desc.width);
-        let old_end = object.title_address.saturating_add(old_bytes);
-        if let Some(offset) =
-            buffer_cover_offset(start, end, object.title_address, old_end, old_bytes)
-        {
+        let old_end = old_start.saturating_add(old_bytes);
+        if let Some(offset) = buffer_cover_offset(start, end, old_start, old_end, old_bytes) {
             return Some((pointer, offset));
         }
     }
@@ -36530,28 +36545,39 @@ fn existing_placement(
     if address == 0 {
         return None;
     }
-    let registry = resource_registry()
+    let candidates: Vec<(*mut ResourceObject, bool)> = {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry
+            .iter()
+            .rev()
+            .filter_map(|&entry| {
+                let pointer = entry as *mut ResourceObject;
+                if pointer.is_null() {
+                    return None;
+                }
+                // SAFETY: the registry only holds live resource objects.
+                let (placed, owner, have, host) = unsafe {
+                    (
+                        (*pointer).title_address,
+                        (*pointer).device,
+                        (*pointer).desc,
+                        (*pointer).host,
+                    )
+                };
+                (std::ptr::eq(owner, device) && reusable_existing(placed, address, want, &have))
+                    .then_some((pointer, !host.is_null()))
+            })
+            .collect()
+    };
+    let state = retirement()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    for &entry in registry.iter().rev() {
-        let pointer = entry as *mut ResourceObject;
-        if pointer.is_null() {
-            continue;
-        }
-        // SAFETY: the registry only holds live resource objects.
-        let (placed, owner, have, host) = unsafe {
-            (
-                (*pointer).title_address,
-                (*pointer).device,
-                (*pointer).desc,
-                (*pointer).host,
-            )
-        };
+    for (pointer, has_host) in candidates {
         // A retired wrapper has no backing: a new placement must not reuse it.
         // A deferred one has none yet but is a valid placement to share.
-        let usable = !host.is_null() || resource_deferred(pointer);
-        if usable && std::ptr::eq(owner, device) && reusable_existing(placed, address, want, &have)
-        {
+        if has_host || state.is_deferred(pointer as usize) {
             return Some(pointer);
         }
     }
@@ -36968,27 +36994,38 @@ fn resource_for_placed_view(
 /// newest placement now.
 fn newest_covering(address: u64, size: u64) -> Option<*mut ResourceObject> {
     let size = size.max(1);
-    let registry = resource_registry()
+    let candidates: Vec<(*mut ResourceObject, u64, u64)> = {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry
+            .iter()
+            .filter_map(|&entry| {
+                let pointer = entry as *mut ResourceObject;
+                if pointer.is_null() {
+                    return None;
+                }
+                // SAFETY: the registry only holds live resource objects.
+                let object = unsafe { &*pointer };
+                if object.title_address == 0 || object.host.is_null() {
+                    return None;
+                }
+                Some((
+                    pointer,
+                    object.title_address,
+                    resource_range_bytes(object).max(1),
+                ))
+            })
+            .collect()
+    };
+    let state = retirement()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    for &entry in registry.iter().rev() {
-        let pointer = entry as *mut ResourceObject;
-        if pointer.is_null() {
+    for &(pointer, start, len) in candidates.iter().rev() {
+        if state.is_retired(pointer as usize) || state.is_deferred(pointer as usize) {
             continue;
         }
-        // SAFETY: the registry only holds live resource objects.
-        let object = unsafe { &*pointer };
-        if object.title_address == 0
-            || object.host.is_null()
-            || resource_retired(pointer)
-            || resource_deferred(pointer)
-        {
-            continue;
-        }
-        let len = resource_range_bytes(object).max(1);
-        if address >= object.title_address
-            && address.saturating_add(size) <= object.title_address.saturating_add(len)
-        {
+        if address >= start && address.saturating_add(size) <= start.saturating_add(len) {
             return Some(pointer);
         }
     }
@@ -36998,27 +37035,38 @@ fn newest_covering(address: u64, size: u64) -> Option<*mut ResourceObject> {
 /// The newest live resource whose **GPU** range covers `[address, address+size)`.
 fn newest_covering_gpu(address: u64, size: u64) -> Option<*mut ResourceObject> {
     let size = size.max(1);
-    let registry = resource_registry()
+    let candidates: Vec<(*mut ResourceObject, u64, u64)> = {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry
+            .iter()
+            .filter_map(|&entry| {
+                let pointer = entry as *mut ResourceObject;
+                if pointer.is_null() {
+                    return None;
+                }
+                // SAFETY: the registry only holds live resource objects.
+                let object = unsafe { &*pointer };
+                if object.gpu_address == 0 || object.host.is_null() {
+                    return None;
+                }
+                Some((
+                    pointer,
+                    object.gpu_address,
+                    checked_resource_width(object.host, object.host_bytes).max(1),
+                ))
+            })
+            .collect()
+    };
+    let state = retirement()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    for &entry in registry.iter().rev() {
-        let pointer = entry as *mut ResourceObject;
-        if pointer.is_null() {
+    for &(pointer, start, len) in candidates.iter().rev() {
+        if state.is_retired(pointer as usize) || state.is_deferred(pointer as usize) {
             continue;
         }
-        // SAFETY: the registry only holds live resource objects.
-        let object = unsafe { &*pointer };
-        if object.gpu_address == 0
-            || object.host.is_null()
-            || resource_retired(pointer)
-            || resource_deferred(pointer)
-        {
-            continue;
-        }
-        let len = checked_resource_width(object.host, object.host_bytes).max(1);
-        if address >= object.gpu_address
-            && address.saturating_add(size) <= object.gpu_address.saturating_add(len)
-        {
+        if address >= start && address.saturating_add(size) <= start.saturating_add(len) {
             return Some(pointer);
         }
     }
