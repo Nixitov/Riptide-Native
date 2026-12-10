@@ -30314,9 +30314,17 @@ fn set_graphics_root_view(
         );
         return E_NOTIMPL as u32 as u64;
     }
-    let Some(address) = host_buffer_address(label, address as u64, false) else {
+    let console_address = address as u64;
+    let Some(address) = host_buffer_address(label, console_address, false) else {
         return E_INVALIDARG as u32 as u64;
     };
+    // A root descriptor bakes the host GPU VA into the list: the resource behind
+    // it is referenced for this list and must stay until its fence completes
+    // (GBV id=921: deleted resource referenced by a recorded list).
+    if let Some((pointer, _, _, _)) = resource_for_console_gpu(console_address) {
+        // SAFETY: the registry holds live wrappers.
+        stamp_host(unsafe { (*pointer).host as usize });
+    }
     if slot < 8 {
         // SAFETY: checked non-null; the list lives for the call.
         unsafe { (*this).root_views[slot] = address };
