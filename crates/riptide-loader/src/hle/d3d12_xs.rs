@@ -8581,7 +8581,7 @@ fn retire_null_views_enabled() -> bool {
 
 #[cfg(test)]
 mod retire_null_views_tests {
-    use super::null_views_on_setting;
+    use super::{HeapRecord, null_views_on_setting};
 
     #[test]
     fn the_switch_is_off_unless_it_is_exactly_one() {
@@ -8590,6 +8590,30 @@ mod retire_null_views_tests {
         assert!(!null_views_on_setting(Some("0")));
         assert!(!null_views_on_setting(Some("yes")));
         assert!(!null_views_on_setting(None));
+    }
+
+    #[test]
+    fn retirement_nulling_never_writes_title_visible_memory() {
+        let mut shadow = [0xAAu8; 32];
+        let mut host = [0xBBu8; 32];
+        let record = HeapRecord {
+            start: shadow.as_ptr() as u64,
+            host_start: host.as_ptr() as u64,
+            host_count: 1,
+            shadow_count: 1,
+            logical_count: 1,
+            stride: 32,
+            ..HeapRecord::default()
+        };
+        super::write_null_view_with(
+            "test",
+            record,
+            host.as_ptr() as u64,
+            shadow.as_ptr() as u64,
+            false,
+        );
+        assert_eq!(shadow, [0xAAu8; 32], "the title's cell is title memory");
+        assert_eq!(host, [0u8; 32], "only the host cell is nulled");
     }
 
     #[test]
@@ -8635,7 +8659,9 @@ fn null_host_views(host: usize) -> usize {
         } else {
             "Device.CreateRenderTargetView"
         };
-        write_null_view(label, record, host_handle, handle);
+        // Host cell only: the title's shadow cell is title memory and retirement
+        // must never write it.
+        write_null_view_with(label, record, host_handle, handle, false);
         note_skipped_view(handle);
         retired_views()
             .lock()
@@ -14484,6 +14510,19 @@ fn log_cbv_probe(desc: *const c_void, record: HeapRecord, handle: u64, host_hand
 /// title's heap initialisation creates many of these; calling D3D12Core for
 /// each one was unnecessary and was the source of the run-45/46 write AV.
 fn write_null_view(label: &'static str, record: HeapRecord, host_handle: u64, handle: u64) {
+    write_null_view_with(label, record, host_handle, handle, true);
+}
+
+/// `write_shadow` is false for retirement: the title's CPU descriptor cell is
+/// title memory, and retirement must never write it (the screen-addr-b ERASE
+/// class). Only our host heap is ours to null.
+fn write_null_view_with(
+    label: &'static str,
+    record: HeapRecord,
+    host_handle: u64,
+    handle: u64,
+    write_shadow: bool,
+) {
     // The cell no longer names a constant upload.
     forget_upload_cell(host_handle);
     // The cell no longer names a placed-view record.
@@ -14493,11 +14532,11 @@ fn write_null_view(label: &'static str, record: HeapRecord, host_handle: u64, ha
         eprintln!("DESC-NULL-WRITTEN count={count} label={label} handle={handle:#x}");
     }
     let stride = record.stride as usize;
-    // SAFETY: the host heap slot and the title's shadow are committed CPU
-    // memory, `stride` bytes each.
+    // SAFETY: the host heap slot (and, when asked, the title's shadow) are
+    // committed CPU memory, `stride` bytes each.
     unsafe {
         std::ptr::write_bytes(host_handle as *mut u8, 0, stride);
-        if record.start != record.host_start {
+        if write_shadow && record.start != record.host_start {
             std::ptr::write_bytes(handle as *mut u8, 0, stride);
         }
     }
@@ -35687,7 +35726,7 @@ fn revive_view_at_bind(handle: u64) -> bool {
     if view.device == 0 || view.device_wrapper == 0 {
         return false;
     }
-    let Some((host_handle, record)) = view_handle("Device.ReviveView", handle) else {
+    let Some((host_handle, _record)) = view_handle("Device.ReviveView", handle) else {
         return false;
     };
     // SAFETY: the device wrapper lives as long as its views.
@@ -35734,7 +35773,7 @@ fn revive_view_at_bind(handle: u64) -> bool {
             host_handle,
         );
     }
-    copy_view_to_shadow(record, host_handle, handle);
+    // The host cell holds the view; the title's shadow is left alone.
     if view.slot == pc::device::CREATE_DEPTH_STENCIL_VIEW {
         depth_resources()
             .lock()
