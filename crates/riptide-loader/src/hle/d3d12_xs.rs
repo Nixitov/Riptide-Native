@@ -18058,6 +18058,30 @@ fn execute_lists(
     if count == 0 {
         return S_OK;
     }
+    // A draw that binds a render target or depth target writes it, so the
+    // armed GPU-only ranges of every submitted list's last bound targets are
+    // promoted here, at the submit, not at view creation (which precedes the
+    // title's CPU init). UAV and copy-destination writers are not recorded yet.
+    if !lists.is_null() {
+        for index in 0..count as usize {
+            let list = unsafe { *lists.add(index) } as *mut ListObject;
+            if list.is_null() {
+                continue;
+            }
+            let (count_targets, targets) =
+                unsafe { ((*list).target_count as usize, (*list).target_resources) };
+            for target in targets.iter().take(count_targets.min(8)) {
+                if *target == 0 {
+                    continue;
+                }
+                let resource = *target as *mut ResourceObject;
+                let address = unsafe { (*resource).title_address };
+                if address != 0 {
+                    crate::hle::gpu_only::mark_gpu_written(address as usize);
+                }
+            }
+        }
+    }
     if lists.is_null() {
         eprintln!(
             "D3D12-QUEUE submit {label} count={count} with a null list array -> E_INVALIDARG"
