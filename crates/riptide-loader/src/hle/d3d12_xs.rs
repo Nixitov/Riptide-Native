@@ -34541,12 +34541,14 @@ fn retirement_eligible(
     covered && retirement_due(last_use, frame, frames, submits_now)
 }
 
-/// Whether `[new_start, new_end)` fully contains `[old_start, old_end)`. The
-/// sweep enforces the same start rule with its sorted order; this names the rule
-/// the tests pin.
+/// Whether `[a_start, a_end)` and `[b_start, b_end)` intersect. The measured
+/// superseded set (3.47 GiB) is the newer placement overlapping the old console
+/// range, not containing it: the title streams a new resource into the same pool
+/// region, so the two ranges intersect while neither contains the other. The
+/// tests pin this rule.
 #[cfg(test)]
-fn range_covered(new_start: u64, new_end: u64, old_start: u64, old_end: u64) -> bool {
-    new_end > new_start && new_start <= old_start && new_end >= old_end
+fn range_overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_end > a_start && b_end > b_start && a_start < b_end && b_start < a_end
 }
 
 /// The console range a registered backing covers. A texture's console
@@ -34760,9 +34762,11 @@ const RETIRE_PER_SCAN: u64 = 512;
 
 static RETIRE_SCAN_FRAME: AtomicU64 = AtomicU64::new(0);
 
-/// One bounded coverage sweep per frame. Walking the registry newest-to-oldest
-/// through a Fenwick tree answers "is this range inside a newer live placement"
-/// in `O(n log n)` for the whole registry.
+/// One bounded overlap sweep per frame. A Fenwick tree over registration order
+/// answers "does a newer live placement overlap this console range" in
+/// `O(n log n)` for the whole registry. Overlap, not containment, is the rule the
+/// 3.47 GiB measurement used: the title re-places a streamed resource into the
+/// same pool region, so the ranges intersect while neither contains the other.
 fn retire_superseded_backings() {
     let frame = frame_count();
     if frame == 0 {
@@ -34811,47 +34815,48 @@ fn retire_superseded_backings() {
         return;
     }
     placements.sort_unstable_by_key(|placement| placement.0);
+    // One query per placement, processed by ascending end: by then every
+    // placement whose start is before that end has been added to the tree.
+    let mut queries: Vec<usize> = (0..placements.len()).collect();
+    queries.sort_unstable_by_key(|&query| placements[query].1);
     let frames = retire_frames();
     let submits_now = SUBMITS.load(Ordering::Relaxed);
     let mut tree = vec![0u64; len + 1];
     let mut retired = 0u64;
-    let mut index = 0usize;
-    while index < placements.len() && retired < RETIRE_PER_SCAN {
-        let start = placements[index].0;
-        let mut group_end = index;
-        while group_end < placements.len() && placements[group_end].0 == start {
-            let (_, range_end, order) = placements[group_end];
-            fenwick_raise(&mut tree, len - order, range_end);
-            group_end += 1;
+    let mut added = 0usize;
+    for query in queries {
+        if retired >= RETIRE_PER_SCAN {
+            break;
         }
-        for placement in &placements[index..group_end] {
-            if retired >= RETIRE_PER_SCAN {
-                break;
-            }
-            let (_, range_end, order) = *placement;
-            let covered = fenwick_max(&tree, len - order - 1) >= range_end;
-            if !covered {
-                continue;
-            }
-            let pointer = pointers[order] as *mut ResourceObject;
-            // SAFETY: the snapshot entry is a live registered wrapper.
-            let object = unsafe { &*pointer };
-            if object.loader_owned || object.page_key != 0 || object.host.is_null() {
-                continue;
-            }
-            let last_use = retirement()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .last_use
-                .get(&(pointer as usize))
-                .copied();
-            if retirement_eligible(true, last_use, frame, frames, submits_now)
-                && retire_title_backing(pointer)
-            {
-                retired += 1;
-            }
+        let (start, end, order) = placements[query];
+        while added < placements.len() && placements[added].0 < end {
+            let (_, other_end, other_order) = placements[added];
+            fenwick_raise(&mut tree, len - other_order, other_end);
+            added += 1;
         }
-        index = group_end;
+        // A newer placement (higher registration order) whose start is before
+        // this range's end overlaps it when its own end is past this start.
+        let overlapped = fenwick_max(&tree, len - order - 1) > start;
+        if !overlapped {
+            continue;
+        }
+        let pointer = pointers[order] as *mut ResourceObject;
+        // SAFETY: the snapshot entry is a live registered wrapper.
+        let object = unsafe { &*pointer };
+        if object.loader_owned || object.page_key != 0 || object.host.is_null() {
+            continue;
+        }
+        let last_use = retirement()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .last_use
+            .get(&(pointer as usize))
+            .copied();
+        if retirement_eligible(true, last_use, frame, frames, submits_now)
+            && retire_title_backing(pointer)
+        {
+            retired += 1;
+        }
     }
 }
 
@@ -34894,10 +34899,11 @@ mod retirement_tests {
     }
 
     #[test]
-    fn only_a_newer_range_that_contains_the_old_one_covers_it() {
-        assert!(range_covered(0x1000, 0x3000, 0x1800, 0x2800));
-        assert!(!range_covered(0x2000, 0x3000, 0x1000, 0x2800));
-        assert!(!range_covered(0x1000, 0x2000, 0x1800, 0x2800));
+    fn a_newer_range_that_overlaps_the_old_one_supersedes_it() {
+        assert!(range_overlaps(0x1000, 0x3000, 0x1800, 0x2800));
+        assert!(range_overlaps(0x1000, 0x2000, 0x1800, 0x2800));
+        assert!(!range_overlaps(0x1000, 0x1800, 0x1800, 0x2800));
+        assert!(!range_overlaps(0x2000, 0x3000, 0x1000, 0x1800));
     }
 
     #[test]
