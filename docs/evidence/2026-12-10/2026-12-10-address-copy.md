@@ -332,3 +332,17 @@ zero violations, 6 released, no new debug error id (only 646/527/822). So the
 descriptor-use-after-release class is gone at this length; a different invalid
 call remains around frame 494, unnamed by the debug layer. Next: capture the
 last submit/call before 494 (list close and fence-watch path).
+
+### 494 is not reproducible; both 600 runs pass (`f486d3b5`)
+
+- WARP control, STOP 600, debug on: frame 600, `STOP-AT-FRAME`, ids 646/527/822.
+- WARP B, STOP 600, debug + DRED on: frame 600 (presents 600),
+  `title-superseded-release=6`, `RELEASE-VIOLATION=0`, ids 646/527/822 — the
+  same set as control (no B-only error), no `DEVICE-REMOVED`, no crash.
+- A 128-call ring (`CALL-RING`) is now dumped on removal, plus DRED breadcrumbs;
+  it saw nothing because this run did not remove. The earlier 494 removal is
+  therefore B-specific but not reproducible (timing/WARP); keep DRED and the
+  ring in place for the next occurrence.
+
+Acceptance for the release path at 600: B matches control, zero
+`D3D12-RELEASE-VIOLATION`, released > 0 (6), no B-only debug error.
