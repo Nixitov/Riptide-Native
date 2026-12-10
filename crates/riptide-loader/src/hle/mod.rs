@@ -34,6 +34,7 @@ pub mod resource_watch;
 pub mod shader;
 pub mod speech;
 pub mod storage;
+pub mod stream_budget;
 mod text;
 pub mod thread_watch;
 pub(crate) mod title_map;
