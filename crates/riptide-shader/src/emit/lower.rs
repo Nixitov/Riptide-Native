@@ -3097,6 +3097,16 @@ impl<'a> Lower<'a> {
                 (v, constant)
             })
             .collect();
+        // A constant buffer is read through scalar loads, so `handle` never
+        // records it as a buffer view. Record its role from the declared
+        // used-resource entries: the loader must create a CBV, not an SRV,
+        // for the table range the shader declares as a constant buffer.
+        let mut buffer_kinds = std::mem::take(&mut self.buffer_kinds);
+        for entry in cbv_buffer_kinds(&self.x.native.used) {
+            if !buffer_kinds.contains(&entry) {
+                buffer_kinds.push(entry);
+            }
+        }
         Ok(Lowered {
             wave_size,
             pair: self.pair_mode,
@@ -3115,7 +3125,7 @@ impl<'a> Lower<'a> {
             dxil: self.s.finish().map_err(Stop::Fail)?,
             user_data,
             samplers: self.samplers,
-            buffer_kinds: std::mem::take(&mut self.buffer_kinds),
+            buffer_kinds,
         })
     }
 
@@ -14648,15 +14658,82 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
     })
 }
 
+/// The table ranges the program declares as a constant buffer. A constant
+/// buffer is read through scalar loads, so `handle` never records a buffer
+/// view for it; the loader still needs the role to create a CBV rather than
+/// an SRV for the table range.
+fn cbv_buffer_kinds(used: &[UsedResource]) -> Vec<super::BufferKindEntry> {
+    let mut out = Vec::new();
+    for used in used {
+        if used.root == RootType::Table && used.kind == ResourceType::Cbv {
+            let entry = super::BufferKindEntry {
+                slot: used.slot,
+                byte_offset: used.table_offset_dwords.saturating_mul(4),
+                kind: super::BufferKind::Cbv,
+            };
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, TEST_HOST_WAVE, buffer_format, half_shift, lower};
+    use super::{
+        Lowered, Numeric, Parts, TEST_HOST_WAVE, buffer_format, cbv_buffer_kinds, half_shift, lower,
+    };
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn a_declared_cbv_table_range_is_recorded_as_a_cbv() {
+        let used = [
+            UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 16,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 8,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 277,
+                stride: 4,
+                dwords: 8,
+                user_data: 8,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 8,
+                slot: 1,
+            },
+        ];
+        assert_eq!(
+            cbv_buffer_kinds(&used),
+            vec![super::super::BufferKindEntry {
+                slot: 0,
+                byte_offset: 64,
+                kind: super::super::BufferKind::Cbv,
+            }]
+        );
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {

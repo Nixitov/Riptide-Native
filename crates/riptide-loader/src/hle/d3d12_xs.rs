@@ -6701,26 +6701,17 @@ fn mirror_table_range_typed(
                 };
                 let words = console_len.div_ceil(4);
                 if console[..words].iter().any(|&word| word != 0) {
-                    // A cell whose root range is not SRV is read as a constant
-                    // buffer: a V# there becomes a host CBV.
-                    let prefer_cbv = record.kind == 0
-                        && srv_cells.is_some_and(|cells| {
-                            !cells.contains(&u16::try_from(cell).unwrap_or(u16::MAX))
-                        });
-                    let cell_kind = match record.kind {
-                        0 if prefer_cbv => CellKind::Cbv,
-                        0 => CellKind::Srv,
-                        _ => CellKind::Other,
-                    };
                     // The bound pipeline's shaders say how they read this
                     // cell: a V# read with a raw dword load is a RAW view even
-                    // when its format is typed.
+                    // when its format is typed, and a range read as a constant
+                    // buffer is a CBV even when the root range is SRV.
                     let buffer_kind = buffer_kinds
                         .iter()
                         .find(|(at, _)| {
                             *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX)
                         })
                         .map(|(_, kind)| *kind);
+                    let cell_kind = cell_kind_for(record.kind, cell, srv_cells, buffer_kind);
                     if !translate_mirrored_cell(
                         &console[..words],
                         to,
@@ -8930,6 +8921,7 @@ fn buffer_srv_plan(
             }
             Some((0u32, 0u32, offset / stride, count, stride as u32))
         }
+        Some(riptide_shader::emit::BufferKind::Cbv) => None,
         _ => {
             let typed = crate::hle::rdna_desc::gfx10_format_to_dxgi(buffer.format)
                 .and_then(|dxgi| buffer_element_bytes(dxgi).map(|element| (dxgi, element)));
@@ -9431,7 +9423,7 @@ impl HostCellPlan {
 
 /// How the shader reads the cell: a constant buffer, a shader resource, or a
 /// heap whose cells are not translated (RTV/DSV/sampler).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CellKind {
     Cbv,
     Srv,
@@ -9444,6 +9436,27 @@ impl CellKind {
             Self::Cbv | Self::Srv => Some(0),
             Self::Other => None,
         }
+    }
+}
+
+/// Which host view a table cell becomes. The table's root range says SRV or
+/// CBV, but the bound shader's declared kind wins: a table range the shader
+/// reads as a constant buffer is a CBV even when the range is typed SRV.
+fn cell_kind_for(
+    heap_kind: u32,
+    cell: u64,
+    srv_cells: Option<&[u16]>,
+    buffer_kind: Option<riptide_shader::emit::BufferKind>,
+) -> CellKind {
+    if buffer_kind == Some(riptide_shader::emit::BufferKind::Cbv) {
+        return CellKind::Cbv;
+    }
+    let prefer_cbv = heap_kind == 0
+        && srv_cells.is_some_and(|cells| !cells.contains(&u16::try_from(cell).unwrap_or(u16::MAX)));
+    match heap_kind {
+        0 if prefer_cbv => CellKind::Cbv,
+        0 => CellKind::Srv,
+        _ => CellKind::Other,
     }
 }
 
@@ -9525,11 +9538,19 @@ fn translate_console_cell(
         return HostCellPlan::Null;
     }
     if let Some(image) = crate::hle::rdna_desc::decode_xbox_image(words) {
-        // The Xbox/NVIDIA image layout is the host's own descriptor form: a
-        // live host GPU base means copy the bytes, not re-create the view.
-        if resource_containing_gpu(image.base).is_some() {
+        // Not a recorded host cell: the Xbox image layout is still a console
+        // descriptor whose base is a console GPU address. Resolve it and
+        // create the view; a live base alone does not make the bytes host form.
+        if let Some((pointer, offset, _gpu, size)) = resource_for_console_gpu(image.base) {
             crate::hle::cpu_profile::note_desc_gpu_resolved();
-            return HostCellPlan::HostBytes(words);
+            return HostCellPlan::Image(
+                image,
+                ResolvedResource {
+                    pointer,
+                    offset,
+                    size,
+                },
+            );
         }
         crate::hle::cpu_profile::note_desc_gpu_unresolved();
         if let Some(record) = record() {
@@ -9540,10 +9561,6 @@ fn translate_console_cell(
     if let Some(buffer) =
         crate::hle::rdna_desc::decode_buffer([words[0], words[1], words[2], words[3]])
     {
-        if resource_containing_gpu(buffer.base).is_some() {
-            crate::hle::cpu_profile::note_desc_gpu_resolved();
-            return HostCellPlan::HostBytes(words);
-        }
         let want = u64::from(buffer_bytes(&buffer).max(1));
         if resource_covering_gpu(buffer.base, want).is_some() {
             crate::hle::cpu_profile::note_desc_gpu_resolved();
@@ -9884,6 +9901,109 @@ mod desc_translate_tests {
     }
 
     #[test]
+    fn the_composite_cells_decode_as_resources_not_host_bytes() {
+        let _guard = setup();
+        // The three cells COMPOSITE-PROBE prints at frame 3 (gbv-k).
+        let cell0 = [
+            0x1dff_de20u32,
+            3,
+            0x1f,
+            0x504f_6c02,
+            0x8000_0000,
+            0x80,
+            0x1dff_de20,
+            3,
+        ];
+        let cell1 = [
+            0x16c0_0000u32,
+            3,
+            0x0007_0020,
+            0x3008_0b1a,
+            0x1542_0eff,
+            0x0000_086f,
+            0x0300_0000,
+            0,
+        ];
+        let cell2 = [
+            0x033c_e000u32,
+            3,
+            0x0000_0200,
+            0x1bcb_6b7d,
+            0x033c_e000,
+            3,
+            0x0c0c_f380,
+            0x0100_0000,
+        ];
+        // Cell 0 is the VS's raw buffer: a title-built V#, not a host cell.
+        let fake = fake_texture(0x0003_1dff_de20, 0x3ad8_dea0);
+        match super::translate_console_cell(
+            &cell0,
+            CellKind::Srv,
+            Some(riptide_shader::emit::BufferKind::Raw),
+        ) {
+            super::HostCellPlan::Buffer(buffer, Some(riptide_shader::emit::BufferKind::Raw)) => {
+                assert_eq!(buffer.base, 0x0003_1dff_de20);
+                assert_eq!(buffer.num_records, 0x1f);
+            }
+            other => panic!("cell 0 must be the VS's raw buffer, got {other:?}"),
+        }
+        drop_fake_texture(fake);
+        // Cell 2 is the same V# form at the table's third cell.
+        let fake = fake_texture(0x0003_033c_e000, 0x3ada_dee0);
+        match super::translate_console_cell(
+            &cell2,
+            CellKind::Srv,
+            Some(riptide_shader::emit::BufferKind::Raw),
+        ) {
+            super::HostCellPlan::Buffer(buffer, _) => {
+                assert_eq!(buffer.base, 0x0003_033c_e000);
+                assert_eq!(buffer.num_records, 0x200);
+                assert_eq!(buffer.format, 54);
+            }
+            other => panic!("cell 2 must be a buffer, got {other:?}"),
+        }
+        drop_fake_texture(fake);
+        // Cell 1 is an Xbox image: copy it only when its exact bytes are a
+        // recorded host cell, otherwise create the image view.
+        let fake = fake_texture(0x0003_16c0_0000, 0x3ada_dec0);
+        match super::translate_console_cell(&cell1, CellKind::Srv, None) {
+            super::HostCellPlan::Image(image, _) => assert_eq!(image.base, 0x0003_16c0_0000),
+            other => panic!("cell 1 must decode as an image, got {other:?}"),
+        }
+        drop_fake_texture(fake);
+        super::note_host_cell(cell1);
+        match super::translate_console_cell(&cell1, CellKind::Srv, None) {
+            super::HostCellPlan::HostBytes(words) => assert_eq!(words, cell1),
+            other => panic!("a recorded host cell must still copy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_shader_declared_role_beats_the_table_range() {
+        // GBV 939: the root range types the cell as SRV, but the PS reads a
+        // CBV. The pack's per-shader kind must win over the range.
+        assert_eq!(
+            super::cell_kind_for(
+                0,
+                2,
+                Some(&[0, 1, 2]),
+                Some(riptide_shader::emit::BufferKind::Cbv)
+            ),
+            super::CellKind::Cbv
+        );
+        // Without a declared kind the table range still decides.
+        assert_eq!(
+            super::cell_kind_for(0, 2, Some(&[0, 1, 2]), None),
+            super::CellKind::Srv
+        );
+        // A cell outside the SRV range is a CBV as before.
+        assert_eq!(
+            super::cell_kind_for(0, 5, Some(&[0, 1, 2]), None),
+            super::CellKind::Cbv
+        );
+    }
+
+    #[test]
     fn the_tail_path_translates_the_composite_cell_from_its_srv_record_or_the_xbox_decode() {
         let _guard = setup();
         // The composite's cell 1, exactly as screen-a's COMPOSITE-PROBE prints.
@@ -9898,18 +10018,19 @@ mod desc_translate_tests {
             0,
         ];
         let mut dst = [0x5au32; 8];
-        // Without the record the tail must still reach the Xbox decode, which
-        // resolves to the resource currently at the descriptor's GPU base.
+        // Without the record the tail must still reach the Xbox image decode,
+        // which resolves to the resource currently at the descriptor's GPU
+        // base. A live base alone no longer means the bytes are host form.
         let fake = fake_texture(0x2_f6a0_0000, 0x10_6212_0000);
-        let host_before =
-            crate::hle::cpu_profile::TAIL_PLAN_HOST.load(std::sync::atomic::Ordering::Relaxed);
+        let image_before =
+            crate::hle::cpu_profile::TAIL_PLAN_IMAGE.load(std::sync::atomic::Ordering::Relaxed);
         let skip_before =
             crate::hle::cpu_profile::TAIL_SKIP_UNCHANGED.load(std::sync::atomic::Ordering::Relaxed);
         let plan = super::write_tail_cell(dst.as_mut_ptr() as u64, words, true, true);
         assert_eq!(
-            crate::hle::cpu_profile::TAIL_PLAN_HOST.load(std::sync::atomic::Ordering::Relaxed),
-            host_before + 1,
-            "the tail entry point must count the host-descriptor copy it applied"
+            crate::hle::cpu_profile::TAIL_PLAN_IMAGE.load(std::sync::atomic::Ordering::Relaxed),
+            image_before + 1,
+            "the tail entry point must count the image view it created"
         );
         assert_eq!(
             crate::hle::cpu_profile::TAIL_SKIP_UNCHANGED.load(std::sync::atomic::Ordering::Relaxed),
@@ -9917,8 +10038,8 @@ mod desc_translate_tests {
             "a first-sight cell is not an unchanged-page skip"
         );
         match plan {
-            super::HostCellPlan::HostBytes(copied) => assert_eq!(copied, words),
-            other => panic!("expected the host descriptor copy, got {other:?}"),
+            super::HostCellPlan::Image(image, _) => assert_eq!(image.base, 0x2_f6a0_0000),
+            other => panic!("expected an image plan, got {other:?}"),
         }
         drop_fake_texture(fake);
         // With the title's own SRV record the record wins, even under a CBV
@@ -10014,13 +10135,13 @@ mod desc_translate_tests {
             super::HostCellPlan::SrvRecord(record) => assert_eq!(record.host, 0x1000),
             other => panic!("expected the SRV-record fallback, got {other:?}"),
         }
-        // A current resource at the descriptor's GPU base wins, and its bytes
-        // are copied verbatim (they are already a host descriptor).
+        // A current resource at the descriptor's GPU base wins; the cell is
+        // decoded as an image (its bytes are console form, not host form).
         let pointer = fake_texture(0x2_f6a0_0000, 0x10_6212_0000);
         assert!(super::resource_for_console_gpu(0x2_f6a0_0000).is_some());
         match super::translate_console_cell(&words, CellKind::Srv, None) {
-            super::HostCellPlan::HostBytes(copied) => assert_eq!(copied, words),
-            other => panic!("expected the host descriptor copy, got {other:?}"),
+            super::HostCellPlan::Image(image, _) => assert_eq!(image.base, 0x2_f6a0_0000),
+            other => panic!("expected the image view, got {other:?}"),
         }
         drop_fake_texture(pointer);
     }

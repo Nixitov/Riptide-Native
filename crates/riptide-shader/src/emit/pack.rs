@@ -150,6 +150,7 @@ pub fn encode_host_shader(host: &HostShader) -> Vec<u8> {
             BufferKind::Raw => (0u8, 0u32),
             BufferKind::Typed => (1, 0),
             BufferKind::Structured(stride) => (2, stride),
+            BufferKind::Cbv => (3, 0),
         };
         out.push(tag);
         out.extend_from_slice(&stride.to_le_bytes());
@@ -293,6 +294,7 @@ pub fn decode_host_shader(bytes: &[u8]) -> Result<HostShader, PackError> {
                 0 => BufferKind::Raw,
                 1 => BufferKind::Typed,
                 2 => BufferKind::Structured(stride),
+                3 => BufferKind::Cbv,
                 other => return Err(PackError::BadBufferKind(other)),
             };
             buffer_kinds.push(BufferKindEntry {
@@ -356,11 +358,18 @@ mod tests {
                 byte_offset: 5,
                 shift: 6,
             }],
-            buffer_kinds: vec![BufferKindEntry {
-                slot: 1,
-                byte_offset: 8,
-                kind: BufferKind::Structured(16),
-            }],
+            buffer_kinds: vec![
+                BufferKindEntry {
+                    slot: 1,
+                    byte_offset: 8,
+                    kind: BufferKind::Structured(16),
+                },
+                BufferKindEntry {
+                    slot: 0,
+                    byte_offset: 64,
+                    kind: BufferKind::Cbv,
+                },
+            ],
         }
     }
 

@@ -248,18 +248,21 @@ pub(crate) fn decode_buffer(words: [u32; 4]) -> Option<BufferDesc> {
         return None;
     }
     let (w0, w1, w2, w3) = (words[0], words[1], words[2], words[3]);
-    if (w3 >> 30) & 3 != 0 || (w3 >> 24) & 1 != 1 {
-        return None;
-    }
+    // The base, record count and format identify a buffer. The
+    // type/resource-level bits in WORD3 differ between the title's V# forms
+    // (the composite's raw buffer has type 1 and level 0), and the bound
+    // shader's declared kind, not those bits, decides the host view. A zero
+    // format is GFX10_FORMAT_INVALID and is not a buffer descriptor.
     let base = u64::from(w0) | (u64::from(w1 & 0xFFFF) << 32);
-    if base == 0 || w2 == 0 {
+    let format = (w3 >> 12) & 0x7F;
+    if base == 0 || w2 == 0 || format == 0 {
         return None;
     }
     Some(BufferDesc {
         base,
         stride: (w1 >> 16) & 0x3FFF,
         num_records: w2,
-        format: (w3 >> 12) & 0x7F,
+        format,
     })
 }
 

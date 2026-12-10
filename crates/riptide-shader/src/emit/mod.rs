@@ -467,6 +467,9 @@ pub enum BufferKind {
     Structured(u32),
     /// `buffer_load_format_*`: a typed buffer with the V#'s format.
     Typed,
+    /// A constant buffer: the shader reads this table range as a CBV, not an
+    /// SRV. The V# bytes are still the title's; the host view is a CBV.
+    Cbv,
 }
 
 /// One buffer table range's declared kind: the root slot and the byte offset
