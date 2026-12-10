@@ -45156,6 +45156,22 @@ fn adapter_is_warp(vendor: u32) -> bool {
     vendor == WARP_VENDOR_ID
 }
 
+/// Whether the created device really is on the WARP adapter (set only after the
+/// adapter-description assertion; false on every real adapter).
+static HOST_IS_WARP: AtomicBool = AtomicBool::new(false);
+
+pub fn host_is_warp() -> bool {
+    HOST_IS_WARP.load(Ordering::Relaxed)
+}
+
+/// On WARP a compute entry is always wider than the device: the translator's
+/// floor is wave32, WARP's WaveLaneCountMax is 4 (GBV id=622), and the pack
+/// carries no per-entry wave width. Such an entry is treated exactly like a
+/// missing translation, whose draws already behave safely.
+pub(crate) fn warp_skip_stage(is_warp: bool, stage: riptide_shader::native::HwStage) -> bool {
+    is_warp && stage == riptide_shader::native::HwStage::Cs
+}
+
 /// WARP skips a pipeline whose declared wave width exceeds the device's
 /// `WaveLaneCountMax` (WARP reports 4; the translator's floor is wave32, so
 /// wave64-folded compute and native wave intrinsics cannot be created there).
@@ -45195,6 +45211,21 @@ mod warp_adapter_tests {
         assert!(
             !super::warp_skip_pipeline(true, 64, 0),
             "an unknown max never skips"
+        );
+    }
+
+    #[test]
+    fn compute_entries_are_skipped_only_on_warp() {
+        let cs = riptide_shader::native::HwStage::Cs;
+        let vs = riptide_shader::native::HwStage::Vs;
+        assert!(super::warp_skip_stage(true, cs));
+        assert!(
+            !super::warp_skip_stage(false, cs),
+            "a real adapter never skips"
+        );
+        assert!(
+            !super::warp_skip_stage(true, vs),
+            "graphics entries are kept"
         );
     }
 
@@ -45356,6 +45387,8 @@ fn create_device_with(
                     unsafe { host_release(adapter) };
                     return E_FAIL;
                 }
+                HOST_IS_WARP.store(true, Ordering::Relaxed);
+                eprintln!("WARP-WAVE device_max=4 (GBV id=622: translator floor is wave32)");
             }
             None => {
                 eprintln!("D3D12-DEVICE WARP-ASSERT FAILED: WARP adapter description unreadable");

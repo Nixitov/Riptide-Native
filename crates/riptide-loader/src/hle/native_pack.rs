@@ -323,8 +323,20 @@ pub fn translated(container: &[u8], node_mask: u32, flags: u32) -> Result<HostSh
     }
     .ok_or_else(|| format!("native stage {stage:?} has no pack key"))?;
     // The dump manifest records exactly what this lookup asks for.
-    dump_lookup_manifest(container, node_mask, flags);
     let key_hex: String = key.hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    dump_lookup_manifest(container, node_mask, flags);
+    // WARP cannot create the translator's wave32 compute programs (device max
+    // 4, GBV id=622). Such an entry behaves exactly like a missing one.
+    if crate::hle::d3d12_xs::warp_skip_stage(crate::hle::d3d12_xs::host_is_warp(), stage) {
+        static SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_multiple_of(256) {
+            eprintln!("WARP-SKIP pso={key_hex} stage={stage:?} n={n}");
+        }
+        return Err(format!(
+            "native container {key_hex} is not in the translation pack: WARP-SKIP wave width (device max 4, translator floor 32)"
+        ));
+    }
     if std::env::var_os("RIPTIDE_KEY_LOG").is_some() {
         let flags_bytes = riptide_render::roots::native_pack_flags(node_mask, flags);
         let fingerprint = riptide_shader::emit::translation_fingerprint();
