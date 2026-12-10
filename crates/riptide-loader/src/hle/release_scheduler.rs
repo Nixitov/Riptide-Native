@@ -200,6 +200,30 @@ mod tests {
     }
 
     #[test]
+    fn a_list_that_bound_an_rtv_keeps_the_host_until_its_fence() {
+        let mut scheduler = ready();
+        // OMSetRenderTargets named the host for this list.
+        scheduler.note_reference(0x51, HOST);
+        // Retirement happens before the list is submitted.
+        assert!(!scheduler.releasable(HOST));
+        scheduler.note_submitted(1, 21, &[0x51], &[]);
+        assert!(!scheduler.releasable(HOST));
+        scheduler.note_completed(1, 21);
+        assert!(scheduler.releasable(HOST));
+    }
+
+    #[test]
+    fn a_barrier_naming_the_host_also_keeps_it() {
+        let mut scheduler = ready();
+        scheduler.note_reference(0x61, HOST);
+        scheduler.note_submitted(1, 33, &[0x61], &[]);
+        scheduler.note_completed(1, 32);
+        assert!(!scheduler.releasable(HOST));
+        scheduler.note_completed(1, 33);
+        assert!(scheduler.releasable(HOST));
+    }
+
+    #[test]
     fn nothing_is_released_before_a_fence_was_ever_observed() {
         let scheduler = Scheduler::default();
         assert!(!scheduler.releasable(HOST), "no fence read yet");

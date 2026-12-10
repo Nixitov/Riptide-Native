@@ -24815,6 +24815,9 @@ extern "system" fn list_targets(
             else {
                 return E_INVALIDARG as u32 as u64;
             };
+            // The list now targets this host: the release scheduler must keep it
+            // until this list's fence completes (depth binds were not stamped).
+            stamp_host_for_view(title);
             depth_handle.ptr = host_handle;
             std::ptr::from_ref(&depth_handle)
         } else {
@@ -29338,6 +29341,8 @@ fn transition_resource_to(host: *mut c_void, resource: *mut c_void, target: u32)
     if host.is_null() || resource.is_null() {
         return;
     }
+    // A barrier names the resource: the current list targets this host too.
+    stamp_host(resource as usize);
     let mut states = rtv_states()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -35424,6 +35429,39 @@ fn unmap_host_everywhere(host: usize) {
         // SAFETY: same wrapper, still registered.
         unsafe { (*pointer).host = std::ptr::null_mut() };
     }
+}
+
+fn stamp_host(host: usize) {
+    if host == 0 {
+        return;
+    }
+    let list = CURRENT_LIST.with(|cell| cell.get());
+    if list != 0 {
+        crate::hle::release_scheduler::note_reference(list, host);
+    }
+}
+
+/// The host behind an RTV/DSV handle names itself for the current list: every
+/// API that binds a view (OMSetRenderTargets, Clear*) makes that list target the
+/// resource, which outlives the descriptor-cell copy.
+fn stamp_host_for_view(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    let host = rtv_resources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&handle)
+        .copied()
+        .or_else(|| {
+            depth_resources()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&handle)
+                .copied()
+        })
+        .unwrap_or(0);
+    stamp_host(host);
 }
 
 /// Release what has been superseded for two submit boundaries. Called at a
