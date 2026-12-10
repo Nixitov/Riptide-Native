@@ -43886,23 +43886,18 @@ fn warp_device_enabled() -> bool {
 }
 
 fn dxgi_factory4() -> Option<*mut c_void> {
-    let wide: Vec<u16> = "dxgi.dll\0".encode_utf16().collect();
-    // SAFETY: a NUL-terminated module name.
-    let mut module = unsafe { GetModuleHandleW(wide.as_ptr()) };
-    if module.is_null() {
-        // SAFETY: as above.
-        module = unsafe { LoadLibraryW(wide.as_ptr()) };
-    }
-    if module.is_null() {
-        return None;
-    }
-    // SAFETY: the DXGI export, loaded by name.
-    let create = unsafe { GetProcAddress(module, c"CreateDXGIFactory1".as_ptr().cast()) }?;
-    let create: HostCreateDXGIFactory1 = unsafe { std::mem::transmute(create) };
-    let mut factory: *mut c_void = std::ptr::null_mut();
-    // SAFETY: the Factory4 IID and our out pointer.
-    let hr = unsafe { create(&IID_IDXGI_FACTORY4, &mut factory) };
-    (hr >= 0 && !factory.is_null()).then_some(factory)
+    // CreateDXGIFactory1 only guarantees Factory1; ask it for Factory4.
+    let factory = dxgi_factory()?;
+    type HostQueryInterface =
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+    // SAFETY: a live factory; IUnknown::QueryInterface is slot 0.
+    let query = unsafe { host_method::<HostQueryInterface>(factory, 0) };
+    let mut factory4: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the factory, the Factory4 IID and our out pointer.
+    let hr = unsafe { query(factory, &IID_IDXGI_FACTORY4, &mut factory4) };
+    // SAFETY: our Factory1 reference.
+    unsafe { host_release(factory) };
+    (hr >= 0 && !factory4.is_null()).then_some(factory4)
 }
 
 /// The WARP adapter from a Factory4, releasing the factory. `None` when DXGI
