@@ -45156,6 +45156,18 @@ fn adapter_is_warp(vendor: u32) -> bool {
     vendor == WARP_VENDOR_ID
 }
 
+/// WARP skips a pipeline whose declared wave width exceeds the device's
+/// `WaveLaneCountMax` (WARP reports 4; the translator's floor is wave32, so
+/// wave64-folded compute and native wave intrinsics cannot be created there).
+/// Never true on a real adapter and never when the max is unknown. The PSO
+/// creations at d3d12_xs.rs:3488 (graphics) and :3529 (compute) must return the
+/// existing skipped-PSO sentinel and make the draws no-ops, while still
+/// recording binds, barriers, stamps and descriptor resolution.
+#[allow(dead_code)]
+fn warp_skip_pipeline(is_warp: bool, declared_wave: u32, device_max: u32) -> bool {
+    is_warp && device_max != 0 && declared_wave > device_max
+}
+
 #[cfg(test)]
 mod warp_adapter_tests {
     use super::{
@@ -45169,6 +45181,21 @@ mod warp_adapter_tests {
         assert!(!adapter_is_warp(0x1002), "AMD");
         assert!(!adapter_is_warp(0x8086), "Intel");
         assert!(!adapter_is_warp(0));
+    }
+
+    #[test]
+    fn a_pipeline_is_skipped_only_on_warp_and_only_above_its_wave_max() {
+        assert!(super::warp_skip_pipeline(true, 64, 4));
+        assert!(super::warp_skip_pipeline(true, 32, 4));
+        assert!(!super::warp_skip_pipeline(true, 4, 4));
+        assert!(
+            !super::warp_skip_pipeline(false, 64, 32),
+            "real adapters never skip"
+        );
+        assert!(
+            !super::warp_skip_pipeline(true, 64, 0),
+            "an unknown max never skips"
+        );
     }
 
     #[test]
