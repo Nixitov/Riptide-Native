@@ -6757,6 +6757,14 @@ fn mirror_table_range_typed(
             // it. Only the host-cell set is. A miss falls through to the
             // record-backed translation below.
             let known_host = host_cell_known(host_words).is_some();
+            // The table cell names this host for the current list: the release
+            // scheduler must keep it until this list's submit fence completes.
+            if let Some(host) = mapped_host.filter(|&host| host != 0) {
+                let list = CURRENT_LIST.with(|cell| cell.get());
+                if list != 0 {
+                    crate::hle::release_scheduler::note_reference(list, host);
+                }
+            }
             if retired {
                 // The resource these bytes named was released. Move them to the
                 // newest resource at the same console address, exactly as a
@@ -6771,6 +6779,10 @@ fn mirror_table_range_typed(
                     if let Some((pointer, _, _, _)) = resource_covering_gpu(moved_va, 1) {
                         // SAFETY: the registry holds live wrappers.
                         let host = unsafe { (*pointer).host as usize };
+                        let list = CURRENT_LIST.with(|cell| cell.get());
+                        if list != 0 && host != 0 {
+                            crate::hle::release_scheduler::note_reference(list, host);
+                        }
                         note_shadow_cell(from, to, host);
                     }
                 } else {
@@ -18216,6 +18228,12 @@ fn wait_for_submit(
     if seen < 8 {
         eprintln!("D3D12-QUEUE submit wait value={value} completed={completed}");
     }
+    // The real fence value proves this submission finished. Record the lists it
+    // executed (with the hosts they named) and the completion, so the release
+    // scheduler can decide from fence values, never from a submit count.
+    let lists: Vec<usize> = submitted.iter().map(|&list| list as usize).collect();
+    crate::hle::release_scheduler::note_submitted(this as usize, value, &lists, &[]);
+    crate::hle::release_scheduler::note_completed(this as usize, value);
     Ok(value)
 }
 
@@ -23929,6 +23947,9 @@ extern "system" fn list_reset(
         return E_INVALIDARG;
     }
     list_call(this, "Reset");
+    // A reset list still names the hosts it recorded until its next submission:
+    // the GPU may execute a list the title resets and refills before submitting.
+    crate::hle::release_scheduler::note_reset(this as usize);
     crate::hle::gpu_only::clear_writers(this as usize);
     // The reference leaves a reset list open and empty, and its next reset
     // finds nothing to undo (`host.rs:7927-7931`). The host refuses to reset an
@@ -35268,13 +35289,37 @@ fn retirement_release_refusal(
 fn release_superseded_resources() {
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     static DEFERRED_LOGGED: AtomicU64 = AtomicU64::new(0);
-    let release = {
+    let (aged, mut immediate) = {
         let mut queue = superseded_resources()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let SupersededQueue { retired, aging } = &mut *queue;
-        age_superseded(retired, aging)
+        // Title-owned hosts are decided by the release scheduler from real
+        // fence values, not by a count of submit boundaries: take them out of
+        // the aging sets and retry them on every release pass.
+        let mut immediate = Vec::new();
+        let mut keep = Vec::new();
+        for item in std::mem::take(retired) {
+            if item.pointer != 0 {
+                immediate.push(item);
+            } else {
+                keep.push(item);
+            }
+        }
+        *retired = keep;
+        let mut keep = Vec::new();
+        for item in std::mem::take(aging) {
+            if item.pointer != 0 {
+                immediate.push(item);
+            } else {
+                keep.push(item);
+            }
+        }
+        *aging = keep;
+        (age_superseded(retired, aging), immediate)
     };
+    immediate.extend(aged);
+    let release = immediate;
     let mut postponed = Vec::new();
     for item in release {
         if item.pointer != 0 {
@@ -35303,6 +35348,23 @@ fn release_superseded_resources() {
             if reason == "shared" {
                 postponed.push(item);
             }
+            continue;
+        }
+        // A title-owned host is released only when no list can still reach it
+        // and every submission that named it has completed on its own queue
+        // (release_scheduler, real fence values). A queue whose fence was never
+        // observed leaves the host pending for the whole run.
+        if item.pointer != 0 && !crate::hle::release_scheduler::releasable(item.host) {
+            static SCHEDULED: AtomicU64 = AtomicU64::new(0);
+            let n = SCHEDULED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_multiple_of(1024) {
+                let (open, pending) = crate::hle::release_scheduler::pending_counts();
+                eprintln!(
+                    "D3D12-RESOURCE release-scheduled n={n} va={:#x} host={:#x} open_lists={open} submissions={pending}",
+                    item.address, item.host
+                );
+            }
+            postponed.push(item);
             continue;
         }
         if retire_release_probe() {
@@ -35610,6 +35672,19 @@ fn stamp_use(resource: *mut ResourceObject, frame: u64) {
         state.is_retired(key)
     };
     let deferred = resource_deferred(resource);
+    // Every host a recorded list can reach is named until that list's submit
+    // fence completes (release_scheduler). A retired reference is substituted
+    // by the caller; the substitute stamps its own host.
+    if !retired && !deferred {
+        // SAFETY: the registry holds live wrappers.
+        let host = unsafe { (*resource).host as usize };
+        if host != 0 {
+            let list = CURRENT_LIST.with(|cell| cell.get());
+            if list != 0 {
+                crate::hle::release_scheduler::note_reference(list, host);
+            }
+        }
+    }
     if retired {
         // A revival during list recording was screen-long-e's crash: a resource
         // created while a list closed left that list invalid. The reference is
@@ -36424,7 +36499,7 @@ mod address_copy_tests {
     #[test]
     fn a_verbatim_cell_naming_a_retired_host_moves_to_the_newest_backing() {
         const TITLE: u64 = 0x000b_9000_0000;
-        let old_host = 0x0fff_0000usize;
+        let _old_host = 0x0fff_0000usize;
         let new_host = 0x0fff_1000usize;
         let newest = wrapper(new_host, TITLE, 0x2000_0000, 0x1000);
         register_resource(newest);
@@ -43791,6 +43866,59 @@ fn device() -> &'static DeviceObject {
     })
 }
 
+const IID_IDXGI_FACTORY4: Guid = Guid {
+    data1: 0x1bc6_ea02,
+    data2: 0xef36,
+    data3: 0x464f,
+    data4: [0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a],
+};
+
+type HostEnumWarpAdapter =
+    unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+
+/// `RIPTIDE_D3D12_WARP=1`: the host device is created on the WARP adapter
+/// (`IDXGIFactory4::EnumWarpAdapter`) instead of the default GPU adapter. WARP
+/// is CPU-only, so a wrong descriptor or a freed resource cannot hang the
+/// display driver; it is the allowed place to exercise the release path.
+fn warp_device_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RIPTIDE_D3D12_WARP").is_some_and(|value| value == "1"))
+}
+
+fn dxgi_factory4() -> Option<*mut c_void> {
+    let wide: Vec<u16> = "dxgi.dll\0".encode_utf16().collect();
+    // SAFETY: a NUL-terminated module name.
+    let mut module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if module.is_null() {
+        // SAFETY: as above.
+        module = unsafe { LoadLibraryW(wide.as_ptr()) };
+    }
+    if module.is_null() {
+        return None;
+    }
+    // SAFETY: the DXGI export, loaded by name.
+    let create = unsafe { GetProcAddress(module, c"CreateDXGIFactory1".as_ptr().cast()) }?;
+    let create: HostCreateDXGIFactory1 = unsafe { std::mem::transmute(create) };
+    let mut factory: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the Factory4 IID and our out pointer.
+    let hr = unsafe { create(&IID_IDXGI_FACTORY4, &mut factory) };
+    (hr >= 0 && !factory.is_null()).then_some(factory)
+}
+
+/// The WARP adapter from a Factory4, releasing the factory. `None` when DXGI
+/// refuses; the caller must not fall back to the real adapter.
+fn warp_adapter() -> Option<*mut c_void> {
+    let factory = dxgi_factory4()?;
+    // SAFETY: a live factory; IDXGIFactory4::EnumWarpAdapter is slot 26.
+    let enum_warp = unsafe { host_method::<HostEnumWarpAdapter>(factory, 26) };
+    let mut adapter: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the factory, the adapter IID and our out pointer.
+    let hr = unsafe { enum_warp(factory, &IID_IDXGI_ADAPTER, &mut adapter) };
+    // SAFETY: our factory reference from dxgi_factory4.
+    unsafe { host_release(factory) };
+    (hr >= 0 && !adapter.is_null()).then_some(adapter)
+}
+
 fn create_device_with(
     real: bool,
     parameters: *const u32,
@@ -43811,7 +43939,7 @@ fn create_device_with(
     if out.is_null() {
         return S_FALSE;
     }
-    if !real {
+    if !real && !warp_device_enabled() {
         eprintln!("D3D12-DEVICE mode=instrument");
         let object = device() as *const DeviceObject as *mut c_void;
         // SAFETY: checked non-null.
@@ -43829,15 +43957,31 @@ fn create_device_with(
     // them there. Off unless `RIPTIDE_DRED` is set.
     enable_dred();
     let mut host: *mut c_void = std::ptr::null_mut();
-    // SAFETY: the host picks the adapter; the out pointer is ours.
+    // WARP: create on the WARP adapter explicitly. Real: let the host pick.
+    let adapter = if real {
+        std::ptr::null_mut()
+    } else {
+        match warp_adapter() {
+            Some(adapter) => adapter,
+            None => {
+                eprintln!("D3D12-DEVICE mode=warp no WARP adapter (EnumWarpAdapter failed)");
+                return E_FAIL;
+            }
+        }
+    };
+    // SAFETY: the adapter (or null) is valid for the call; the out pointer is ours.
     let hr = unsafe {
         create(
-            std::ptr::null_mut(),
+            adapter,
             D3D_FEATURE_LEVEL_12_0,
             &IID_ID3D12_DEVICE,
             &mut host,
         )
     };
+    if !adapter.is_null() {
+        // SAFETY: our reference from warp_adapter.
+        unsafe { host_release(adapter) };
+    }
     if hr < 0 || host.is_null() {
         eprintln!("D3D12-DEVICE mode=real create failed hr={:#x}", hr as u32);
         return if hr < 0 { hr } else { E_FAIL };
@@ -43865,7 +44009,10 @@ fn create_device_with(
         let path = String::from_utf16_lossy(&path[..len as usize]);
         eprintln!("D3D12-DEVICE core={path}");
     }
-    eprintln!("D3D12-DEVICE mode=real host={host:p} feature=12_0");
+    eprintln!(
+        "D3D12-DEVICE mode={} host={host:p} feature=12_0",
+        if real { "real" } else { "warp" }
+    );
     TRACE_HOST_DEVICE.store(host as usize, Ordering::Relaxed);
     configure_host_waves(host);
     S_OK

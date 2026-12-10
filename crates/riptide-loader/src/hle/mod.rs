@@ -29,6 +29,7 @@ pub mod page_pool;
 pub(crate) mod rdna_desc;
 pub(crate) mod region_cache;
 pub mod registry;
+pub mod release_scheduler;
 pub mod resource_container;
 pub mod resource_watch;
 pub mod shader;
