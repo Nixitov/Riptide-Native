@@ -251,3 +251,23 @@ So the variable is causal through the environment block layout alone, and it
 exposes a title-side insert into an uninitialized account container. The fix
 belongs in the account hook that must initialise that container before the
 insert, with a red test over the two environment sizes; not in WARP.
+
+### HOOK-ORDER follow-up
+
+Instrumented the hook dispatcher (`ce237b2e`, `82d69efe`, `a91ce680`) to log
+index/name/tid/title-caller for every hit, and always for the account sites
+(acct-tracker/row/init 34-36, ui/row/vfs 45-49, user/insert/record 55-70).
+
+- Default run: 400+ hook hits from the first filter-register breakpoint on and
+  reaches frame 100; the account hooks never fire in it either (the auto-sign-in
+  path skips them).
+- WARP run: **no hook hit at all** before the crash. The failing run diverges
+  before the first hooked site, so the account init/insert ordering in our hooks
+  is not where the difference lives.
+
+There is therefore no grounded fix yet: the cause sits in the pre-hook boot of
+the title (or the loader's own early path), exposing an uninitialized container
+insert (write at region+0x2f8, header begin=end=0). Next: symbolize the failing
+run's fault RIP (frame 0) and log the title's first calls before the hooks are
+installed; a patch now would be a guess. No WARP pair, and no ADDRESS_COPY or
+retirement run on the real GPU.
