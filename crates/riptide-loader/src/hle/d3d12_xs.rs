@@ -35827,7 +35827,10 @@ fn release_superseded_resources() {
         // title-owned cell is only retired (records and words), never written:
         // the mirror moves it to the newest backing, and an all-zero DSV is an
         // invalid call (screen-addr-b4).
-        if item.pointer == 0 {
+        if item.pointer == 0 || retire_null_views_enabled() {
+            // With the switch on, an already-mirrored shader-visible cell that
+            // still names the host is zeroed too: a recorded list then reads a
+            // null SRV/UAV instead of a deleted resource (GBV id=921).
             null_cells_naming(item.host);
         } else {
             retire_cells_naming(item.host);
