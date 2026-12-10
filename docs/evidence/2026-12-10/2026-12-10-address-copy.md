@@ -194,3 +194,21 @@ crashed before device creation in the title's own account/erase machinery
 (`INSERT-FAULT ... foreign=true`, garbage container vtable) — the boot path
 differs when `-RealDevice` is absent, so no WARP comparison data yet. No
 real-GPU run was made.
+
+### `-Warp` (`4d14844f`)
+
+`tools/run-bounded.ps1 -Warp` sets `RIPTIDE_D3D12_REAL=1` with the same
+arguments and `RIPTIDE_D3D12_WARP=1`, requires the native pack, records
+`warp=True`, and restores both variables. At device creation the loader asks
+Factory4 for the WARP adapter even on the real boot path, logs
+`D3D12-DEVICE adapter_desc="..." vendor=0x1414`, and refuses with
+`WARP-ASSERT FAILED` unless VendorId is 0x1414 (`adapter_is_warp` unit test).
+A released host seen at `stamp_use`, the table mirror, `OMSetRenderTargets`, or
+a submitted list's target logs `D3D12-RELEASE-VIOLATION`.
+
+Two `-Warp` attempts (control flags off, `warp=True`, debug layer, STOP 200)
+both crashed during boot in the title's own account/erase machinery
+(`INSERT-FAULT ... foreign=true`, `AV-CONTAINER` with a garbage vtable) before
+`D3D12-DEVICE` was reached, so there is no adapter line and no frame. The same
+failure occurred earlier with the instrument boot path, so it is a boot-path
+problem, not WARP. No WARP pair data and no real-GPU run.
