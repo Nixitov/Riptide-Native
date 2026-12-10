@@ -29,20 +29,23 @@ pub const AUTO_LIMIT: u64 = 13 << 30;
 ///
 /// `env_mb` is `RIPTIDE_STREAM_BUDGET_MB`; `physical` the adapter's dedicated
 /// memory; `process` the DXGI video-memory budget; `own` the title's pool
-/// budget. Only ever lower, and never below one 64 KiB page.
+/// budget; `fraction` the `RIPTIDE_STREAM_BUDGET_FRACTION` divisor (default
+/// 3). Only ever lower, and never below one 64 KiB page.
 pub fn target_bytes(
     env_mb: Option<u64>,
     physical: u64,
     process: u64,
     own: u64,
+    fraction: u64,
 ) -> Option<(u64, &'static str)> {
-    let asked = match env_mb {
-        Some(mb) if mb > 0 => mb << 20,
-        _ if physical > 0 && physical < AUTO_LIMIT => (process.min(physical) / 3) & !0xFFFF,
+    let (asked, source) = match env_mb {
+        Some(mb) if mb > 0 => (mb << 20, "env"),
+        _ if physical > 0 && physical < AUTO_LIMIT => {
+            ((process.min(physical) / fraction.max(1)) & !0xFFFF, "auto")
+        }
         _ => return None,
     };
-    (asked != 0 && asked < own && asked >= 0x10000)
-        .then_some((asked, if env_mb.is_some() { "env" } else { "auto" }))
+    (asked != 0 && asked < own && asked >= 0x10000).then_some((asked, source))
 }
 
 /// One category budget scaled by the pool's ratio, 64 KiB-aligned.
@@ -78,8 +81,9 @@ pub fn plan(
     env_mb: Option<u64>,
     physical: u64,
     process: u64,
+    fraction: u64,
 ) -> Option<(u64, &'static str, Vec<u64>)> {
-    let (asked, source) = target_bytes(env_mb, physical, process, own)?;
+    let (asked, source) = target_bytes(env_mb, physical, process, own, fraction)?;
     let scaled = categories
         .iter()
         .map(|&category| scale_category(category, asked, own))
@@ -125,11 +129,17 @@ pub fn apply(base: usize, physical: u64, process: u64) {
     let env = std::env::var("RIPTIDE_STREAM_BUDGET_MB")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok());
-    let Some((asked, source, after)) = plan(own, &before, env, physical, process) else {
+    let fraction = std::env::var("RIPTIDE_STREAM_BUDGET_FRACTION")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(3);
+    let Some((asked, source, after)) = plan(own, &before, env, physical, process, fraction) else {
         eprintln!(
-            "STREAM-BUDGET title={} answered={} source=off categories=-",
+            "STREAM-BUDGET title={} answered={} source=off physical={} process={} categories=-",
             own >> 20,
-            own >> 20
+            own >> 20,
+            physical >> 20,
+            process >> 20
         );
         return;
     };
@@ -148,10 +158,12 @@ pub fn apply(base: usize, physical: u64, process: u64) {
             .join(",")
     };
     eprintln!(
-        "STREAM-BUDGET title={} answered={} source={} categories={}->{}",
+        "STREAM-BUDGET title={} answered={} source={} physical={} process={} categories={}->{}",
         own >> 20,
         asked >> 20,
         source,
+        physical >> 20,
+        process >> 20,
         mb(&before),
         mb(&after)
     );
@@ -165,25 +177,47 @@ mod tests {
     fn auto_applies_only_below_thirteen_gib_and_takes_a_third() {
         let own = SERIES_X_BUDGET;
         // 12 GiB card, 8 GiB process budget: min/3, 64 KiB aligned.
-        let (bytes, source) = target_bytes(None, 12 << 30, 8 << 30, own).expect("auto on 12 GiB");
+        let (bytes, source) =
+            target_bytes(None, 12 << 30, 8 << 30, own, 3).expect("auto on 12 GiB");
         assert_eq!(source, "auto");
         assert_eq!(bytes, ((8u64 << 30) / 3) & !0xFFFF);
         // 16 GiB card: the title's own stands.
-        assert_eq!(target_bytes(None, 16 << 30, 12 << 30, own), None);
-        assert_eq!(target_bytes(None, 0, 12 << 30, own), None);
+        assert_eq!(target_bytes(None, 16 << 30, 12 << 30, own, 3), None);
+        assert_eq!(target_bytes(None, 0, 12 << 30, own, 3), None);
+    }
+
+    #[test]
+    fn auto_on_this_cards_twelve_gib_takes_a_tunable_share() {
+        let own = SERIES_X_BUDGET;
+        // This machine: 12,227 MiB dedicated, an 11 GiB local budget.
+        let physical = 12_227 << 20;
+        let process = 11 << 30;
+        let (bytes, source) = target_bytes(None, physical, process, own, 3).expect("auto third");
+        assert_eq!(source, "auto");
+        assert_eq!(bytes >> 20, 3_754);
+        assert_eq!(bytes & 0xFFFF, 0, "64 KiB aligned");
+        // A larger divisor answers less.
+        let (quarter, _) = target_bytes(None, physical, process, own, 4).expect("auto quarter");
+        assert_eq!(quarter >> 20, 2_816);
+        assert!(quarter < bytes);
+        // A zero divisor is treated as one, not a division by zero.
+        assert_eq!(
+            target_bytes(None, physical, process, own, 0),
+            target_bytes(None, physical, process, own, 1)
+        );
     }
 
     #[test]
     fn the_env_budget_wins_and_only_lowers() {
         let own = SERIES_X_BUDGET;
         assert_eq!(
-            target_bytes(Some(4096), 16 << 30, 12 << 30, own),
+            target_bytes(Some(4096), 16 << 30, 12 << 30, own, 3),
             Some((4096 << 20, "env"))
         );
         // At or above the title's own is refused.
-        assert_eq!(target_bytes(Some(8192), 12 << 30, 8 << 30, own), None);
+        assert_eq!(target_bytes(Some(8192), 12 << 30, 8 << 30, own, 3), None);
         assert_eq!(
-            target_bytes(Some((SERIES_X_BUDGET >> 20) as u64), 12 << 30, 8 << 30, own),
+            target_bytes(Some(SERIES_X_BUDGET >> 20), 12 << 30, 8 << 30, own, 3),
             None
         );
     }
@@ -205,13 +239,13 @@ mod tests {
         let own = SERIES_X_BUDGET;
         let categories = [own, own / 2, 0, 64 << 10];
         let (asked, source, after) =
-            plan(own, &categories, Some(4096), 16 << 30, 12 << 30).expect("env plan");
+            plan(own, &categories, Some(4096), 16 << 30, 12 << 30, 3).expect("env plan");
         assert_eq!((asked, source), (4096 << 20, "env"));
         assert_eq!(after.len(), categories.len());
         assert_eq!(after[0], 4096 << 20);
         assert_eq!(after[1], (2048 << 20) & !0xFFFF);
         assert_eq!(after[2], 0);
-        assert_eq!(plan(own, &categories, None, 16 << 30, 12 << 30), None);
+        assert_eq!(plan(own, &categories, None, 16 << 30, 12 << 30, 3), None);
     }
 
     #[test]

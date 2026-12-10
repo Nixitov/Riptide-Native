@@ -3201,7 +3201,8 @@ mod windows_impl {
                     let base = riptide_loader::boot::main_base().unwrap_or(0);
                     // The pool and category budgets are set just before the
                     // pager init call; lower them before the first hand-out.
-                    riptide_loader::hle::stream_budget::apply(base, 0, 0);
+                    let (physical, process) = riptide_loader::hle::d3d12_xs::stream_memory();
+                    riptide_loader::hle::stream_budget::apply(base, physical, process);
                 }
                 if index == 3 {
                     // The faulting function's object is rcx at entry (rsi=rcx).

@@ -582,6 +582,8 @@ const VRAM_OVERFLOW_DEFAULT_MB: u64 = 3072;
 static VRAM_ADAPTER3: OnceLock<usize> = OnceLock::new();
 static VRAM_USAGE: AtomicU64 = AtomicU64::new(0);
 static VRAM_BUDGET: AtomicU64 = AtomicU64::new(0);
+/// `DXGI_ADAPTER_DESC1.DedicatedVideoMemory`, read when the adapter is found.
+static VRAM_PHYSICAL: AtomicU64 = AtomicU64::new(0);
 
 /// `RIPTIDE_DRED` level: 0 off, 1 auto-breadcrumbs, 2 also page-fault
 /// recording (the driver keeps allocation/free history), 3 also the Watson
@@ -16832,7 +16834,7 @@ mod vram_guard_tests {
     #[test]
     fn a_zero_ram_floor_disables_the_gate() {
         assert_eq!(
-            host_placement_ram(0, 10 * GB, 12 * GB, 11 * 1024 * 1024, OVERFLOW, 1 * GB, 0),
+            host_placement_ram(0, 10 * GB, 12 * GB, 11 * 1024 * 1024, OVERFLOW, GB, 0),
             HostPlacement::SystemL0
         );
     }
@@ -16840,7 +16842,7 @@ mod vram_guard_tests {
     #[test]
     fn the_ram_gate_never_moves_a_writable_resource() {
         assert_eq!(
-            host_placement_ram(0x4, 11 * GB, 12 * GB, 1024 * 1024, OVERFLOW, 1 * GB, 6 * GB),
+            host_placement_ram(0x4, 11 * GB, 12 * GB, 1024 * 1024, OVERFLOW, GB, 6 * GB),
             HostPlacement::Default
         );
     }
@@ -17274,9 +17276,28 @@ fn note_l0_fallback(hr: i32, request: u64, desc: &ResourceDesc) {
 }
 
 /// The adapter the device runs on, from the LUID match. The pointer is kept
-/// alive for the process lifetime.
+/// alive for the process lifetime; its dedicated memory is remembered here so
+/// the stream budget can answer with what the card actually has.
 fn remember_vram_adapter(adapter: *mut c_void) {
-    if adapter.is_null() || VRAM_ADAPTER3.get().is_some() {
+    if adapter.is_null() {
+        return;
+    }
+    // SAFETY: a live adapter; `DXGI_ADAPTER_DESC1` is 0x138 bytes and the
+    // host build uses the same layout as the SDK (DedicatedVideoMemory 0x110).
+    let get_desc = unsafe { host_method::<HostGetDesc1>(adapter, 10) };
+    let mut desc = [0u8; 0x138];
+    // SAFETY: the adapter, its method and our description buffer.
+    let hr = unsafe { get_desc(adapter, desc.as_mut_ptr().cast()) };
+    if hr >= 0 {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&desc[0x110..0x118]);
+        let physical = u64::from_le_bytes(bytes);
+        if physical != 0 {
+            let _ =
+                VRAM_PHYSICAL.compare_exchange(0, physical, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+    if VRAM_ADAPTER3.get().is_some() {
         return;
     }
     let query = unsafe { host_method::<HostQueryInterface>(adapter, 0) };
@@ -17286,6 +17307,17 @@ fn remember_vram_adapter(adapter: *mut c_void) {
     if hr >= 0 && !adapter3.is_null() {
         let _ = VRAM_ADAPTER3.set(adapter3 as usize);
     }
+}
+
+/// The dedicated video memory and current local video-memory budget, both
+/// zero until the host device and adapter exist. The title's stream budget is
+/// answered from these.
+pub fn stream_memory() -> (u64, u64) {
+    let physical = VRAM_PHYSICAL.load(Ordering::Relaxed);
+    let process = query_vram()
+        .map(|(_, budget)| budget)
+        .unwrap_or_else(|| VRAM_BUDGET.load(Ordering::Relaxed));
+    (physical, process)
 }
 
 /// `IDXGIAdapter3::QueryVideoMemoryInfo` slot 14: local budget and usage.
