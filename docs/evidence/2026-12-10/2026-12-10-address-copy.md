@@ -230,3 +230,24 @@ problem, not WARP. No WARP pair data and no real-GPU run.
   hook, not to guess at WARP.
 
 No run with ADDRESS_COPY or retirement on the real GPU.
+
+### Answer: the slot-9 call and the WARP variable
+
+- Slot 9 was introduced with `adapter_desc` in `4d14844f`, reachable only when
+  `warp_device_enabled()`. The default path reads `DXGI_ADAPTER_DESC1` through
+  slot 10 (`remember_vram_adapter`, d3d12_xs.rs:17885 and the two probe sites).
+  No default-path run since `df1f25ce` carried that corruption; the WARP
+  attempts crashed before the device, so the slot-9 call never even ran.
+- `RIPTIDE_D3D12_WARP` has exactly one reader (`warp_device_enabled`,
+  d3d12_xs.rs:43972); no prefix env scans, no env-derived fingerprint or hash.
+  Instrumented (`8a0c957b`): `ENV-FINGERPRINT vars/hash` at startup and the
+  insert fault's target region. Same run with and without the variable:
+  default 108 vars boots to frame 100; WARP 109 vars crashes with
+  `INSERT-FAULT ... begin=0 end=0 foreign=true target=0x19811d30000
+  region=0x4000 off=0x2f8`: a write into an *uncommitted* page of a 16 KiB
+  private allocation, into a container whose header is still zero.
+
+So the variable is causal through the environment block layout alone, and it
+exposes a title-side insert into an uninitialized account container. The fix
+belongs in the account hook that must initialise that container before the
+insert, with a red test over the two environment sizes; not in WARP.
