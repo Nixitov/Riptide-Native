@@ -172,3 +172,25 @@ presents=157, `DXGI_ERROR_DEVICE_HUNG` from the submit wait — a new class
 (GPU-side), not the API misuse. Next: find which redirected or freed
 descriptor the hung submit read; `revived_in_list` at 118 by frame 60 is the
 first number to drive down.
+
+## Offline release scheduler (`50d8b356`) and WARP (`bf1fec5e`)
+
+`hle/release_scheduler.rs` is pure bookkeeping over opaque queue/list/host ids:
+a host is named by each list that recorded a reference until that list is
+submitted and the submission's real fence value on its queue is observed
+completed; reset-unsubmitted lists keep naming; internal copies/readbacks are
+submissions; nothing is releasable until a fence value has been observed (fail
+closed). Wired: `stamp_use` and the table mirror name hosts for the current
+list, `wait_for_submit` records lists and the completed value, and title-owned
+retirement items leave the submit-count aging and are released only when
+`releasable(host)`. Eight scheduler tests cover the requested cases. 850 tests,
+clippy, fmt.
+
+WARP: `RIPTIDE_D3D12_REAL=0` is a stub (`d3d12_xs.rs:43814-43819`,
+`mode=instrument`), not WARP. `RIPTIDE_D3D12_WARP=1` creates the device on
+`IDXGIFactory4::EnumWarpAdapter` (slot 26, Factory4 by QueryInterface from
+Factory1: `CreateDXGIFactory1` refuses the Factory4 IID). The WARP control run
+crashed before device creation in the title's own account/erase machinery
+(`INSERT-FAULT ... foreign=true`, garbage container vtable) — the boot path
+differs when `-RealDevice` is absent, so no WARP comparison data yet. No
+real-GPU run was made.
