@@ -148,3 +148,27 @@ release or a borrowed/twin host; the next step is to stamp each item with the
 submit/fence value current at retirement and release only once that value is
 observably complete, and to release before Present's readback copy rather than
 after it.
+
+## Debug layer (`RIPTIDE_D3D12_DEBUG=1`)
+
+`screen-addr-dbg` (address copy on, lazy off, stop at 60): the layer names the
+removal. Unique to this run: `id=42 ID3D12Device::CreateRenderTargetView: A
+RenderTargetView cannot be created of a Resource that did not specify the
+RENDER_TARGET MiscFlag`, immediately before `RemoveDevice`
+(`DXGI_ERROR_INVALID_CALL`). It comes from `redirect_views_naming`: the newest
+backing at a retired console address can be another kind (flags `0x300000`).
+
+Control `screen-addr-dbg0` (both flags off): same `id=527/709/822/1003/645`
+messages, **no removal** — pre-existing, not this regression.
+
+Fix `e0d109c3`: a rebuilt RTV requires `ALLOW_RENDER_TARGET`, a DSV
+`ALLOW_DEPTH_STENCIL`; otherwise the old host is kept and counted
+(`retire-view-incompatible`). Red test covers both directions.
+
+`screen-addr-b8` (both flags on, 2400 s): no invalid call. Reports 60 and 120:
+live 375/379 MB, VRAM 572/585 MB, `retired=13`, `retired_bytes=92 MB`,
+`releases=8`, `incompatible=8`, `revived_in_list=118/238`. Ends at frame 158,
+presents=157, `DXGI_ERROR_DEVICE_HUNG` from the submit wait — a new class
+(GPU-side), not the API misuse. Next: find which redirected or freed
+descriptor the hung submit read; `revived_in_list` at 118 by frame 60 is the
+first number to drive down.
