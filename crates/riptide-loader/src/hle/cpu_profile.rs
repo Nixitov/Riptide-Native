@@ -1421,6 +1421,7 @@ fn report_at(frame: u64, due: bool) {
     eprintln!(
         "GPU-ONLY frame={frame} eligible_bytes={eligible} eligible={count} decommits={decommits} bytes={bytes} faultbacks={faultbacks} faultback_ms={faultback_ms} first_touch_cpu={first_touch} first_touch_bytes={first_bytes} first_title={first_title} first_other={first_other} tracked_bytes={tracked} avail_phys={avail}"
     );
+    eprintln!("{}", crate::hle::gpu_only::census_line(frame));
 }
 
 #[cfg(test)]

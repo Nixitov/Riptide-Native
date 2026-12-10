@@ -656,13 +656,35 @@ pub(crate) fn promote_writers(list: usize) -> usize {
         .remove(&list)
         .unwrap_or_default();
     let mut promoted = 0;
+    WRITERS_SEEN.fetch_add(written.len() as u64, Ordering::Relaxed);
     for address in written {
         if armed_contains(address as usize) {
+            WRITERS_MATCHED.fetch_add(1, Ordering::Relaxed);
             mark_gpu_written(address as usize);
             promoted += 1;
         }
     }
     promoted
+}
+
+/// Title VAs submitted lists wrote, and how many fell in an armed range.
+pub(crate) static WRITERS_SEEN: AtomicU64 = AtomicU64::new(0);
+pub(crate) static WRITERS_MATCHED: AtomicU64 = AtomicU64::new(0);
+
+/// The census line: promotions and what touched promoted ranges afterwards.
+pub(crate) fn census_line(frame: u64) -> String {
+    let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    format!(
+        "GPU-ONLY-CENSUS frame={frame} writers_seen={} writers_matched={} promoted={} touch_read={} touch_read_bytes={} touch_write={} touch_write_bytes={} dryrun={}",
+        load(&WRITERS_SEEN),
+        load(&WRITERS_MATCHED),
+        load(&REDISCARDS),
+        load(&TOUCH_READ),
+        load(&TOUCH_READ_BYTES),
+        load(&TOUCH_WRITE),
+        load(&TOUCH_WRITE_BYTES),
+        dryrun(),
+    )
 }
 
 /// Reset: forget what the list wrote without promoting it.
