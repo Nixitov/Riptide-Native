@@ -8490,7 +8490,12 @@ fn retired_views() -> &'static Mutex<std::collections::HashSet<u64>> {
 struct ViewDesc {
     slot: usize,
     device: usize,
+    /// The title's `DeviceObject` pointer, for `create_host_backing` at revive.
+    device_wrapper: usize,
     words: [u32; 8],
+    /// The resource description the view named, so a bind after eviction can
+    /// create a fresh host from the same description (LARP's view-at-bind).
+    resource: ResourceDesc,
 }
 
 static VIEW_DESCS: OnceLock<Mutex<HashMap<u64, ViewDesc>>> = OnceLock::new();
@@ -8553,6 +8558,13 @@ mod retire_null_views_tests {
         assert!(!null_views_on_setting(Some("0")));
         assert!(!null_views_on_setting(Some("yes")));
         assert!(!null_views_on_setting(None));
+    }
+
+    #[test]
+    fn a_handle_with_no_recorded_view_cannot_be_revived() {
+        // No view desc means no resource description: revival must fail rather
+        // than invent a resource, so the caller keeps the null view.
+        assert!(!super::revive_view_at_bind(0xdead_beef));
     }
 }
 
@@ -14902,7 +14914,10 @@ fn create_view_impl(
                 ViewDesc {
                     slot: host_slot,
                     device: device.host as usize,
+                    device_wrapper: this as usize,
                     words,
+                    // SAFETY: `host_view_resource` accepted the wrapper.
+                    resource: unsafe { (*resource).desc },
                 },
             );
         if host_slot == pc::device::CREATE_DEPTH_STENCIL_VIEW {
@@ -24848,17 +24863,21 @@ extern "system" fn list_targets(
                 return E_INVALIDARG as u32 as u64;
             };
             converted[index] = HostCpuDescriptorHandle { ptr: host_handle };
-            // A nulled, retired streaming view that is bound again: count it and
-            // keep binding the null view (a revive cannot happen mid-list).
+            // A nulled, retired streaming view that is bound again gets a fresh
+            // host and the same view rebuilt into the same handle; only a failed
+            // revive falls back to the null view (counted).
             if retired_views()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .contains(&title)
             {
-                static BOUND: AtomicU64 = AtomicU64::new(0);
-                let n = BOUND.fetch_add(1, Ordering::Relaxed) + 1;
-                if n <= 8 || n.is_multiple_of(256) {
-                    eprintln!("D3D12-RETIRED-VIEW-BOUND n={n} handle={title:#x}");
+                let revived = revive_view_at_bind(title);
+                if !revived {
+                    static BOUND: AtomicU64 = AtomicU64::new(0);
+                    let n = BOUND.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 8 || n.is_multiple_of(256) {
+                        eprintln!("D3D12-RETIRED-VIEW-BOUND n={n} handle={title:#x}");
+                    }
                 }
             }
             let mut resource = rtv_resources()
@@ -30971,11 +30990,24 @@ extern "system" fn list_clear_rtv(
         return E_INVALIDARG as u32 as u64;
     }
     let handle = handle as u64;
-    let mapped = rtv_resources()
+    let mut mapped = rtv_resources()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&handle)
         .copied();
+    if mapped.is_none()
+        && retired_views()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&handle)
+        && revive_view_at_bind(handle)
+    {
+        mapped = rtv_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&handle)
+            .copied();
+    }
     let Some(mut resource) = mapped else {
         // A retired view's host was released and its cell nulled; the console
         // content is not preserved on revive either, so the clear is a no-op.
@@ -35575,6 +35607,96 @@ fn stamp_host_for_view(handle: u64) {
         })
         .unwrap_or(0);
     stamp_host(host);
+}
+
+/// Revived hosts are never freed while this experiment runs: a cell may be
+/// rebound at any time, and the count tells the memory cost of revival.
+static REVIVED_HOSTS: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+
+fn revived_hosts() -> &'static Mutex<Vec<usize>> {
+    REVIVED_HOSTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+static REVIVED_AT_BIND: AtomicU64 = AtomicU64::new(0);
+
+/// A retired RTV/DSV handle is bound again: create a fresh host from the
+/// description the view recorded, build the same view into the same CPU handle,
+/// register it, and name it for the current list (LARP's view-at-bind). The
+/// content is undefined, as on the console after the bytes were reused.
+fn revive_view_at_bind(handle: u64) -> bool {
+    let Some(view) = view_descs()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&handle)
+        .copied()
+    else {
+        return false;
+    };
+    if view.device == 0 || view.device_wrapper == 0 {
+        return false;
+    }
+    let Some((host_handle, record)) = view_handle("Device.ReviveView", handle) else {
+        return false;
+    };
+    // SAFETY: the device wrapper lives as long as its views.
+    let device = unsafe { &*(view.device_wrapper as *const DeviceObject) };
+    let layout = if view.resource.dimension == 1 { 1 } else { 0 };
+    let Some((host, _gpu, bytes, _alignment, _heap)) =
+        create_host_backing(device, &view.resource, layout, std::ptr::null())
+    else {
+        static FAILED: AtomicU64 = AtomicU64::new(0);
+        let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 {
+            eprintln!(
+                "D3D12-REVIVE-CREATE-FAILED n={n} handle={handle:#x} desc={:?} flags={:#x} layout={layout}",
+                view.resource, view.resource.flags
+            );
+        }
+        return false;
+    };
+    // SAFETY: a live device, the fresh host, the recorded description and the
+    // host cell the title's handle maps to.
+    unsafe {
+        let create = host_method::<HostCreateView>(view.device as *mut c_void, view.slot);
+        create(
+            view.device as *mut c_void,
+            host,
+            view.words.as_ptr().cast::<c_void>(),
+            host_handle,
+        );
+    }
+    copy_view_to_shadow(record, host_handle, handle);
+    if view.slot == pc::device::CREATE_DEPTH_STENCIL_VIEW {
+        depth_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(handle, host as usize);
+    } else {
+        rtv_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(handle, host as usize);
+    }
+    note_shadow_cell(handle, host_handle, host as usize);
+    retired_views()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&handle);
+    stamp_host(host as usize);
+    revived_hosts()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push(host as usize);
+    let n = REVIVED_AT_BIND.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_multiple_of(256) {
+        eprintln!(
+            "D3D12-REVIVED-AT-BIND n={n} handle={handle:#x} host={host:p} bytes={bytes} desc={:?} flags={:#x} from={}",
+            view.resource,
+            view.resource.flags,
+            crate::boot::describe(crate::thunks::caller())
+        );
+    }
+    true
 }
 
 /// Release what has been superseded for two submit boundaries. Called at a
