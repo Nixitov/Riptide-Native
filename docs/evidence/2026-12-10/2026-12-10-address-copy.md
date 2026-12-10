@@ -134,3 +134,17 @@ is an invalid call: its cells were not written by us, and the removal is raised
 on the same call as our release. Next step is a release self-check (skip and
 log a host already released, and log refcount/host identity) before any further
 structural change. No B4 numbers exist: no run reached a CPU-PROFILE.
+
+## Probe (`538a36ed`): `RIPTIDE_RELEASE_PROBE=1`
+
+`screen-addr-eager` (address copy on, lazy off, 600 s): still
+`DXGI_ERROR_INVALID_CALL` at frame 2, presents=2, removal stack frame 11
+`queue_present_x+0x3002` (our release call). No refusal fired: no null, shared,
+twin or already-released host. Every probe prints `refs=2` — one reference
+before our AddRef, i.e. ours alone — so each release destroys the backing.
+`title-superseded-release` reached n=16 across 15 hosts from 4 MB down to
+61 KB, all with the same count. The invalid call is therefore not a double
+release or a borrowed/twin host; the next step is to stamp each item with the
+submit/fence value current at retirement and release only once that value is
+observably complete, and to release before Present's readback copy rather than
+after it.
