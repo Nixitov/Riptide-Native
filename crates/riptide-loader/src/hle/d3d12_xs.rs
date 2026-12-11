@@ -7502,30 +7502,55 @@ fn tail_binds() -> &'static Mutex<TailBinds> {
     TAIL_BINDS.get_or_init(|| Mutex::new(TailBinds::default()))
 }
 
-/// Per heap cell, whether a bound table's root range makes it a CBV (true) or
-/// an SRV (false). Persistent: a shader can read a table a later submit bound.
-static TAIL_TABLE_CBV: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+/// Per heap cell, the register type a bound table's cells have and, when the
+/// pack declares one, the shader's own BufferKind for that cell. Persistent: a
+/// shader can read a table a later submit bound.
+type TailCellKind = (CellKind, Option<riptide_shader::emit::BufferKind>);
 
-fn tail_table_cbv() -> &'static Mutex<HashMap<u64, bool>> {
-    TAIL_TABLE_CBV.get_or_init(|| Mutex::new(HashMap::new()))
+static TAIL_TABLE_KIND: OnceLock<Mutex<HashMap<u64, TailCellKind>>> = OnceLock::new();
+
+fn tail_table_kind_map() -> &'static Mutex<HashMap<u64, TailCellKind>> {
+    TAIL_TABLE_KIND.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Remember a bound table's cell kinds. `None` (root signature not read) keeps
-/// the old descriptor heuristic.
-fn note_tail_table_kind(offset: u64, range: u64, stride: u64, srv_cells: Option<&[u16]>) {
-    let Some(srv_cells) = srv_cells else {
+fn tail_table_kind(index: u64) -> Option<TailCellKind> {
+    tail_table_kind_map()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&index)
+        .copied()
+}
+
+/// Remember a bound table's cell kinds. The pack's per-cell kind wins over the
+/// root range: a table whose range is SRV can still hold a descriptor the
+/// translated shader reads as a CBV (GBV 939), and the submit-time tail path
+/// re-reads the title's own writes for cells past the backed shadow.
+fn note_tail_table_kind(
+    heap_kind: u32,
+    offset: u64,
+    range: u64,
+    stride: u64,
+    srv_cells: Option<&[u16]>,
+    buffer_kinds: &[(u32, riptide_shader::emit::BufferKind)],
+) {
+    if srv_cells.is_none() && buffer_kinds.is_empty() {
         return;
-    };
-    let mut map = tail_table_cbv()
+    }
+    let stride = stride.max(1);
+    let mut map = tail_table_kind_map()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if map.len().saturating_add(range as usize) > (1 << 16) {
         map.clear();
     }
-    let base = offset / stride.max(1);
+    let base = offset / stride;
     for cell in 0..range {
-        let prefer_cbv = !srv_cells.contains(&u16::try_from(cell).unwrap_or(u16::MAX));
-        map.insert(base.saturating_add(cell), prefer_cbv);
+        let declared = buffer_kinds
+            .iter()
+            .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
+            .map(|(_, kind)| *kind);
+        let kind = cell_kind_for(heap_kind, cell, srv_cells, declared);
+        map.insert(base.saturating_add(cell), (kind, declared));
     }
 }
 
@@ -7601,7 +7626,10 @@ fn sync_tail_binds() {
             if reserved.is_some_and(|start| index >= start) {
                 continue;
             }
-            let at = record.host_start + bind.offset + cell * stride;
+            let at = record.host_start.saturating_add(host_offset(
+                record,
+                bind.offset.saturating_add(cell.saturating_mul(stride)),
+            ));
             if desc_readable(at as usize, 32) {
                 // SAFETY: the host cell was checked readable; a zero cell is
                 // the null descriptor.
@@ -7711,19 +7739,23 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
         // The table that contains this cell names its register type. The map
         // is persistent, so a table bound in an earlier submit still counts;
         // a cell no bind ever named falls back to this bind's range type.
-        let table_kind = tail_table_cbv()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&index)
-            .copied();
+        let table_kind = tail_table_kind(index);
         let in_bind =
             cell_byte >= offset && cell_byte < offset.saturating_add(count.saturating_mul(stride));
         let in_table = table_kind.is_some() || in_bind;
-        let prefer_cbv = table_kind.unwrap_or_else(|| {
-            srv_cells.is_some_and(|cells| {
+        let (kind, declared) = table_kind.unwrap_or_else(|| {
+            let prefer_cbv = srv_cells.is_some_and(|cells| {
                 let local = cell_byte.saturating_sub(offset) / stride;
                 !cells.contains(&u16::try_from(local).unwrap_or(u16::MAX))
-            })
+            });
+            (
+                if prefer_cbv {
+                    CellKind::Cbv
+                } else {
+                    CellKind::Srv
+                },
+                None,
+            )
         });
         let host_cell = record
             .host_start
@@ -7731,12 +7763,7 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
         if desc_records_enabled() {
             // A record resolves before the byte compare: its bytes do not change
             // when the console resource is re-placed, only its answer does.
-            let kind = if prefer_cbv {
-                CellKind::Cbv
-            } else {
-                CellKind::Srv
-            };
-            if resolve_record_cell(host_cell, words, kind, None) != RecordCell::NotOurs {
+            if resolve_record_cell(host_cell, words, kind, declared) != RecordCell::NotOurs {
                 translated += 1;
                 continue;
             }
@@ -7749,7 +7776,7 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
             continue;
         }
         crate::hle::cpu_profile::note_tail_cell_changed();
-        write_tail_cell(host_cell, words, prefer_cbv, in_table);
+        write_tail_cell(host_cell, words, kind, declared, in_table);
         translated += 1;
     }
     let lock_start = Instant::now();
@@ -7779,19 +7806,15 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
 fn write_tail_cell(
     host_cell: u64,
     words: [u32; 8],
-    prefer_cbv: bool,
+    kind: CellKind,
+    declared: Option<riptide_shader::emit::BufferKind>,
     in_table: bool,
 ) -> HostCellPlan {
-    let kind = if prefer_cbv {
-        CellKind::Cbv
-    } else {
-        CellKind::Srv
-    };
     // The plan takes the content-map and SRV-record locks (rank 50), above
     // DESC_WRITE_LOCK's rank, so it runs before the lock.
     let decode_start = Instant::now();
-    let plan = translate_console_cell(&words, kind, None);
-    log_plan_probe(&words, host_cell, kind, host_cell, None, plan);
+    let plan = translate_console_cell(&words, kind, declared);
+    log_plan_probe(&words, host_cell, kind, host_cell, declared, plan);
     note_tail_plan(plan);
     crate::hle::cpu_profile::note_tail_decode(micros(decode_start.elapsed()));
     // Commit and check the cell before taking DESC_WRITE_LOCK: the commit may
@@ -8079,11 +8102,17 @@ fn mirror_bound_table(
     }
     let range = declared.clamp(4, 32);
     let srv_cells = root_srv_cells(this, label, slot);
+    let buffer_kinds = native
+        .binding
+        .pipeline
+        .buffer_kinds_for_slot(u8::try_from(slot).unwrap_or(u8::MAX));
     note_tail_table_kind(
+        record.kind,
         offset,
         range,
         u64::from(record.stride.max(1)),
         srv_cells.as_deref(),
+        &buffer_kinds,
     );
     if tail_bind_in_place(record, offset, range) {
         tail_binds()
@@ -8250,10 +8279,6 @@ fn mirror_bound_table(
         TWIN_VIEW_ZERO_LIST.fetch_add(1, Ordering::Relaxed);
     }
     let cached = mirrored_this_frame(record, offset, range);
-    let buffer_kinds = native
-        .binding
-        .pipeline
-        .buffer_kinds_for_slot(u8::try_from(slot).unwrap_or(u8::MAX));
     log_watched_table_plan(record, offset, range, srv_cells.as_deref(), &buffer_kinds);
     let (mirrored, skipped) = if cached {
         (0, Vec::new())
@@ -12626,6 +12651,38 @@ mod desc_translate_tests {
     }
 
     #[test]
+    fn the_tail_path_takes_the_packs_declared_cbv_over_an_srv_range() {
+        // descplan-composite (STOP 10, GBV): the composite's CBV table base is
+        // heap cell 372600 (byte 0xb5ef00), past the 10 MB backed shadow, so
+        // only the submit-time tail path writes it. The title's root range
+        // types its cells SRV; the pack declares cell 0 a CBV (the PS reads
+        // b0). GBV 939 compares the heap descriptor type with the register
+        // type, so the declared kind must win in the tail too.
+        let offset = 0xb5ef00u64;
+        super::note_tail_table_kind(
+            0,
+            offset,
+            4,
+            32,
+            Some(&[0, 1, 2, 3]),
+            &[(0, riptide_shader::emit::BufferKind::Cbv)],
+        );
+        assert_eq!(
+            super::tail_table_kind(offset / 32),
+            Some((CellKind::Cbv, Some(riptide_shader::emit::BufferKind::Cbv)))
+        );
+        // A cell the pack does not declare keeps the root range's type.
+        assert_eq!(
+            super::tail_table_kind(offset / 32 + 1),
+            Some((CellKind::Srv, None))
+        );
+        super::tail_table_kind_map()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+
+    #[test]
     fn a_typed_srv_record_rebuilds_the_kind_the_shader_declares() {
         let _guard = setup();
         // The composite's cell 0 words, recorded as the title's typed buffer
@@ -12775,7 +12832,13 @@ mod desc_translate_tests {
             crate::hle::cpu_profile::TAIL_PLAN_IMAGE.load(std::sync::atomic::Ordering::Relaxed);
         let skip_before =
             crate::hle::cpu_profile::TAIL_SKIP_UNCHANGED.load(std::sync::atomic::Ordering::Relaxed);
-        let plan = super::write_tail_cell(dst.as_mut_ptr() as u64, words, true, true);
+        let plan = super::write_tail_cell(
+            dst.as_mut_ptr() as u64,
+            words,
+            CellKind::Cbv,
+            Some(riptide_shader::emit::BufferKind::Cbv),
+            true,
+        );
         assert_eq!(
             crate::hle::cpu_profile::TAIL_PLAN_IMAGE.load(std::sync::atomic::Ordering::Relaxed),
             image_before + 1,
@@ -12816,7 +12879,13 @@ mod desc_translate_tests {
             );
         let srv_before = crate::hle::cpu_profile::TAIL_PLAN_SRV_RECORD
             .load(std::sync::atomic::Ordering::Relaxed);
-        let plan = super::write_tail_cell(dst.as_mut_ptr() as u64, words, true, true);
+        let plan = super::write_tail_cell(
+            dst.as_mut_ptr() as u64,
+            words,
+            CellKind::Cbv,
+            Some(riptide_shader::emit::BufferKind::Cbv),
+            true,
+        );
         assert_eq!(
             crate::hle::cpu_profile::TAIL_PLAN_SRV_RECORD
                 .load(std::sync::atomic::Ordering::Relaxed),
