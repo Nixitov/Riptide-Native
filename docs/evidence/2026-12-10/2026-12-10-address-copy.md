@@ -941,3 +941,21 @@ is backed, so a later write into the title's own heap has no page behind it.
 Next: back the whole placement (or commit on the title's page fault) instead of only
 the pages committed at creation; one fix, red test, then control 600 -> GBV 150 ->
 slice-2 pair.
+
+### 10 MiB of a 38 MiB placement is by design; the WARP fault is host-side (2026-12-11)
+
+Real-GPU log `screen-retire-off`: `D3D12-DESC placement commit address=0x2b140000
+logical=39845888 backed=10485760` - the identical numbers as WARP. So the partial
+commit is the title's own committed extent at creation, not a host-increment size,
+and the rest is expected to come from the lazy xmem path. Committing the whole
+placement would be a blind change.
+
+The WARP fault (`placed-control600`, frame ~8) is not in the placement: `EXCEPTION
+fault r10=0x186c9b34120 r10_owner=private/heap info1=0x186c9b34020
+info1_owner=private/heap` - both operands are the loader's own heap allocations, not
+the title's 0x37db0000 range. So the divergence after the placement fix is host-side
+(a host pointer into a private heap), not descriptor sizing or console backing.
+
+Next: cdb the `placed-control600` dump (same command as before) and name the loader
+RVA that dereferenced r10; it is the first host-side fault in this chain, and the
+placement/descriptor work before it is now accepted by the title.
