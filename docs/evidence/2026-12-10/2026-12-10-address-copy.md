@@ -892,3 +892,15 @@ reach STOP 150.
 
 Next: resolve the frame-8 breakpoint from the dump/backtrace (title address
 0x580437e is in the stack), one fix, then the GBV/control/pair sequence.
+
+### Per-type console sizes: id=939 stays gone, the frame-8 int3 persists (2026-12-11)
+
+`reported_increment` and the console stride now use the console table views 32,
+samplers 16, RTV 128, DSV 128 (LARP descriptor.rs:337-345), with host_offset scaling
+by the host increment per kind. Run `pertype-gbv150` at 3caf78b6: no id=939, no GBV
+id beyond the known 646/1016, but 45 BREAKPOINT frames (first at frame 0, title
+rip 0x580437e in the earlier run) and no STOP 150. So the descriptor-size defect is
+fixed and the run now stops on a title assertion, not on validation.
+
+Next: `cdbX64 -z <dmp> -c ".ecxr; kc 40; q"` on the kept dump to name the title RVA
+and what it asserts, then one fix and the GBV/control/pair sequence.
