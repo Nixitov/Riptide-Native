@@ -72,8 +72,14 @@ const CONSTANT_LARGE: u32 = 1 << 14;
 /// The size field has 15 bits.
 const CONSTANT_SIZE_LIMIT: u32 = 1 << 15;
 
-/// The description a view-record entry holds. Slice 3a: buffer views created
-/// through `CreateShaderResourceView` (the console VA plus the V# shape).
+/// The role a stored view description plays. Slice 3b: shader resource views;
+/// UAV/RTV/DSV roles are later sub-slices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ViewRole {
+    Srv,
+}
+
+/// The description a view-record entry holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ViewDesc {
     Buffer {
@@ -85,6 +91,15 @@ pub(crate) enum ViewDesc {
         stride: u32,
         format: u32,
         raw: bool,
+    },
+    /// A texture view: the console VA plus the host D3D12 view description
+    /// (twelve words covers the 40-byte SRV/UAV structs). The description is
+    /// resource-independent, so it is recreated against the resource current at
+    /// `base` without rebuilding it.
+    View {
+        base: u64,
+        role: ViewRole,
+        words: [u32; 12],
     },
 }
 
@@ -563,7 +578,7 @@ pub(crate) fn counters() -> Counters {
 mod tests {
     use super::{
         CellForm, CellKey, CellRewrite, GENERATIONS, Placements, Record, RecordKind, SAMPLER_WORDS,
-        TAG, VIEW_WORDS, ViewDesc, ViewTable, cell_address, classify, rewrite,
+        TAG, VIEW_WORDS, ViewDesc, ViewRole, ViewTable, cell_address, classify, rewrite,
     };
     use crate::hle::rdna_desc::{decode_buffer, decode_image, decode_xbox_image};
 
@@ -600,6 +615,28 @@ mod tests {
         let (ib, _) = table.entry(buffer_desc(0x2000)).expect("b");
         assert_ne!(ia, ib);
         assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn a_texture_view_description_is_its_own_entry() {
+        let mut table = ViewTable::default();
+        let srv = ViewDesc::View {
+            base: 0x1000,
+            role: ViewRole::Srv,
+            words: [7; 12],
+        };
+        let (index, generation) = table.entry(srv).expect("entry");
+        assert_eq!(
+            table.lookup(Record::entry(index, generation).expect("record")),
+            Some(srv)
+        );
+        let other = ViewDesc::View {
+            base: 0x1000,
+            role: ViewRole::Srv,
+            words: [8; 12],
+        };
+        let (other_index, _) = table.entry(other).expect("other");
+        assert_ne!(index, other_index);
     }
 
     #[test]

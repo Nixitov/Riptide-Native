@@ -6618,44 +6618,64 @@ fn entry_plan(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .lookup(*record);
-    let Some(descriptor_record::ViewDesc::Buffer {
-        base,
-        count,
-        stride,
-        format,
-        raw,
-        ..
-    }) = view
-    else {
+    let Some(view) = view else {
         descriptor_record::ENTRY_STALE.fetch_add(1, Ordering::Relaxed);
         descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
         return HostCellPlan::Null;
     };
-    let Some((pointer, offset, _gpu, _size)) = resource_for_console_gpu(base) else {
-        descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
-        return HostCellPlan::Null;
-    };
-    // SAFETY: the registry holds live resource wrappers.
-    let host_gpu = unsafe { (*pointer).gpu_address };
-    if host_gpu == 0 {
-        descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
-        return HostCellPlan::Null;
-    }
-    descriptor_record::ENTRY_RESOLVES.fetch_add(1, Ordering::Relaxed);
-    let declared = buffer_kind.or(if raw {
-        Some(riptide_shader::emit::BufferKind::Raw)
-    } else {
-        None
-    });
-    HostCellPlan::Buffer(
-        crate::hle::rdna_desc::BufferDesc {
-            base: host_gpu.saturating_add(offset),
+    match view {
+        descriptor_record::ViewDesc::Buffer {
+            base,
+            count,
             stride,
-            num_records: count,
             format,
-        },
-        declared,
-    )
+            raw,
+            ..
+        } => {
+            let Some((pointer, offset, _gpu, _size)) = resource_for_console_gpu(base) else {
+                descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
+                return HostCellPlan::Null;
+            };
+            // SAFETY: the registry holds live resource wrappers.
+            let host_gpu = unsafe { (*pointer).gpu_address };
+            if host_gpu == 0 {
+                descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
+                return HostCellPlan::Null;
+            }
+            descriptor_record::ENTRY_RESOLVES.fetch_add(1, Ordering::Relaxed);
+            let declared = buffer_kind.or(if raw {
+                Some(riptide_shader::emit::BufferKind::Raw)
+            } else {
+                None
+            });
+            HostCellPlan::Buffer(
+                crate::hle::rdna_desc::BufferDesc {
+                    base: host_gpu.saturating_add(offset),
+                    stride,
+                    num_records: count,
+                    format,
+                },
+                declared,
+            )
+        }
+        descriptor_record::ViewDesc::View { base, words, .. } => {
+            let Some((pointer, offset, _gpu, _size)) = resource_for_console_gpu(base) else {
+                descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
+                return HostCellPlan::Null;
+            };
+            // A texture view names the resource base; a suballocated offset
+            // cannot be expressed, so it stays null rather than reading elsewhere.
+            if offset != 0 {
+                descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
+                return HostCellPlan::Null;
+            }
+            descriptor_record::ENTRY_RESOLVES.fetch_add(1, Ordering::Relaxed);
+            HostCellPlan::EntrySrv {
+                pointer: pointer as usize,
+                words,
+            }
+        }
+    }
 }
 
 /// The host view a record names: a constant buffer view is named whole, so its
@@ -7934,6 +7954,7 @@ fn note_tail_plan(plan: HostCellPlan) {
         HostCellPlan::Image(..) => crate::hle::cpu_profile::note_tail_plan_image(),
         HostCellPlan::Buffer(..) => crate::hle::cpu_profile::note_tail_plan_buffer(),
         HostCellPlan::Constant { .. } => crate::hle::cpu_profile::note_tail_plan_buffer(),
+        HostCellPlan::EntrySrv { .. } => crate::hle::cpu_profile::note_tail_plan_image(),
         HostCellPlan::Null => crate::hle::cpu_profile::note_tail_plan_null(),
     }
 }
@@ -10131,7 +10152,9 @@ fn recorded_cell_kind(words: [u32; 8]) -> Option<CellKind> {
 /// built from a description is created as the bound `kind`.
 fn plan_creates_kind(plan: HostCellPlan, kind: CellKind) -> Option<CellKind> {
     match plan {
-        HostCellPlan::Image(..) | HostCellPlan::SrvRecord(_) => Some(CellKind::Srv),
+        HostCellPlan::Image(..) | HostCellPlan::SrvRecord(_) | HostCellPlan::EntrySrv { .. } => {
+            Some(CellKind::Srv)
+        }
         HostCellPlan::Buffer(..) | HostCellPlan::Rebuild(..) | HostCellPlan::Constant { .. } => {
             Some(kind)
         }
@@ -11783,6 +11806,9 @@ enum HostCellPlan {
         /// through the cell is a raw buffer view over the same bytes.
         buffer_kind: Option<riptide_shader::emit::BufferKind>,
     },
+    /// A stored texture view description, recreated against the resource current
+    /// at the record's console VA (slice 3b).
+    EntrySrv { pointer: usize, words: [u32; 12] },
     /// Nothing matched.
     Null,
 }
@@ -11797,6 +11823,7 @@ impl HostCellPlan {
             Self::Image(..) => "image",
             Self::Buffer(..) => "buffer",
             Self::Constant { .. } => "constant",
+            Self::EntrySrv { .. } => "entry-srv",
             Self::Null => "null",
         }
     }
@@ -11932,6 +11959,7 @@ fn null_if_gpu_va_zero(plan: HostCellPlan) -> HostCellPlan {
         HostCellPlan::Rebuild(view, _) => view.base == 0,
         HostCellPlan::Constant { address, .. } => address == 0,
         HostCellPlan::Image(image, _) => image.base == 0,
+        HostCellPlan::EntrySrv { .. } => false,
         HostCellPlan::Copy(_) | HostCellPlan::HostBytes(_) | HostCellPlan::SrvRecord(_) => false,
         HostCellPlan::Null => false,
     };
@@ -12217,6 +12245,51 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
             ),
             CellKind::Other => false,
         },
+        HostCellPlan::EntrySrv { pointer, words } => {
+            let device = desc_host_device();
+            let resource = pointer as *mut ResourceObject;
+            // SAFETY: the plan carries a live registry wrapper; the cell was
+            // checked readable by the caller.
+            let (host, title, desc, bytes) = unsafe {
+                (
+                    (*resource).host,
+                    (*resource).title_address,
+                    (*resource).desc,
+                    (*resource).host_bytes.max(1),
+                )
+            };
+            if device == 0 || host.is_null() {
+                crate::hle::cpu_profile::note_tail_fail_no_resource();
+                false
+            } else if create_host_view_staged(
+                device as *mut c_void,
+                HostViewKind::Srv,
+                host,
+                words.as_ptr().cast(),
+                dst,
+                bytes,
+                "entry-srv",
+            )
+            .is_none()
+            {
+                crate::hle::cpu_profile::note_tail_fail_validator();
+                false
+            } else {
+                // SAFETY: the destination cell was checked readable for 32 bytes.
+                let written = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
+                note_host_cell(
+                    written,
+                    SrvRecord {
+                        host: host as usize,
+                        title,
+                        desc,
+                        view: None,
+                    },
+                );
+                note_named_cell(dst, written, host as usize);
+                true
+            }
+        }
         HostCellPlan::Null => false,
     };
     if wrote && desc_host_readable(dst as usize, 32) {
@@ -12240,6 +12313,7 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
             HostCellPlan::Rebuild(..) => crate::hle::cpu_profile::note_tail_fail_buffer(),
             HostCellPlan::SrvRecord(_) => crate::hle::cpu_profile::note_tail_fail_srv_record(),
             HostCellPlan::Image(..) => crate::hle::cpu_profile::note_tail_fail_image(),
+            HostCellPlan::EntrySrv { .. } => crate::hle::cpu_profile::note_tail_fail_image(),
             HostCellPlan::Buffer(..) | HostCellPlan::Constant { .. } => {
                 crate::hle::cpu_profile::note_tail_fail_buffer();
             }
@@ -12464,6 +12538,18 @@ fn translate_mirrored_cell(
                 resolved.pointer,
                 resolved.offset,
                 resolved.size
+            ));
+            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            if !wrote {
+                crate::hle::cpu_profile::note_desc_decode_no_resource();
+            }
+            wrote
+        }
+        HostCellPlan::EntrySrv { pointer, .. } => {
+            crate::hle::cpu_profile::note_desc_decode_image();
+            log_decoded_descriptor(format_args!(
+                "kind=entry-srv resource={pointer:#x}",
+                pointer = pointer
             ));
             let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
             if !wrote {
@@ -16967,6 +17053,23 @@ fn create_view_impl(
                     stride: view.stride,
                     format: view.format,
                     raw: view.raw,
+                },
+            );
+        } else if title != 0 && host_count >= 9 {
+            // A texture view (slice 3b): the host D3D12 description carries no
+            // resource, so it is recreated against whatever resource lives at
+            // the console VA when a list binds it.
+            let mut words = [0u32; 12];
+            for (slot, word) in words.iter_mut().zip(host_words.iter().take(12)) {
+                *slot = *word;
+            }
+            write_view_record(
+                record,
+                handle,
+                descriptor_record::ViewDesc::View {
+                    base: title,
+                    role: descriptor_record::ViewRole::Srv,
+                    words,
                 },
             );
         }
@@ -27920,6 +28023,9 @@ fn maybe_composite_probe(
                 "record base={address:#x} size={size} {}",
                 located(address).unwrap_or_else(|| "unresolved".to_owned())
             ),
+            HostCellPlan::EntrySrv { pointer, .. } => {
+                format!("entry-srv resource={pointer:#x}")
+            }
             HostCellPlan::Null => "none".to_owned(),
         };
         let kind_text = kind.map_or_else(|| "none".to_owned(), |kind| format!("{kind:?}"));
