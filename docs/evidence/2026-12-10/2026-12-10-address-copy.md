@@ -767,3 +767,23 @@ length, so length matching fails. Next: log the PS stage's hash at PSO creation.
 Draw 1 is a title draw (DEFERRED PSO from the title's CreateGraphicsPipelineStateX);
 the injected composite/present passes are recorded on our own lists and were not
 drawing at frame 3.
+
+### id=939 survives the kind-aware skip; the index points 0x40 below the table (2026-12-11)
+
+Run `kindskip2-gbv` (pack-warp-3, GBV, STOP 60): id=939 still at frame 3, same text,
+device removed at submit. The change (a host cell is skipped only when it was created
+as the kind the bound range declares; a CBV range cannot keep an SRV cell and either
+rebuilds it as a CBV or nulls it) is correct and tested, but it is not this bug.
+
+The numbers now point at the cell mapping. GBV reports heap index 733046; with the
+32-byte increment that is byte offset 0x165EEC0. The `DESC-PLAN` probe for the same
+table logs cells at 0x165EF00 and 0x165EF40 as the first cells it translates - 0x40,
+two descriptors, above the index the shader reads. So the shader reads two cells
+*before* the first cell the mirror wrote for that table: either the `b0` table offset
+handed to the shader is 0x40 low relative to the title's handle (`record_table`,
+`handle - heap_start`, `native_bind.rs:588-599`), or the mirrored range's first cell
+is 0x40 high relative to the table base.
+
+Next measurement (no fix yet): print `b0` (the title handle, heap start and the stored
+offset) and the mirror's first cell for the same bind, at draw 1. That decides which
+side is off by one cell; a one-line probe on the bind path answers it.

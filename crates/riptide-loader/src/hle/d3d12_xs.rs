@@ -7123,7 +7123,7 @@ fn mirror_table_range_typed(
             // record-backed translation below. A cell the pack declares a kind for
             // is never skipped: the slot may hold a view of another kind from an
             // earlier bind (GBV id=939: an SRV left where the shader reads a CBV).
-            let known_host = known_host_skip(host_words, buffer_kind);
+            let known_host = known_host_skip(host_words, cell_kind);
             // The table cell names this host for the current list: the release
             // scheduler must keep it until this list's submit fence completes.
             if let Some(host) = mapped_host.filter(|&host| host != 0) {
@@ -8485,6 +8485,14 @@ mod descriptor_record_tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
+        host_cell_kinds()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
         guard
     }
 
@@ -8725,13 +8733,59 @@ mod descriptor_record_tests {
         );
         assert!(host_cell_known(words).is_some());
         assert!(
-            known_host_skip(words, None),
-            "no declared kind: the host bytes stand"
+            !known_host_skip(words, CellKind::Srv),
+            "no created kind recorded: the cell is re-read"
         );
+        assert!(!known_host_skip(words, CellKind::Cbv));
+    }
+
+    #[test]
+    fn an_srv_cell_is_not_kept_under_a_cbv_range_and_rebuilds_or_nulls() {
+        let _guard = setup();
+        // The failing slot from plan-probe600: a cell created as an SRV over a
+        // typed buffer on an earlier bind, now covered by a CBV range.
+        let view = BufferView {
+            base: 0x3_033c_e000,
+            count: 0x40,
+            element: 4,
+            stride: 0,
+            format: 56,
+            raw: false,
+        };
+        let mut words = [0u32; 8];
+        words[0] = 0x1122_3344;
+        words[1] = 0x5;
+        let record = SrvRecord {
+            host: 0x1234,
+            title: 0,
+            desc: ResourceDesc::default(),
+            view: Some(view),
+        };
+        srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(words, record);
+        note_host_cell(words, record);
+        note_cell_kind(words, CellKind::Srv);
+        assert!(host_cell_known(words).is_some());
         assert!(
-            !known_host_skip(words, Some(riptide_shader::emit::BufferKind::Cbv)),
-            "a declared CBV must re-read the cell, not keep the SRV"
+            !known_host_skip(words, CellKind::Cbv),
+            "a cell created as an SRV is not kept under a CBV range"
         );
+        assert!(known_host_skip(words, CellKind::Srv));
+        match translate_console_cell(&words, CellKind::Cbv, None) {
+            HostCellPlan::Rebuild(_, kind) => {
+                assert_eq!(kind, riptide_shader::emit::BufferKind::Cbv);
+            }
+            other => panic!("not a rebuild: {}", other.label()),
+        }
+        // Nothing to rebuild from: the CBV range gets a null, not the SRV bytes.
+        let bare = [0xdead_0000u32, 0x1, 0, 0x10, 0, 0, 0, 0];
+        note_cell_kind(bare, CellKind::Srv);
+        assert!(matches!(
+            unrebuildable_cell(CellKind::Cbv, bare),
+            HostCellPlan::Null
+        ));
     }
 
     #[test]
@@ -9713,12 +9767,49 @@ fn host_descriptor_cells() -> &'static Mutex<HashMap<[u32; 8], SrvRecord>> {
 }
 
 /// Whether the mirror may leave a cell alone because its *host* bytes are a
-/// descriptor we wrote. Never when the bound pipeline declares the cell's kind: the
-/// slot may hold a view of the other kind from an earlier bind, and the shader's
-/// declared role must win (GPU-based validation id=939 compares the descriptor's
-/// type in the heap with the shader's register type).
-fn known_host_skip(words: [u32; 8], buffer_kind: Option<riptide_shader::emit::BufferKind>) -> bool {
-    buffer_kind.is_none() && host_cell_known(words).is_some()
+/// descriptor we wrote. Only when it was created as the kind the bound range
+/// declares: the slot may hold a view of the other kind from an earlier bind, and
+/// the range (the title's own root signature) must win — GPU-based validation
+/// id=939 compares the descriptor's type in the heap with the register type.
+fn known_host_skip(words: [u32; 8], bound: CellKind) -> bool {
+    host_cell_known(words).is_some() && recorded_cell_kind(words) == Some(bound)
+}
+
+/// The kind each host cell was *created* as (0 CBV, 1 SRV, 2 other), keyed by its
+/// 32 bytes. `HOST_DESCRIPTOR_CELLS` proves a cell is ours; this proves it is the
+/// kind the bound range asks for. GPU-based validation id=939 is exactly a cell of
+/// the other kind (an SRV where a CBV range reads).
+static HOST_CELL_KINDS: OnceLock<Mutex<HashMap<[u32; 8], u8>>> = OnceLock::new();
+
+fn host_cell_kinds() -> &'static Mutex<HashMap<[u32; 8], u8>> {
+    HOST_CELL_KINDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_cell_kind(words: [u32; 8], kind: CellKind) {
+    if words.iter().all(|&word| word == 0) {
+        return;
+    }
+    let mut kinds = host_cell_kinds()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if kinds.len() >= DESC_TRANSLATION_CAP && !kinds.contains_key(&words) {
+        kinds.clear();
+    }
+    kinds.insert(words, record_kind_byte(kind));
+}
+
+fn recorded_cell_kind(words: [u32; 8]) -> Option<CellKind> {
+    match host_cell_kinds()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&words)
+        .copied()
+    {
+        Some(0) => Some(CellKind::Cbv),
+        Some(1) => Some(CellKind::Srv),
+        Some(2) => Some(CellKind::Other),
+        _ => None,
+    }
 }
 
 fn host_cell_known(words: [u32; 8]) -> Option<SrvRecord> {
@@ -11305,6 +11396,15 @@ fn cell_kind_for(
     }
 }
 
+/// A cell whose host bytes are one of ours but not of the bound range's kind. A CBV
+/// range whose cell cannot be rebuilt from the record becomes a null of that kind,
+/// never the other kind's bytes (GPU-based validation id=939).
+fn unrebuildable_cell(kind_hint: CellKind, words: [u32; 8]) -> HostCellPlan {
+    if kind_hint == CellKind::Cbv && recorded_cell_kind(words) != Some(CellKind::Cbv) {
+        return HostCellPlan::Null;
+    }
+    HostCellPlan::HostBytes(words)
+}
 /// The plan that recreates a recorded buffer view whose declared kind differs
 /// from the shader's. Typed or unknown kinds keep the verbatim host copy: a
 /// typed SRV is already the view the shader wants, and a record with no view
@@ -11385,6 +11485,11 @@ fn translate_console_cell_inner(
     for (slot, word) in words.iter_mut().zip(console.iter().take(8)) {
         *slot = *word;
     }
+    // The bound range's type (the title's own root signature) is authoritative when
+    // the pack records no kind: a typed-buffer SRV record bound in a CBV range
+    // rebuilds as a CBV, and anything not rebuildable becomes a null of that kind.
+    let rebuild_kind = buffer_kind
+        .or_else(|| (kind_hint == CellKind::Cbv).then_some(riptide_shader::emit::BufferKind::Cbv));
     if words.iter().all(|&word| word == 0) {
         return HostCellPlan::Null;
     }
@@ -11440,10 +11545,10 @@ fn translate_console_cell_inner(
                 {
                     note_cell_rebuild(words, buffer_kind, record.view);
                 }
-                if let Some(plan) = rebuild_buffer_plan(&record, buffer_kind) {
+                if let Some(plan) = rebuild_buffer_plan(&record, rebuild_kind) {
                     return plan;
                 }
-                return HostCellPlan::HostBytes(words);
+                return unrebuildable_cell(kind_hint, words);
             }
             crate::hle::cpu_profile::note_tail_host_copy_dead();
         } else if let Some(record) = host_cell_known(words) {
@@ -11453,10 +11558,10 @@ fn translate_console_cell_inner(
             {
                 note_cell_rebuild(words, buffer_kind, record.view);
             }
-            if let Some(plan) = rebuild_buffer_plan(&record, buffer_kind) {
+            if let Some(plan) = rebuild_buffer_plan(&record, rebuild_kind) {
                 return plan;
             }
-            return HostCellPlan::HostBytes(words);
+            return unrebuildable_cell(kind_hint, words);
         }
     }
     // The cell's GPU base is the authority: resolve it to the resource that
@@ -11649,6 +11754,11 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
         },
         HostCellPlan::Null => false,
     };
+    if wrote && desc_host_readable(dst as usize, 32) {
+        // SAFETY: the destination cell was checked readable for 32 bytes.
+        let words = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
+        note_cell_kind(words, kind);
+    }
     if !wrote {
         match plan {
             HostCellPlan::Copy(_) => crate::hle::cpu_profile::note_tail_fail_copy(),
