@@ -5555,7 +5555,8 @@ fn stream_pipeline_deferred(
     let deferred = DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
     if deferred <= 16 || deferred.is_multiple_of(10_000) {
         eprintln!(
-            "D3D12-PSO graphics DEFERRED object={object:#x} stage={first_label} first={first_len} ps={ps_len} rtv={} dsv={} targets={} topology={:?} from={}",
+            "D3D12-PSO graphics DEFERRED object={object:#x} stage={first_label} first={first_len} first_hash={} ps={ps_len} rtv={} dsv={} targets={} topology={:?} from={}",
+            &blake3::hash(first_container).to_hex()[..16],
             rtv_formats[0].0,
             dsv_format.0,
             parsed.num_render_targets,
@@ -5992,6 +5993,12 @@ fn create_compute_pipeline_state_x_inner(
                     bytes.len(),
                     &hash.to_hex()[..16]
                 );
+                // A pack hit's DXIL is not translated here, so this is the only
+                // place it can be captured for a disassembly.
+                let short = hash.to_hex();
+                let prefix = &short[..16];
+                let _ =
+                    write_shader_dump(prefix, &format!("{prefix}-{}.dxil", bytes.len()), &bytes);
                 replacement = Some(bytes);
             }
             Ok(crate::hle::shader::Prepared::Translated(host)) => {

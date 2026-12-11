@@ -712,3 +712,32 @@ and not `write_tail_cell` (the probe covers both). Next instrument: log in
 
 State: the three changes above are in the tree as candidate decisions with tests;
 none is accepted, and this note is the reason they are not relied on.
+
+### id=939 counter-check: what the PS declares, and the DXIL capture gap (2026-12-11)
+
+Instrumentation (commit after this note): the deferred-PSO line now prints the first
+stage's container hash and the PS container length; a pack hit (`Prepared::Rebuilt`)
+dumps its DXIL like the translation path already did.
+
+Findings from `dxil-run` (pack-warp-3, GBV on, STOP 10):
+
+- Draw 1's PS container length is one of 1983 / 2727 / 3873 / 5229 / 5525 / 4665 /
+  4269 / 3600 (the DEFERRED lines before the removal).
+- The PS's own metadata line is `cbvs=[] srvs=[] uavs=[] indexed=[]`: the console-ISA
+  analysis produced **no** `ResourceType::Cbv` entry for it. The recorder's rule is
+  `cbv_buffer_kinds` (`crates/riptide-shader/src/emit/lower.rs:14665-14680`): a
+  `UsedResource` with `root == Table && kind == Cbv`, offset
+  `table_offset_dwords * 4`. With no such entry, every cell of the table is
+  `declared=None`, so the off-by-one-cell hypothesis is excluded: there is no kind at
+  any offset, not a kind on the wrong offset.
+- The pack's DXIL for that PS is not captured: of 1,420 dumped artifacts only three
+  are DXIL (10,100 / 31,956 / 10,572 bytes; blake3 28918b71, 5e687674, caa78b8c),
+  none matching a failing PSO length. Every other shader comes out of
+  `prepare_with_state` as `Prepared::Unchanged`, a path that neither logs the hash nor
+  exposes the bytes.
+
+Next: make `Prepared::Unchanged` name the container it satisfied and dump the bytes it
+returns (it is the pack's DXIL), then `dxc -dumpbin` the PS with the matching length and
+list every `ResourceDescriptorHeap` access (index expression, class) against
+`buffer_kinds`. Only then decide between "the ISA analysis missed the CBV" and
+"the emitted DXIL reads a class the analysis typed differently".
