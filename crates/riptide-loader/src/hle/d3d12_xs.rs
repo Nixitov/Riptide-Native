@@ -7613,6 +7613,7 @@ fn sync_tail_binds() {
         );
         crate::hle::cpu_profile::note_tail_mirror(micros(mirror_start.elapsed()));
         cells += mirrored;
+        note_null_descriptors(record, bind.offset, bind.count, "tail");
         // The ring writes a whole page at a time; cells past the bound range
         // (the shader's direct index) are translated from the same page. Read
         // each page once per submit, however many binds share it.
@@ -8308,6 +8309,7 @@ fn mirror_bound_table(
     }
     let cached = mirrored_this_frame(record, offset, range);
     log_watched_table_plan(record, offset, range, srv_cells.as_deref(), &buffer_kinds);
+    note_null_descriptors(record, offset, range, label);
     let (mirrored, skipped) = if cached {
         (0, Vec::new())
     } else {
@@ -12236,6 +12238,40 @@ fn log_watched_table_plan(
     }
 }
 
+/// A descriptor whose GPU VA is 0 but whose size or format word is not: a
+/// shader reading it dereferences 0. A genuine null descriptor is all zero.
+fn descriptor_names_va_zero(words: [u32; 8]) -> bool {
+    words[0] == 0 && words[1] == 0 && (words[2] != 0 || words[3] != 0)
+}
+
+/// `RIPTIDE_NULL_DESC=1`: name the bound table cells whose descriptor names
+/// GPU VA 0 with a non-zero size/format. Read from the host heap (what the
+/// translated shader reads), at the host increment.
+fn note_null_descriptors(record: HeapRecord, offset: u64, count: u64, label: &'static str) {
+    if std::env::var_os("RIPTIDE_NULL_DESC").is_none() {
+        return;
+    }
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let stride = u64::from(record.stride.max(1));
+    for cell in 0..count {
+        let at = record.host_start.saturating_add(host_offset(
+            record,
+            offset.saturating_add(cell.saturating_mul(stride)),
+        ));
+        if !desc_host_readable(at as usize, 32) {
+            continue;
+        }
+        // SAFETY: the host cell was checked readable for 32 bytes.
+        let words = unsafe { std::ptr::read_unaligned(at as *const [u32; 8]) };
+        if descriptor_names_va_zero(words) {
+            let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+            if n < 64 {
+                eprintln!("NULL-DESC {label} cell={cell} host={at:#x} words={words:08x?}");
+            }
+        }
+    }
+}
+
 fn translate_mirrored_cell(
     console: &[u32],
     dst: u64,
@@ -12812,6 +12848,18 @@ mod desc_translate_tests {
             super::cbv_upload_location(0x56d00000000, 0, 0x20000, 0x10000),
             None
         );
+    }
+
+    #[test]
+    fn a_descriptor_with_a_zero_va_and_a_size_is_named() {
+        // dred-frame4's class: a descriptor whose GPU VA is 0 but whose size or
+        // format word is not. A genuine null descriptor is all zero and is not
+        // named; a real VA is not named.
+        assert!(super::descriptor_names_va_zero([0, 0, 0x10, 1, 0, 0, 0, 0]));
+        assert!(!super::descriptor_names_va_zero([0u32; 8]));
+        assert!(!super::descriptor_names_va_zero([
+            0x1000, 0, 0, 0, 0, 0, 0, 0
+        ]));
     }
 
     #[test]
