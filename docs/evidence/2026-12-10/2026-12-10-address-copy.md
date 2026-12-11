@@ -1171,3 +1171,20 @@ Next: find host-side writes into title-allocated buffers by length (our HLE copy
 host-sized data into title memory, or a title API whose out-size we mis-state), rather
 than any further descriptor-address theory. No fix yet; this is the first evidence that
 identifies the faulting subsystem (title CRT heap, not GPU memory).
+
+### Out-parameter audit: ResourceAllocationInfo is 16 bytes and correct (2026-12-11)
+
+Checked the first of the out-struct suspects: `D3D12_RESOURCE_ALLOCATION_INFO` in
+d3d12.h is `{UINT64 SizeInBytes; UINT64 Alignment;}` - 16 bytes (the Format/offset
+fields are in `..._INFO1`, a different struct), matching our `ResourceAllocationInfo`
+and the "room for the 16-byte result" comment at d3d12_xs.rs:18153. No overrun there.
+
+Also corrected a reading: the allocator's `rsi = 0xffffffff00000000` is `movabs` - a
+constant tag mask in a lock-free tagged free list, not corrupt data. The fault is
+`[rdi + r9]` with rdi = index x stride and r9 the heap base, i.e. an out-of-range
+free-list index, not a poisoned tag.
+
+Not done in this turn (budget): the hardware data-breakpoint probe on the heap word
+(r9 + index*stride) and the rest of the out-param audit (GetCopyableFootprints out
+arrays, CheckFeatureSupport forwarding, adapter desc copies, string copies). Those
+remain the next measurements; no fix, no bench, no pair this round.
