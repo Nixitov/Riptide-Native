@@ -904,3 +904,23 @@ fixed and the run now stops on a title assertion, not on validation.
 
 Next: `cdbX64 -z <dmp> -c ".ecxr; kc 40; q"` on the kept dump to name the title RVA
 and what it asserts, then one fix and the GBV/control/pair sequence.
+
+### The frame-8 int3 is the title's, and predates the console sizes (2026-12-11)
+
+`cdbX64 -z pertype-gbv150/temp/f1b1c7c3...dmp -c ".ecxr; r; kc 40; q"`:
+rip `game_scarlett_master.exe+0x1cf336c`, `int 3`, r12=0x20 (32), r13=0xb, rdi=0x02600000,
+r14=0x020f25080000 (the host descriptor-heap base). The log places it immediately after
+the first heap: `D3D12-DESC placement address=0x31ad0000 size=39845888 expected=79691776
+placed=false` and `D3D12-DESC heap created ... kind=0 count=1245184 ... start=0x20f25080000`
+(an unplaced heap whose CPU base is a host address), then `INT3-UNKNOWN`.
+
+It is not new and not caused by the console sizes: every WARP run on disk has BREAKPOINT
+frames, including those before e5e0a733 - kindskip2 31, kindnote 29, state 29, nullstate 29,
+offsets 29, trace 29, incr2 29, console-size 45, pertype 45. Every one of those also had
+`RIPTIDE_D3D12_DEBUG=1`. The discriminating variable is therefore the debug layer, not the
+size table; the next run is a control 600 with GBV off, which would separate a title assert
+on our returned host CPU handle from a debug-layer-only int3.
+
+For the real-GPU default path: the console table (32/16/128/128) is now what the title is
+told on every device, which is the console fact; the host values were only ever diagnostic.
+No fix was made this round.
