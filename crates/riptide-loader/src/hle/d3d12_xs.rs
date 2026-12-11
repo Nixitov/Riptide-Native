@@ -6380,6 +6380,13 @@ fn host_increment(kind: u32) -> u64 {
     value
 }
 
+/// The size of one HOST descriptor in record's heap. `record.stride` is the
+/// console stride (the title's cells); host memory is stepped and copied by
+/// this instead (WARP: 64 for views while the console cell is 32).
+fn host_stride(record: &HeapRecord) -> u64 {
+    host_increment(record.kind).max(1)
+}
+
 /// The host address for a console byte offset inside record's heap.
 fn host_offset(record: HeapRecord, console_offset: u64) -> u64 {
     let stride = u64::from(console_stride(record.kind).max(1));
@@ -17072,14 +17079,15 @@ extern "system" fn copy_descriptors(
                 continue;
             };
             let dst_stride = u64::from(dst_record.stride.max(1));
-            let src_stride = u64::from(src_record.stride.max(1));
             let index = dst_starts[range].saturating_sub(dst_record.start) / dst_stride;
             let count = if dst_sizes[range] == u32::MAX {
                 u64::from(dst_record.logical_count).saturating_sub(index)
             } else {
                 u64::from(dst_sizes[range])
             };
-            let bytes = count.saturating_mul(src_stride);
+            // Host descriptors are copied whole: the host increment, not the
+            // console stride the index above is in.
+            let bytes = count.saturating_mul(host_stride(src_record));
             if bytes != 0
                 && desc_readable(src_host_range as usize, bytes as usize)
                 && desc_readable(dst_host[range] as usize, bytes as usize)
@@ -17156,8 +17164,8 @@ extern "system" fn copy_descriptors(
                 src_host[range],
                 dst_host[range],
                 count,
-                u64::from(src_record.stride.max(1)),
-                u64::from(dst_record.stride.max(1)),
+                host_stride(src_record),
+                host_stride(dst_record),
             );
         }
     }
@@ -17169,13 +17177,11 @@ extern "system" fn copy_descriptors(
         let Some(&src_base) = src_host.get(range) else {
             continue;
         };
-        let src_stride = u64::from(
-            src_records
-                .get(range)
-                .map_or(1, |record| record.stride.max(1)),
-        );
-        let dst_stride = u64::from(dst_record.stride.max(1));
-        let index = dst_starts[range].saturating_sub(dst_record.start) / dst_stride;
+        // Host addresses step by the host increment; the index is console.
+        let src_stride = src_records.get(range).map_or(1, host_stride);
+        let index = dst_starts[range].saturating_sub(dst_record.start)
+            / u64::from(dst_record.stride.max(1));
+        let dst_stride = host_stride(dst_record);
         let count = if dst_sizes[range] == u32::MAX {
             u64::from(dst_record.logical_count).saturating_sub(index)
         } else {
@@ -17209,7 +17215,7 @@ extern "system" fn copy_descriptors(
         for cell in 0..count.min(64) {
             frame_graph_note_cell_writer(
                 dst.saturating_add(cell.saturating_mul(stride)),
-                host.saturating_add(cell.saturating_mul(stride)),
+                host.saturating_add(cell.saturating_mul(host_stride(record))),
                 "CopyDescriptors",
                 src,
             );
@@ -17258,7 +17264,7 @@ extern "system" fn copy_descriptors_simple(
     if src_record.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0 {
         // A shader-visible heap is CPU write-only and cannot be a
         // CopyDescriptors source (debug layer #654): copy the host bytes.
-        let bytes = u64::from(count).saturating_mul(u64::from(src_record.stride.max(1)));
+        let bytes = u64::from(count).saturating_mul(host_stride(&src_record));
         if bytes != 0
             && desc_readable(src_host as usize, bytes as usize)
             && desc_readable(dst_host as usize, bytes as usize)
@@ -17289,8 +17295,9 @@ extern "system" fn copy_descriptors_simple(
         });
     }
     // The destination cells now name the source cells' uploads (or none).
-    let copy_stride = u64::from(dst_record.stride.max(1));
-    let src_stride = u64::from(src_record.stride.max(1));
+    // Host cell addresses: the host increment, not the console stride.
+    let copy_stride = host_stride(&dst_record);
+    let src_stride = host_stride(&src_record);
     if desc_records_enabled() {
         copy_record_cells(
             src as u64,
