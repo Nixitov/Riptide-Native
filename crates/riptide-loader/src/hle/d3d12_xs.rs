@@ -7550,7 +7550,11 @@ fn note_tail_table_kind(
             .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
             .map(|(_, kind)| *kind);
         let kind = cell_kind_for(heap_kind, cell, srv_cells, declared);
-        map.insert(base.saturating_add(cell), (kind, declared));
+        let index = base.saturating_add(cell);
+        map.insert(index, (kind, declared));
+        if plan_probe_window_contains(watched_descriptor_offset(), index.saturating_mul(stride)) {
+            eprintln!("DESC-TAIL-NOTE index={index} kind={kind:?} declared={declared:?}");
+        }
     }
 }
 
@@ -7690,6 +7694,11 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
     crate::hle::cpu_profile::note_tail_page_seen();
     let copy_start = Instant::now();
     if !desc_readable(page as usize, len) {
+        if watched_descriptor_offset().is_some_and(|watch| {
+            page == record.start.saturating_add(watch) & !(TAIL_PAGE_BYTES - 1)
+        }) {
+            eprintln!("DESC-TAIL-WATCH page={page:#x} unreadable len={len:#x}");
+        }
         crate::hle::cpu_profile::note_tail_skip_unreadable();
         return;
     }
@@ -7731,11 +7740,15 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
             let start = at + index * 4;
             *word = u32::from_le_bytes(bytes[start..start + 4].try_into().expect("four bytes"));
         }
-        if words.iter().all(|&word| word == 0) {
-            continue;
-        }
         let cell_byte = page.saturating_sub(record.start) + cell * stride;
         let index = cell_byte / stride;
+        let watched_cell = plan_probe_window_contains(watched_descriptor_offset(), cell_byte);
+        if words.iter().all(|&word| word == 0) {
+            if watched_cell {
+                eprintln!("DESC-TAIL-WATCH index={index} cell_byte={cell_byte:#x} zero");
+            }
+            continue;
+        }
         // The table that contains this cell names its register type. The map
         // is persistent, so a table bound in an earlier submit still counts;
         // a cell no bind ever named falls back to this bind's range type.
@@ -7773,10 +7786,25 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
             .is_some_and(|(_, old)| old[at..at + 32] == bytes[at..at + 32])
         {
             crate::hle::cpu_profile::note_tail_skip_cell_unchanged();
+            if watched_cell {
+                eprintln!("DESC-TAIL-WATCH index={index} cell_byte={cell_byte:#x} unchanged");
+            }
             continue;
         }
         crate::hle::cpu_profile::note_tail_cell_changed();
-        write_tail_cell(host_cell, words, kind, declared, in_table);
+        let plan = write_tail_cell(host_cell, words, kind, declared, in_table);
+        if watched_cell {
+            let mut written = [0u32; 8];
+            if desc_host_readable(host_cell as usize, 32) {
+                // SAFETY: the host cell was checked readable for 32 bytes.
+                written = unsafe { std::ptr::read_unaligned(host_cell as *const [u32; 8]) };
+            }
+            eprintln!(
+                "DESC-TAIL-WATCH index={index} cell_byte={cell_byte:#x} kind={kind:?} declared={declared:?} in_table={in_table} plan={} title={words:08x?} host={written:08x?} recorded={:?}",
+                plan.label(),
+                recorded_cell_kind(written)
+            );
+        }
         translated += 1;
     }
     let lock_start = Instant::now();
