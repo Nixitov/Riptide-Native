@@ -229,6 +229,43 @@ barrier/view state across the first two complete frames, where the known
 527/1003 state classes repeat. No behavioral guess was committed: the previous
 tail-kind, VA-0 and release hypotheses are all refuted by measurement.
 
+## The trigger is ResourceDescriptorHeap indexing: a WARP JIT limit
+
+Inverse bisect: execute exactly one work id, skip all others (`184a3bd0` adds
+`RIPTIDE_SHADER_DUMP=<dir>`, which writes each bound stage's DXIL).
+
+| only id | draw (vs/ps) | result |
+|---|---|---|
+| 3 | vs3035/ps1983, no sampling | **STOP 6 clean** |
+| 5 | vs3035/ps1983 | clean |
+| 6 | vs2619/ps2949 | removal frame 4 |
+| 7 | vs4577/ps3321 (composite) | removal frame 4 |
+| none | — | clean |
+
+`dxc -dumpbin` on the dumped stages: the triggering shaders carry
+`; Note: shader requires additional functionality: Resource descriptor heap
+indexing`; the clean ones do not.
+
+```text
+ps-1983 (clean)   1983 0067A1CF...CEE41
+ps-2949 (trigger) 2949 6973A71B...690D28   Resource descriptor heap indexing
+ps-3321 (trigger) 3321 C6F3FAF2...F63346A  Resource descriptor heap indexing
+vs-2619 (clean)   2619 AC3DB6AD...7EFF8
+vs-3035 (clean)   3035 AEF6F42C...859A0
+vs-4577 (trigger) 4577 EE614EE8...F38CF1440 Resource descriptor heap indexing
+```
+
+The DXIL is valid (dxc disassembles it without errors; the D3D12 PSO was created
+and the debug layer reported no shader error). The crash is a null read inside
+WARP's module-less JIT on a worker thread. Conclusion: **WARP fails on the first
+draw whose PSO contains a shader using SM 6.6 `ResourceDescriptorHeap` dynamic
+indexing**. That is a WARP JIT limitation with valid DXIL, not a descriptor or
+lifetime defect of the port; the same draws ran on the real GPU. WARP is a
+usable bench only up to the first heap-indexing draw; control 600, GBV 150 and
+the records pair at 600 are unattainable on WARP until a WARP-only non-heap
+path exists (root descriptors or descriptor records).
+
+
 
 
 
