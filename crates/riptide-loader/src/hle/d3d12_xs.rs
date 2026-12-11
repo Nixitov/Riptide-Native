@@ -6392,20 +6392,32 @@ fn host_increment(kind: u32) -> u64 {
         return value;
     }
     let device = desc_host_device() as *mut c_void;
-    let value = if device.is_null() {
-        32
-    } else {
-        let get = unsafe {
-            host_method::<HostDescriptorIncrement>(
-                device,
-                pc::device::GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE,
-            )
-        };
-        // SAFETY: a live host device and a heap type.
-        u64::from(unsafe { get(device, kind) }).max(1)
+    if device.is_null() {
+        // No device answered: the 32 fallback is not its answer. Caching it in
+        // production would pin 32 for a kind whose real increment differs (WARP
+        // reports 8 for DSV), and every later host offset of that kind would be
+        // wrong. Tests seed it so their fake heaps stay deterministic.
+        #[cfg(test)]
+        slot.store(32, Ordering::Relaxed);
+        return 32;
+    }
+    let get = unsafe {
+        host_method::<HostDescriptorIncrement>(
+            device,
+            pc::device::GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE,
+        )
     };
-    slot.store(value, Ordering::Relaxed);
-    value
+    // SAFETY: a live host device and a heap type.
+    let probed = unsafe { get(device, kind) };
+    let value = increment_to_cache(true, probed).expect("a device answered");
+    slot.store(u64::from(value), Ordering::Relaxed);
+    u64::from(value)
+}
+
+/// The increment to cache after a probe: none when no device answered, else the
+/// probed value clamped to 1. A cached fallback would outlive the missing device.
+fn increment_to_cache(device_present: bool, probed: u32) -> Option<u32> {
+    device_present.then(|| probed.max(1))
 }
 
 /// The size of one HOST descriptor in record's heap. `record.stride` is the
@@ -6419,6 +6431,14 @@ fn host_stride(record: &HeapRecord) -> u64 {
 fn host_offset(record: HeapRecord, console_offset: u64) -> u64 {
     let stride = u64::from(console_stride(record.kind).max(1));
     (console_offset / stride).saturating_mul(host_increment(record.kind))
+}
+
+/// The bytes of one host descriptor the title shadow receives: one host
+/// increment, never more (the host cell is that wide). The title's cell is the
+/// console stride (RTV/DSV 128), so the copy is bounded by the smaller; copying
+/// the console stride from an 8-byte DSV host cell reads past its neighbours.
+fn shadow_copy_bytes(host_increment: u64, console_stride: u32) -> usize {
+    usize::try_from(host_increment.min(u64::from(console_stride))).unwrap_or(32)
 }
 /// Map a title CPU descriptor handle to the host CPU handle for a descriptor
 /// copy that may land past the placed shadow. The translated shader indexes
@@ -13351,6 +13371,46 @@ mod desc_translate_tests {
     }
 
     #[test]
+    fn a_missing_device_does_not_pin_the_host_increment() {
+        // The 32 fallback must not be cached: a later real device reports the
+        // true increment (WARP says 8 for DSV), and a pinned 32 makes every host
+        // descriptor offset of that kind wrong.
+        assert_eq!(super::increment_to_cache(false, 32), None);
+        assert_eq!(super::increment_to_cache(true, 8), Some(8));
+        assert_eq!(super::increment_to_cache(true, 0), Some(1));
+    }
+
+    #[test]
+    fn a_missing_device_does_not_pin_the_host_offset() {
+        let record = super::HeapRecord {
+            start: 0x1000_0000,
+            host_start: 0x2000_0000,
+            kind: 0,
+            stride: 32,
+            ..super::HeapRecord::default()
+        };
+        // With no device the fallback is 32; with a device whose increment is 64
+        // the same console cell maps to twice the host offset.
+        assert_eq!(super::host_offset(record, 0x40), 0x40);
+        super::TEST_INCREMENT.store(64, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(super::host_offset(record, 0x40), 0x80);
+        super::TEST_INCREMENT.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_title_shadow_copies_only_the_host_descriptor_bytes() {
+        // copy_view_to_shadow must never read past one host descriptor: the host
+        // increment is the descriptor's size (WARP DSV 8, NVIDIA views 32), while
+        // the title's cell is the console stride (RTV/DSV 128). Copying 128 from
+        // an 8-byte host cell reads neighbours and can pass the heap end.
+        assert_eq!(super::shadow_copy_bytes(8, 128), 8);
+        assert_eq!(super::shadow_copy_bytes(32, 32), 32);
+        assert_eq!(super::shadow_copy_bytes(64, 32), 32);
+        assert_eq!(super::shadow_copy_bytes(16, 16), 16);
+        assert_eq!(super::shadow_copy_bytes(128, 128), 128);
+    }
+
+    #[test]
     fn a_descriptor_naming_gpu_va_zero_is_a_null_not_a_view() {
         // dred-frame4: the frame-4 WARP JIT AV reads address 0. The tail cell
         // holds a recorded view whose base is 0 (host words [0,0,0,0x10]); a
@@ -16823,12 +16883,13 @@ fn copy_view_to_shadow(record: HeapRecord, host_handle: u64, handle: u64) {
         }
     }
     // SAFETY: the host heap slot and the title's shadow are both committed
-    // CPU memory, `stride` bytes each.
+    // CPU memory; the host descriptor is one host increment wide and the copy
+    // is bounded by it (the title cell is the larger console stride).
     unsafe {
         std::ptr::copy_nonoverlapping(
             host_handle as *const u8,
             handle as *mut u8,
-            usize::try_from(console_stride(record.kind)).unwrap_or(32),
+            shadow_copy_bytes(host_increment(record.kind), console_stride(record.kind)),
         )
     };
 }
