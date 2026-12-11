@@ -974,6 +974,7 @@ mod tail_sync_tests {
             count: 4,
             declared: 1,
             srv_cells: None,
+            uav_cells: None,
         }
     }
 
@@ -2476,6 +2477,8 @@ struct TableRangeInfo {
     counts: Vec<u32>,
     /// Per root parameter, the descriptor offsets whose range type is SRV (0).
     srv_cells: Vec<Vec<u16>>,
+    /// Per root parameter, the descriptor offsets whose range type is UAV (2).
+    uav_cells: Vec<Vec<u16>>,
 }
 
 fn root_table_ranges() -> &'static Mutex<HashMap<usize, TableRangeInfo>> {
@@ -2522,6 +2525,7 @@ fn table_range_counts(desc: &HostRootSignatureDesc, object: usize) -> TableRange
         let (total, cells) = srv_range_cells(&entries);
         info.counts.push(total);
         info.srv_cells.push(cells);
+        info.uav_cells.push(uav_range_cells(&entries));
     }
     info
 }
@@ -2561,6 +2565,30 @@ fn srv_range_cells(ranges: &[[u32; 5]]) -> (u32, Vec<u16>) {
         append = append.saturating_add(if count == u32::MAX { 32 } else { count });
     }
     (total, cells)
+}
+
+/// The table cells whose range type is UAV (2). A UAV cell is written by the
+/// shader; the record path must not rebuild it as a read-only view.
+fn uav_range_cells(ranges: &[[u32; 5]]) -> Vec<u16> {
+    let mut cells = Vec::new();
+    let mut append = 0u32;
+    for &[range_type, count, _base, _space, offset] in ranges {
+        let start = if offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
+            append
+        } else {
+            offset
+        };
+        if range_type == 2 {
+            let length = if count == u32::MAX { 32 } else { count.min(32) };
+            for index in 0..length {
+                if let Ok(cell) = u16::try_from(start.saturating_add(index)) {
+                    cells.push(cell);
+                }
+            }
+        }
+        append = append.saturating_add(if count == u32::MAX { 32 } else { count });
+    }
+    cells
 }
 
 #[cfg(test)]
@@ -6658,7 +6686,7 @@ fn entry_plan(
                 declared,
             )
         }
-        descriptor_record::ViewDesc::View { base, words, .. } => {
+        descriptor_record::ViewDesc::View { base, role, words } => {
             let Some((pointer, offset, _gpu, _size)) = resource_for_console_gpu(base) else {
                 descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
                 return HostCellPlan::Null;
@@ -6670,9 +6698,15 @@ fn entry_plan(
                 return HostCellPlan::Null;
             }
             descriptor_record::ENTRY_RESOLVES.fetch_add(1, Ordering::Relaxed);
-            HostCellPlan::EntrySrv {
-                pointer: pointer as usize,
-                words,
+            match role {
+                descriptor_record::ViewRole::Srv => HostCellPlan::EntrySrv {
+                    pointer: pointer as usize,
+                    words,
+                },
+                descriptor_record::ViewRole::Uav => HostCellPlan::EntryUav {
+                    pointer: pointer as usize,
+                    words,
+                },
             }
         }
     }
@@ -6710,6 +6744,7 @@ fn record_kind_byte(kind: CellKind) -> u8 {
     match kind {
         CellKind::Cbv => 0,
         CellKind::Srv => 1,
+        CellKind::Uav => 3,
         CellKind::Other => 2,
     }
 }
@@ -6923,7 +6958,7 @@ fn mirror_table_range(
     count: u64,
     declared: u64,
 ) -> (u64, Vec<u64>) {
-    mirror_table_range_typed(record, offset, count, declared, None, &[])
+    mirror_table_range_typed(record, offset, count, declared, None, None, &[])
 }
 
 /// The readable sub-runs of `[address, address+len)`: one probe per region (a
@@ -7117,6 +7152,7 @@ fn mirror_table_range_typed(
     count: u64,
     declared: u64,
     srv_cells: Option<&[u16]>,
+    uav_cells: Option<&[u16]>,
     buffer_kinds: &[(u32, riptide_shader::emit::BufferKind)],
 ) -> (u64, Vec<u64>) {
     // The check (desc_readable) and the copies below must see the same page
@@ -7207,7 +7243,7 @@ fn mirror_table_range_typed(
             .iter()
             .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
             .map(|(_, kind)| *kind);
-        let cell_kind = cell_kind_for(record.kind, cell, srv_cells, buffer_kind);
+        let cell_kind = cell_kind_for(record.kind, cell, srv_cells, uav_cells, buffer_kind);
         if desc_records_enabled() {
             // A record is not a console descriptor: it must never be copied into
             // the host cell as bytes. The resolver writes the host view of the
@@ -7514,6 +7550,24 @@ fn root_srv_cells(this: *mut ListObject, label: &str, slot: usize) -> Option<Vec
         .and_then(|info| info.srv_cells.get(slot).cloned())
 }
 
+/// The table cells whose root range type is UAV for `slot` (`None`: the root
+/// signature was not read).
+fn root_uav_cells(this: *mut ListObject, label: &str, slot: usize) -> Option<Vec<u16>> {
+    // SAFETY: the caller checked the list is non-null and live.
+    let root = unsafe {
+        if label == "compute table" {
+            (*this).title_compute_root
+        } else {
+            (*this).title_graphics_root
+        }
+    };
+    root_table_ranges()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&(root as usize))
+        .and_then(|info| info.uav_cells.get(slot).cloned())
+}
+
 /// The last heap cell a bound table names: its base cell plus the mirrored
 /// range. The title's logical heap is larger than the host cap, so this is the
 /// highest index a translated shader can be asked to read through a root table.
@@ -7549,6 +7603,8 @@ struct TailBind {
     /// The table's SRV cells (None: the root signature was not read). A cell
     /// not listed is a CBV/UAV cell and a V# there becomes a host CBV.
     srv_cells: Option<Vec<u16>>,
+    /// The table's UAV cells: written by the shader, never rebuilt as read-only.
+    uav_cells: Option<Vec<u16>>,
 }
 
 const TAIL_BIND_CAP: usize = 64;
@@ -7611,9 +7667,10 @@ fn note_tail_table_kind(
     range: u64,
     stride: u64,
     srv_cells: Option<&[u16]>,
+    uav_cells: Option<&[u16]>,
     buffer_kinds: &[(u32, riptide_shader::emit::BufferKind)],
 ) {
-    if srv_cells.is_none() && buffer_kinds.is_empty() {
+    if srv_cells.is_none() && uav_cells.is_none() && buffer_kinds.is_empty() {
         return;
     }
     let stride = stride.max(1);
@@ -7629,7 +7686,7 @@ fn note_tail_table_kind(
             .iter()
             .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
             .map(|(_, kind)| *kind);
-        let kind = cell_kind_for(heap_kind, cell, srv_cells, declared);
+        let kind = cell_kind_for(heap_kind, cell, srv_cells, uav_cells, declared);
         let index = base.saturating_add(cell);
         map.insert(index, (kind, declared));
         if plan_probe_window_contains(watched_descriptor_offset(), index.saturating_mul(stride)) {
@@ -7689,6 +7746,7 @@ fn sync_tail_binds() {
             bind.count,
             bind.declared,
             bind.srv_cells.as_deref(),
+            bind.uav_cells.as_deref(),
             &[],
         );
         crate::hle::cpu_profile::note_tail_mirror(micros(mirror_start.elapsed()));
@@ -7699,7 +7757,13 @@ fn sync_tail_binds() {
         // each page once per submit, however many binds share it.
         let page = (record.start.saturating_add(bind.offset)) & !(TAIL_PAGE_BYTES - 1);
         if pages.insert(page) {
-            sync_tail_page(record, bind.offset, bind.count, bind.srv_cells.as_deref());
+            sync_tail_page(
+                record,
+                bind.offset,
+                bind.count,
+                bind.srv_cells.as_deref(),
+                bind.uav_cells.as_deref(),
+            );
         }
         let span_cells = u64::from(record.logical_count);
         let reserved = table_window_reserved_start(record);
@@ -7757,7 +7821,13 @@ fn tail_page_unchanged(previous: Option<&(u64, Vec<u8>)>, current: &[u8], genera
 /// a host CBV (or SRV when the root range says SRV), a T# an SRV, and a cell
 /// that decodes as neither a null of the same kind. Only cells that changed
 /// since the previous submit are written.
-fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option<&[u16]>) {
+fn sync_tail_page(
+    record: HeapRecord,
+    offset: u64,
+    count: u64,
+    srv_cells: Option<&[u16]>,
+    uav_cells: Option<&[u16]>,
+) {
     let stride = u64::from(record.stride.max(1));
     if stride != 32 {
         return;
@@ -7838,10 +7908,12 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
             cell_byte >= offset && cell_byte < offset.saturating_add(count.saturating_mul(stride));
         let in_table = table_kind.is_some() || in_bind;
         let (kind, declared) = table_kind.unwrap_or_else(|| {
-            let prefer_cbv = srv_cells.is_some_and(|cells| {
-                let local = cell_byte.saturating_sub(offset) / stride;
-                !cells.contains(&u16::try_from(local).unwrap_or(u16::MAX))
-            });
+            let local = cell_byte.saturating_sub(offset) / stride;
+            let local16 = u16::try_from(local).unwrap_or(u16::MAX);
+            if uav_cells.is_some_and(|cells| cells.contains(&local16)) {
+                return (CellKind::Uav, None);
+            }
+            let prefer_cbv = srv_cells.is_some_and(|cells| !cells.contains(&local16));
             (
                 if prefer_cbv {
                     CellKind::Cbv
@@ -7955,6 +8027,7 @@ fn note_tail_plan(plan: HostCellPlan) {
         HostCellPlan::Buffer(..) => crate::hle::cpu_profile::note_tail_plan_buffer(),
         HostCellPlan::Constant { .. } => crate::hle::cpu_profile::note_tail_plan_buffer(),
         HostCellPlan::EntrySrv { .. } => crate::hle::cpu_profile::note_tail_plan_image(),
+        HostCellPlan::EntryUav { .. } => crate::hle::cpu_profile::note_tail_plan_image(),
         HostCellPlan::Null => crate::hle::cpu_profile::note_tail_plan_null(),
     }
 }
@@ -7990,6 +8063,7 @@ fn write_tail_cell_locked(host_cell: u64, plan: HostCellPlan, kind: CellKind, in
     }
     match kind {
         CellKind::Cbv => write_null_cbv(device, host_cell),
+        CellKind::Uav => write_null_uav(device, host_cell),
         CellKind::Srv | CellKind::Other => write_null_srv(device, host_cell),
     }
 }
@@ -8002,6 +8076,7 @@ enum TailCell {
     NullCbv,
     NullSrv,
     Other,
+    NullUav,
 }
 
 impl TailCell {
@@ -8010,6 +8085,7 @@ impl TailCell {
             TailCell::NullCbv => 1,
             TailCell::NullSrv => 2,
             TailCell::Other => 3,
+            TailCell::NullUav => 4,
         }
     }
 
@@ -8018,6 +8094,7 @@ impl TailCell {
             1 => Some(TailCell::NullCbv),
             2 => Some(TailCell::NullSrv),
             3 => Some(TailCell::Other),
+            4 => Some(TailCell::NullUav),
             _ => None,
         }
     }
@@ -8101,6 +8178,7 @@ fn tail_null_skip(current: Option<TailCell>, want: TailCell) -> bool {
         None => true,
         Some(TailCell::NullCbv) => true,
         Some(TailCell::NullSrv) => want == TailCell::NullSrv,
+        Some(TailCell::NullUav) => want == TailCell::NullUav,
         Some(TailCell::Other) => false,
     }
 }
@@ -8146,6 +8224,34 @@ fn write_null_srv(device: *mut c_void, dst: u64) {
         )
     };
     note_tail_cell_state(dst, TailCell::NullSrv);
+    crate::hle::cpu_profile::note_tail_null();
+}
+
+/// Write a null buffer UAV: dimension BUFFER, no elements, format 0. Used when a
+/// UAV-range cell decodes to something the host cannot serve as a UAV.
+fn write_null_uav(device: *mut c_void, dst: u64) {
+    if tail_null_skip(tail_cell_state(dst), TailCell::NullUav) {
+        crate::hle::cpu_profile::note_tail_null_skipped();
+        return;
+    }
+    // D3D12_UNORDERED_ACCESS_VIEW_DESC: Format, ViewDimension=BUFFER, Buffer{}.
+    let mut desc = [0u32; 10];
+    desc[1] = 1; // D3D12_UAV_DIMENSION_BUFFER
+    let create =
+        unsafe { host_method::<HostCreateUav>(device, pc::device::CREATE_UNORDERED_ACCESS_VIEW) };
+    // VIEW-CREATE-ALLOWED: null descriptor
+    // SAFETY: a live device, a null resource and counter, the zeroed buffer
+    // description and a host descriptor cell.
+    unsafe {
+        create(
+            device,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            desc.as_ptr().cast(),
+            dst,
+        )
+    };
+    note_tail_cell_state(dst, TailCell::NullUav);
     crate::hle::cpu_profile::note_tail_null();
 }
 
@@ -8212,6 +8318,13 @@ fn mirror_bound_table(
     }
     let range = declared.clamp(4, 32);
     let srv_cells = root_srv_cells(this, label, slot);
+    // UAV ranges only matter when records can be resolved; with the switch off
+    // the cell is treated exactly as before.
+    let uav_cells = if desc_records_enabled() {
+        root_uav_cells(this, label, slot)
+    } else {
+        None
+    };
     let buffer_kinds = native
         .binding
         .pipeline
@@ -8222,6 +8335,7 @@ fn mirror_bound_table(
         range,
         u64::from(record.stride.max(1)),
         srv_cells.as_deref(),
+        uav_cells.as_deref(),
         &buffer_kinds,
     );
     if tail_bind_in_place(record, offset, range) {
@@ -8234,6 +8348,7 @@ fn mirror_bound_table(
                 count: range,
                 declared,
                 srv_cells: srv_cells.clone(),
+                uav_cells: uav_cells.clone(),
             });
     }
     {
@@ -8389,7 +8504,14 @@ fn mirror_bound_table(
         TWIN_VIEW_ZERO_LIST.fetch_add(1, Ordering::Relaxed);
     }
     let cached = mirrored_this_frame(record, offset, range);
-    log_watched_table_plan(record, offset, range, srv_cells.as_deref(), &buffer_kinds);
+    log_watched_table_plan(
+        record,
+        offset,
+        range,
+        srv_cells.as_deref(),
+        uav_cells.as_deref(),
+        &buffer_kinds,
+    );
     note_null_descriptors(record, offset, range, label);
     let (mirrored, skipped) = if cached {
         (0, Vec::new())
@@ -8400,6 +8522,7 @@ fn mirror_bound_table(
             range,
             declared,
             srv_cells.as_deref(),
+            uav_cells.as_deref(),
             &buffer_kinds,
         )
     };
@@ -10164,6 +10287,7 @@ fn recorded_cell_kind(words: [u32; 8]) -> Option<CellKind> {
         Some(0) => Some(CellKind::Cbv),
         Some(1) => Some(CellKind::Srv),
         Some(2) => Some(CellKind::Other),
+        Some(3) => Some(CellKind::Uav),
         _ => None,
     }
 }
@@ -10176,6 +10300,7 @@ fn plan_creates_kind(plan: HostCellPlan, kind: CellKind) -> Option<CellKind> {
         HostCellPlan::Image(..) | HostCellPlan::SrvRecord(_) | HostCellPlan::EntrySrv { .. } => {
             Some(CellKind::Srv)
         }
+        HostCellPlan::EntryUav { .. } => Some(CellKind::Uav),
         HostCellPlan::Buffer(..) | HostCellPlan::Rebuild(..) | HostCellPlan::Constant { .. } => {
             Some(kind)
         }
@@ -11844,6 +11969,8 @@ enum HostCellPlan {
     /// A stored texture view description, recreated against the resource current
     /// at the record's console VA (slice 3b).
     EntrySrv { pointer: usize, words: [u32; 12] },
+    /// A stored UAV description (slice 3c/UAV), recreated the same way.
+    EntryUav { pointer: usize, words: [u32; 12] },
     /// Nothing matched.
     Null,
 }
@@ -11859,6 +11986,7 @@ impl HostCellPlan {
             Self::Buffer(..) => "buffer",
             Self::Constant { .. } => "constant",
             Self::EntrySrv { .. } => "entry-srv",
+            Self::EntryUav { .. } => "entry-uav",
             Self::Null => "null",
         }
     }
@@ -11870,13 +11998,14 @@ impl HostCellPlan {
 enum CellKind {
     Cbv,
     Srv,
+    Uav,
     Other,
 }
 
 impl CellKind {
     fn heap_kind(self) -> Option<u32> {
         match self {
-            Self::Cbv | Self::Srv => Some(0),
+            Self::Cbv | Self::Srv | Self::Uav => Some(0),
             Self::Other => None,
         }
     }
@@ -11889,13 +12018,19 @@ fn cell_kind_for(
     heap_kind: u32,
     cell: u64,
     srv_cells: Option<&[u16]>,
+    uav_cells: Option<&[u16]>,
     buffer_kind: Option<riptide_shader::emit::BufferKind>,
 ) -> CellKind {
+    let cell16 = u16::try_from(cell).unwrap_or(u16::MAX);
+    // The root range type is authoritative for UAVs: a cell in a UAV range is
+    // written by the shader, whatever the pack says about its reads.
+    if uav_cells.is_some_and(|cells| cells.contains(&cell16)) {
+        return CellKind::Uav;
+    }
     if buffer_kind == Some(riptide_shader::emit::BufferKind::Cbv) {
         return CellKind::Cbv;
     }
-    let prefer_cbv = heap_kind == 0
-        && srv_cells.is_some_and(|cells| !cells.contains(&u16::try_from(cell).unwrap_or(u16::MAX)));
+    let prefer_cbv = heap_kind == 0 && srv_cells.is_some_and(|cells| !cells.contains(&cell16));
     match heap_kind {
         0 if prefer_cbv => CellKind::Cbv,
         0 => CellKind::Srv,
@@ -11995,6 +12130,7 @@ fn null_if_gpu_va_zero(plan: HostCellPlan) -> HostCellPlan {
         HostCellPlan::Constant { address, .. } => address == 0,
         HostCellPlan::Image(image, _) => image.base == 0,
         HostCellPlan::EntrySrv { .. } => false,
+        HostCellPlan::EntryUav { .. } => false,
         HostCellPlan::Copy(_) | HostCellPlan::HostBytes(_) | HostCellPlan::SrvRecord(_) => false,
         HostCellPlan::Null => false,
     };
@@ -12249,7 +12385,7 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
         HostCellPlan::Buffer(buffer, buffer_kind) => match kind {
             CellKind::Cbv => create_decoded_cbv_view(dst, &buffer),
             CellKind::Srv => create_decoded_buffer_view(dst, &buffer, buffer_kind),
-            CellKind::Other => false,
+            CellKind::Other | CellKind::Uav => false,
         },
         HostCellPlan::Rebuild(view, shader_kind) => match kind {
             CellKind::Cbv => create_decoded_cbv_view(dst, &rebuild_cbv_desc(&view)),
@@ -12258,7 +12394,7 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
                 &rebuild_srv_desc(&view, shader_kind),
                 Some(shader_kind),
             ),
-            CellKind::Other => false,
+            CellKind::Other | CellKind::Uav => false,
         },
         HostCellPlan::Constant {
             address,
@@ -12278,7 +12414,7 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
                 },
                 buffer_kind,
             ),
-            CellKind::Other => false,
+            CellKind::Other | CellKind::Uav => false,
         },
         HostCellPlan::EntrySrv { pointer, words } => {
             let device = desc_host_device();
@@ -12325,6 +12461,51 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
                 true
             }
         }
+        HostCellPlan::EntryUav { pointer, words } => {
+            let device = desc_host_device();
+            let resource = pointer as *mut ResourceObject;
+            // SAFETY: the plan carries a live registry wrapper; the cell was
+            // checked readable by the caller.
+            let (host, title, desc, bytes) = unsafe {
+                (
+                    (*resource).host,
+                    (*resource).title_address,
+                    (*resource).desc,
+                    (*resource).host_bytes.max(1),
+                )
+            };
+            if device == 0 || host.is_null() {
+                crate::hle::cpu_profile::note_tail_fail_no_resource();
+                false
+            } else if create_host_view_staged(
+                device as *mut c_void,
+                HostViewKind::Uav,
+                host,
+                words.as_ptr().cast(),
+                dst,
+                bytes,
+                "entry-uav",
+            )
+            .is_none()
+            {
+                crate::hle::cpu_profile::note_tail_fail_validator();
+                false
+            } else {
+                // SAFETY: the destination cell was checked readable for 32 bytes.
+                let written = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
+                note_host_cell(
+                    written,
+                    SrvRecord {
+                        host: host as usize,
+                        title,
+                        desc,
+                        view: None,
+                    },
+                );
+                note_named_cell(dst, written, host as usize);
+                true
+            }
+        }
         HostCellPlan::Null => false,
     };
     if wrote && desc_host_readable(dst as usize, 32) {
@@ -12349,6 +12530,7 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
             HostCellPlan::SrvRecord(_) => crate::hle::cpu_profile::note_tail_fail_srv_record(),
             HostCellPlan::Image(..) => crate::hle::cpu_profile::note_tail_fail_image(),
             HostCellPlan::EntrySrv { .. } => crate::hle::cpu_profile::note_tail_fail_image(),
+            HostCellPlan::EntryUav { .. } => crate::hle::cpu_profile::note_tail_fail_image(),
             HostCellPlan::Buffer(..) | HostCellPlan::Constant { .. } => {
                 crate::hle::cpu_profile::note_tail_fail_buffer();
             }
@@ -12426,6 +12608,7 @@ fn log_watched_table_plan(
     offset: u64,
     range: u64,
     srv_cells: Option<&[u16]>,
+    uav_cells: Option<&[u16]>,
     buffer_kinds: &[(u32, riptide_shader::emit::BufferKind)],
 ) {
     if std::env::var_os("RIPTIDE_DESC_PLAN").is_none() {
@@ -12453,7 +12636,7 @@ fn log_watched_table_plan(
             .iter()
             .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
             .map(|(_, kind)| *kind);
-        let kind = cell_kind_for(record.kind, cell, srv_cells, buffer_kind);
+        let kind = cell_kind_for(record.kind, cell, srv_cells, uav_cells, buffer_kind);
         let plan = translate_console_cell_inner(&title_words, kind, buffer_kind, false);
         let recorded = srv_descriptors()
             .lock()
@@ -12592,6 +12775,18 @@ fn translate_mirrored_cell(
             }
             wrote
         }
+        HostCellPlan::EntryUav { pointer, .. } => {
+            crate::hle::cpu_profile::note_desc_decode_image();
+            log_decoded_descriptor(format_args!(
+                "kind=entry-uav resource={pointer:#x}",
+                pointer = pointer
+            ));
+            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            if !wrote {
+                crate::hle::cpu_profile::note_desc_decode_no_resource();
+            }
+            wrote
+        }
         HostCellPlan::Buffer(buffer, _) => {
             crate::hle::cpu_profile::note_desc_decode_buffer();
             let located = resource_containing_gpu(buffer.base)
@@ -12644,12 +12839,14 @@ static NULL_PLAN_CELLS: AtomicU64 = AtomicU64::new(0);
 enum NullView {
     Cbv,
     Srv,
+    Uav,
 }
 
 fn null_view_kind(kind: CellKind) -> NullView {
     match kind {
         CellKind::Cbv => NullView::Cbv,
         CellKind::Srv | CellKind::Other => NullView::Srv,
+        CellKind::Uav => NullView::Uav,
     }
 }
 
@@ -12677,6 +12874,7 @@ fn null_plan_requested(dst: u64, kind: CellKind) {
         match null_view_kind(kind) {
             NullView::Cbv => write_null_cbv(device as *mut c_void, dst),
             NullView::Srv => write_null_srv(device as *mut c_void, dst),
+            NullView::Uav => write_null_uav(device as *mut c_void, dst),
         }
     });
 }
@@ -12979,19 +13177,25 @@ mod desc_translate_tests {
                 0,
                 2,
                 Some(&[0, 1, 2]),
+                None,
                 Some(riptide_shader::emit::BufferKind::Cbv)
             ),
             super::CellKind::Cbv
         );
         // Without a declared kind the table range still decides.
         assert_eq!(
-            super::cell_kind_for(0, 2, Some(&[0, 1, 2]), None),
+            super::cell_kind_for(0, 2, Some(&[0, 1, 2]), None, None),
             super::CellKind::Srv
         );
         // A cell outside the SRV range is a CBV as before.
         assert_eq!(
-            super::cell_kind_for(0, 5, Some(&[0, 1, 2]), None),
+            super::cell_kind_for(0, 5, Some(&[0, 1, 2]), None, None),
             super::CellKind::Cbv
+        );
+        // A UAV range cell is written by the shader, not rebuilt as a read view.
+        assert_eq!(
+            super::cell_kind_for(0, 2, Some(&[0, 1]), Some(&[2]), None),
+            super::CellKind::Uav
         );
     }
 
@@ -13069,6 +13273,7 @@ mod desc_translate_tests {
             4,
             32,
             Some(&[0, 1, 2, 3]),
+            None,
             &[(0, riptide_shader::emit::BufferKind::Cbv)],
         );
         assert_eq!(
@@ -17091,10 +17296,19 @@ fn create_view_impl(
         );
     }
     // An SRV/UAV in a cell replaces whatever CBV named it before.
-    if desc_records_enabled() && label == "Device.CreateShaderResourceView" && !resource.is_null() {
+    let record_role = match label {
+        "Device.CreateShaderResourceView" => Some(descriptor_record::ViewRole::Srv),
+        "Device.CreateUnorderedAccessView" => Some(descriptor_record::ViewRole::Uav),
+        _ => None,
+    };
+    if desc_records_enabled()
+        && let Some(role) = record_role
+        && !resource.is_null()
+    {
         // SAFETY: `host_view_resource` accepted the wrapper above.
         let title = unsafe { (*resource).title_address };
         if title != 0
+            && role == descriptor_record::ViewRole::Srv
             && host_count >= 9
             && let Some(view) = buffer_view_from_words(&host_words[..host_count], 0)
         {
@@ -17114,9 +17328,9 @@ fn create_view_impl(
                 },
             );
         } else if title != 0 && host_count >= 6 {
-            // A texture view (slice 3b): the host D3D12 description carries no
+            // A texture/UAV view: the host D3D12 description carries no
             // resource, so it is recreated against whatever resource lives at
-            // the console VA when a list binds it.
+            // the console VA when a list binds it (slices 3b/3c).
             let mut words = [0u32; 12];
             for (slot, word) in words.iter_mut().zip(host_words.iter().take(12)) {
                 *slot = *word;
@@ -17126,7 +17340,7 @@ fn create_view_impl(
                 handle,
                 descriptor_record::ViewDesc::View {
                     base: title,
-                    role: descriptor_record::ViewRole::Srv,
+                    role,
                     words,
                 },
             );
@@ -27224,6 +27438,11 @@ extern "system" fn list_targets(
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&title)
         {
+            if desc_records_enabled() {
+                // A re-bound depth handle follows the resource current at its
+                // console VA (the DSV mapping the clears use).
+                resolve_target_view(title);
+            }
             let Some((host_handle, _record)) = view_handle("OMSetRenderTargets depth", title)
             else {
                 return E_INVALIDARG as u32 as u64;
@@ -28019,7 +28238,7 @@ fn maybe_composite_probe(
             .iter()
             .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
             .map(|(_, kind)| *kind);
-        let cell_kind = cell_kind_for(record.kind, cell, srv_cells.as_deref(), kind);
+        let cell_kind = cell_kind_for(record.kind, cell, srv_cells.as_deref(), None, kind);
         let plan = translate_console_cell_inner(&words, cell_kind, kind, false);
         let record_view = srv_descriptors()
             .lock()
@@ -28094,6 +28313,9 @@ fn maybe_composite_probe(
             ),
             HostCellPlan::EntrySrv { pointer, .. } => {
                 format!("entry-srv resource={pointer:#x}")
+            }
+            HostCellPlan::EntryUav { pointer, .. } => {
+                format!("entry-uav resource={pointer:#x}")
             }
             HostCellPlan::Null => "none".to_owned(),
         };

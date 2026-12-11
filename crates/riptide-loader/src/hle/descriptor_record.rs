@@ -77,6 +77,7 @@ const CONSTANT_SIZE_LIMIT: u32 = 1 << 15;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ViewRole {
     Srv,
+    Uav,
 }
 
 /// The description a view-record entry holds.
