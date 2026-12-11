@@ -80,6 +80,22 @@ WAVE-HOST vendor=0x10de wave_max=32
 NATIVE-PACK manifest merged=15365 failed=9258 mismatch=0 duplicate=43696 pack=497644049
 ```
 
-15,366 entries (one seed entry and 15,365 merged rows), against pack-new-16's 15,113:
-+253, the rows the two fixes translate that the refusals used to drop.
+```text
+NATIVE-PACK env switches=VICTORY_VIEW_HEAP_LIMIT=999999
+WAVE-HOST vendor=0x10de wave_max=32
+NATIVE-PACK manifest merged=15365 failed=9258 mismatch=0 duplicate=43696 pack=497644049
+
+NATIVE-PACK env switches=VICTORY_VIEW_HEAP_LIMIT=802815
+NATIVE-PACK caps=warp profile vendor=0x1414 wave=0
+NATIVE-PACK manifest merged=15390 failed=12850 mismatch=0 duplicate=77761 pack=495040633
+```
+
+15,366 entries (one seed entry and 15,365 merged rows) against pack-new-16's 15,113:
++253. The WARP pack has 15,391 entries against pack-warp-3's 15,136: +255, failures
+14,635 → 12,850 rows.
+
+The whole captured directory, both fixes in: 8,602 → 8,856 of 10,704 containers
+translate (1,848 failures; "a typed buffer store of some channels or at an offset" no
+longer appears).
+
 
