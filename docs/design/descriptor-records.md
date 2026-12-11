@@ -1,7 +1,7 @@
 ﻿# Descriptor records: cells that describe a view, host views resolved at bind
 
 - date: 2026-12-10
-- status: design chosen; slice 1 committed (record type, encode/decode, recognition); slice 2 committed (constant records, resolution, per-cell key, placement epoch, counters)
+- status: design chosen; slice 1 committed (record type, encode/decode, recognition); slice 2 committed (constant records, resolution, per-cell key, placement epoch, counters); slice 3a/3b/3c committed (buffer SRVs, texture SRVs, RTV/DSV bind resolution); UAV cells and the release slice committed; slice 4 deferred (window=0 in every pair); real-GPU plan in §10
 - ours: `C:\Users\Nix\Desktop\VIctory-research\repos\riptide-native` @ `research/483-pso-gap`
 - reference: LARP `C:\Users\Nix\Desktop\VIctory-research\repos\larp` @ `0f50bf7` (GPL-3.0; behaviour only, no code copied)
 - labels: **confirmed** = read in the code at the cited lines; **probable** = follows from confirmed code; **hypothesis** = not measured
@@ -460,3 +460,42 @@ None of this is deleted before the slice that proves its replacement on WARP and
    rate)? That is `rebuilds / resolves` and the window-fill rate.
 4. Which cells are bound by more than one list in flight? Those must go through a window even
    in the in-place fast path; `window=` answers whether any exist.
+
+---
+
+## 10. Real-GPU validation plan (user present; not run while away)
+
+Run in order; stop at the first failure and keep the cache.
+
+1. **Default path first** (no record/release switches): STOP 600, then 1000,
+   then 1400. This is the AGENTS.md gate for the away-time default changes
+   (console sizes, host_offset, tail kind, null VA-0, release deferral, heap cap).
+   Acceptance: last frame reached, no DEVICE_HUNG/DEVICE_REMOVED, GBV ids only
+   the known 646/527/822/1003/709/1016, `retire-deferred` retries not growing,
+   VRAM at 600/1000/1400 no worse than `screen-long-f`.
+2. **Records pair**: `RIPTIDE_DESC_RECORDS=1 RIPTIDE_DESC_WINDOW=0`, STOP 600,
+   then 1000/1400. Acceptance:
+   - `DESC-RECORD` `writes`/`inline` non-zero; `refused` small and named;
+     `cache_hits / resolves` >= 0.9 in steady frames; `rebuilds` tracks real
+     re-placements, not every bind; `stale` small (each is a named refusal);
+     `window=0` unless a real session proves two in-flight generations.
+   - `DESC-RECORD-ENTRY writes>0`, `entries` bounded (thousands, not millions);
+     `resolves` non-zero once a table binds; `ns` per frame reported from the
+     counter delta over measured frames (target: not above the off run by more
+     than ~1 ms/frame).
+   - `DESC-RECORD-TARGET resolves>0`, `rebuilds` only after a real re-place,
+     `stale` small.
+   - `RELEASE-VIOLATION=0`; `retire-deferred` retries -> 0 or bounded; live VRAM
+     and `D3D12-RESOURCE` released bytes at 600/1000/1400 compared with
+     `screen-long-f` (the goal is the ~4.7 GB duplication gone, not just equal).
+   - Frames >= 4 are the real test: WARP faults on the first shader using
+     `ResourceDescriptorHeap` indexing, so it only validates boot parity.
+3. **Switch off vs on** at the same STOP values, same draws/frame; no new debug
+   ids; record the `DESC-RECORD*` lines and the last frame for both.
+
+Windows (slice 4) stay unimplemented while `window=0`: all WARP pairs read 0 and
+`descriptor_record::rewrite` already returns `NeedsWindow` (tests
+`a_changed_key_while_recording_needs_a_window`,
+`a_changed_key_outside_recording_is_rewritten_in_place`) when two lists name
+different generations. Implement windows only if a real session shows `window>0`.
+
