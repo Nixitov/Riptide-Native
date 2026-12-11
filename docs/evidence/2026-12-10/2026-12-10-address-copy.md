@@ -1097,3 +1097,22 @@ slot explanations for `INSERT-FAULT node=0xffffffff00000000` are dropped. The re
 explanation is the region register path: the title inserts a region keyed by the placed
 heap address and expects an entry created by an allocation call whose answer changed
 when the heap became placed (8a955074).
+
+### Discriminators (a) and (b): partial, no verdict yet (2026-12-11)
+
+(a) host count. `descriptor_host_count` caps kind 0 + shader-visible at
+HOST_VIEW_HEAP_CAP = 1,000,000 when `requested.count` exceeds it, so WARP's
+1,245,184-cell heap *should* be capped like NVIDIA's. The log still prints
+host_count=1245184 and the only WARP branch found (`D3D12-HEAP WARP-CLAMP`) merely
+logs. Either this heap does not take that path or host_count is overwritten later;
+the forced-cap run is the discriminator and was not run (budget).
+
+(b) the insert hook. `INSERT-FAULT`, `foreign=true` and the hook's other field names
+appear in the workspace only inside doc comments (d3d12_xs.rs), not as literals in the
+hook code, so the emitting layer was not located by a workspace grep. The boot log
+names it (`HOOK installed ... insert-guard, object-vt..., resource-erase`), so the next
+grep is for those hook names (`insert_guard`, `HOOK installed`) in the hook/binary
+crates rather than for the message string.
+
+No fix, no red test, no bench and no pair this round: both discriminators need the
+follow-up (a forced-cap run; the hook's source by hook name) and neither was settled.
