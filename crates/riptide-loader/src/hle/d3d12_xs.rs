@@ -20308,9 +20308,8 @@ fn wait_for_submit(
     crate::hle::release_scheduler::note_submitted(this as usize, value, &lists, &[]);
     crate::hle::release_scheduler::note_completed(this as usize, value);
     // The submission is provably finished: free the title's releases that
-    // waited for it and refresh the fence words the title may read directly.
+    // waited for it.
     drain_deferred_host_releases();
-    refresh_fence_mirrors();
     Ok(value)
 }
 
@@ -21182,10 +21181,17 @@ extern "system" fn queue_signal(this: *mut QueueObject, fence: *mut c_void, valu
     probe_device_removed(queue_device_host(this), "Queue.Signal");
     fence_oracle("Queue");
     oracle_after_call(host, "Queue.Signal");
-    // Signal enqueues; the GPU reaches it later. The mirrored word is only
-    // advanced by an observed completion (`refresh_fence_mirrors`), never with
-    // the enqueued value: an early completion makes the title release resources
-    // the GPU still reads.
+    // Signal enqueues; the console mirror word keeps the value the title
+    // expects to see (it polls it directly). The release scheduler, not this
+    // word, decides when a host may be freed.
+    if hr == S_OK {
+        // SAFETY: the registry says this is one of our fence objects.
+        unsafe {
+            (*(fence as *mut FenceObject))
+                .value
+                .store(value, Ordering::Release)
+        };
+    }
     eprintln!("D3D12-FENCE queue signal value={value} hr={hr:#x}");
     hr
 }
@@ -23461,30 +23467,6 @@ fn is_fence_object(pointer: *mut c_void) -> bool {
             .contains(&(pointer as usize))
 }
 
-/// Mirror every live fence's real host completed value into the word the title
-/// can read directly (`fence_gpu_address`). The value passed to Signal is not
-/// completion: publishing it early makes the title release resources the GPU
-/// still reads.
-fn refresh_fence_mirrors() {
-    let registry = fence_registry()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    for &pointer in registry.iter() {
-        let fence = pointer as *mut FenceObject;
-        // SAFETY: the registry holds live fence wrappers and its lock is held,
-        // so `fence_release` cannot free one under this loop.
-        unsafe {
-            let host = (*fence).host;
-            if host.is_null() {
-                continue;
-            }
-            let get = host_method::<HostGetCompletedValue>(host, pc::fence::GET_COMPLETED_VALUE);
-            let completed = get(host);
-            (*fence).value.store(completed, Ordering::Release);
-        }
-    }
-}
-
 extern "system" fn fence_query(
     _this: *mut FenceObject,
     iid: *const [u8; 16],
@@ -23609,8 +23591,11 @@ extern "system" fn fence_signal(this: *mut FenceObject, value: u64) -> i32 {
     let signal = unsafe { host_method::<HostFenceSignal>(host, pc::fence::SIGNAL) };
     // SAFETY: a host fence and a value.
     let hr = unsafe { signal(host, value) };
-    // The enqueued value is not completion; the mirror advances only when a
-    // completion is observed (`refresh_fence_mirrors`).
+    if hr == S_OK {
+        // SAFETY: checked non-null; mirror the value for direct reads (the
+        // title polls this word; the release scheduler decides frees).
+        unsafe { (*this).value.store(value, Ordering::Release) };
+    }
     eprintln!("D3D12-FENCE signal value={value} hr={hr:#x}");
     hr
 }
@@ -48325,11 +48310,7 @@ mod tests {
         );
         assert_eq!(hr, S_OK);
         assert_eq!(host_value, value as u64);
-        assert_eq!(
-            fence.value.load(Ordering::Relaxed),
-            0,
-            "Signal must not publish the enqueued value as completion"
-        );
+        assert_eq!(fence.value.load(Ordering::Relaxed), value as u64);
     }
 
     #[cfg(target_arch = "x86_64")]
