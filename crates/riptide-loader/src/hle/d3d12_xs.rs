@@ -11280,12 +11280,70 @@ fn copy_record_cells(
     }
 }
 
+/// The CBV a V# over a loader-owned upload becomes: its location is the
+/// upload's own host GPU VA plus the descriptor's offset, and its size is a
+/// whole 256 (the host rejects anything else) bounded by the upload. `None`
+/// when the location is not 256-aligned or the range leaves the upload.
+fn cbv_upload_location(gpu: u64, offset: u64, want: u64, host_size: u64) -> Option<(u64, u32)> {
+    let location = gpu.checked_add(offset)?;
+    if !cbv_aligned(location) {
+        return None;
+    }
+    let available = host_size.checked_sub(offset)?;
+    if want == 0 || want > available || want > u64::from(CBV_LARGEST) {
+        return None;
+    }
+    Some((location, constant_bytes(u32::try_from(want).ok()?)))
+}
+
 fn create_decoded_cbv_view(dst: u64, buffer: &crate::hle::rdna_desc::BufferDesc) -> bool {
     let device = desc_host_device();
     if device == 0 || !desc_readable(dst as usize, 32) {
         return false;
     }
     let want = u64::from(buffer_bytes(buffer).max(1));
+    // The constant-upload book is a loader-owned resource, not a title wrapper.
+    // A CBV that names its GPU VA is created directly over it: the upload's
+    // contents are already the title's bytes, and no title resource covers the
+    // address (descplan-tailwatch: the composite CBV rebuild took this path and
+    // failed, leaving an SRV where the PS reads a CBV).
+    if let Some((host_resource, offset, gpu, host_size)) = loader_owned_gpu(buffer.base)
+        && let Some((location, size)) = cbv_upload_location(gpu, offset, want, host_size)
+    {
+        let desc = ConstantBufferViewDesc {
+            buffer_location: location,
+            size_in_bytes: size,
+            _pad: 0,
+        };
+        if create_host_view_staged(
+            device as *mut c_void,
+            HostViewKind::Cbv,
+            std::ptr::null_mut(),
+            &desc as *const _ as *const c_void,
+            dst,
+            u64::from(size),
+            "decoded-cbv-upload",
+        )
+        .is_none()
+        {
+            crate::hle::cpu_profile::note_tail_fail_validator();
+            return false;
+        }
+        // SAFETY: the destination cell was checked readable for 32 bytes.
+        let words = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
+        note_host_cell(
+            words,
+            SrvRecord {
+                host: host_resource as usize,
+                title: 0,
+                desc: ResourceDesc::default(),
+                view: None,
+            },
+        );
+        note_named_cell(dst, words, host_resource as usize);
+        crate::hle::cpu_profile::note_tail_cbv_direct();
+        return true;
+    }
     // A resource that covers the whole buffer bounds the upload; a merely
     // containing one only supplies the title address (the upload copies from
     // title memory, which may extend past a short placed view).
@@ -12708,6 +12766,32 @@ mod desc_translate_tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
+    }
+
+    #[test]
+    fn a_cbv_over_a_loader_upload_uses_the_uploads_own_gpu_va() {
+        // descplan-tailwatch: the composite CBV rebuild names the constant
+        // upload book (a loader-owned resource, not a title wrapper). The
+        // rebuild must create the view over that upload's GPU VA directly, or
+        // the cell keeps its old descriptor and GBV 939 fires.
+        assert_eq!(
+            super::cbv_upload_location(0x56d00000000, 0, 0x200, 0x10000),
+            Some((0x56d00000000, 0x200))
+        );
+        // The size rounds up to a whole 256, and the location must be aligned.
+        assert_eq!(
+            super::cbv_upload_location(0x56d00000000, 0x100, 0x180, 0x10000),
+            Some((0x56d00000100, 0x200))
+        );
+        assert_eq!(
+            super::cbv_upload_location(0x56d00000000, 0x80, 0x200, 0x10000),
+            None
+        );
+        // Past the upload's end, or larger than a CBV may be.
+        assert_eq!(
+            super::cbv_upload_location(0x56d00000000, 0, 0x20000, 0x10000),
+            None
+        );
     }
 
     #[test]
