@@ -492,6 +492,14 @@ Run in order; stop at the first failure and keep the cache.
      `ResourceDescriptorHeap` indexing, so it only validates boot parity.
 3. **Switch off vs on** at the same STOP values, same draws/frame; no new debug
    ids; record the `DESC-RECORD*` lines and the last frame for both.
+4. **Title buffers in L0** (`docs/design/title-buffers-l0.md`):
+   `RIPTIDE_BUFFERS_L0=1`, STOP 600, then 1000/1400, off vs on.
+   Acceptance: `l0_resources`/`l0_bytes` grow with the read-only buffers
+   (~1.1 GB by frame 859), `vram_usage` falls by the same bytes, no write-having
+   buffer is named in a `D3D12-RESOURCE l0` line, and the `CPU-PROFILE` frame
+   time does not rise. If a hot >= 1 MiB buffer shows up (LARP measured a
+   50.5 -> 4.5 ms skinning case), stop and do slice 3 (dual copy) before
+   defaulting the switch on.
 
 Windows (slice 4) stay unimplemented while `window=0`: all WARP pairs read 0 and
 `descriptor_record::rewrite` already returns `NeedsWindow` (tests
