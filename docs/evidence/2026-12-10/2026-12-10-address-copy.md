@@ -1034,3 +1034,27 @@ Next: the insert hook's own code (the string is in a doc comment at d3d12_xs.rs:
 and the title structure it walks; decide whether the entry is ours to initialise or
 whether accepting the placement is what drives the title into this table at all
 (the same table is not walked when the CPU handle is host memory).
+
+### Audit of writes into title-visible descriptor ranges (2026-12-11)
+
+Sites and their length unit (after 3caf78b6/8a955074, `record.stride` is the console
+stride 32/16/128):
+
+- `copy_view_to_shadow` (d3d12_xs.rs:15816) copies `record.stride` from host to title;
+  console stride now, so a 32-byte view cell, 16-byte sampler cell and 128-byte RTV/DSV
+  cell are each written exactly. Before the size fixes this was the host increment (64
+  on WARP) into a 32-byte title cell - a 32-byte overrun per view; fixed by the stride
+  change.
+- `write_null_view_with(..., true)` (:15790-15810) writes one null cell at the title
+  handle; 32 bytes, in-bounds for every console cell size.
+- `write_constant_record` writes 32 bytes and refuses stride < 32; CBV heaps only.
+- `fill_null_descriptors(device.host, host_start, host_count, stride, kind)` (:33988,
+  called :34238) writes the HOST heap with host_count x host increment - not the title
+  range.
+- The mirror/tail paths write host cells only (`host_offset`), never the placement.
+- Retirement nulls title cells 32 bytes at a time (in-bounds for all sizes).
+
+No writer with a host-sized length into a title-visible range remains in the audit.
+The fault is a title read/insert, so the guard-page experiment (PAGE_NOACCESS after the
+placement, diagnostic switch, log the writer and continue) is still the way to settle
+whether the 0xffffffff00000000 node comes from an earlier overrun; it was not run.
