@@ -8800,6 +8800,35 @@ mod descriptor_record_tests {
     }
 
     #[test]
+    fn the_adapter_luid_slot_matches_the_sdk_vtable() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device_Vtbl;
+        let slot =
+            std::mem::offset_of!(ID3D12Device_Vtbl, GetAdapterLuid) / std::mem::size_of::<usize>();
+        assert_eq!(
+            slot,
+            super::pc::device::GET_ADAPTER_LUID,
+            "ID3D12Device::GetAdapterLuid vtable slot"
+        );
+        // Every raw device slot the loader calls, checked against the same metadata
+        // rather than a hand-counted header order.
+        let slot_of = |offset: usize| offset / std::mem::size_of::<usize>();
+        assert_eq!(
+            slot_of(std::mem::offset_of!(ID3D12Device_Vtbl, CheckFeatureSupport)),
+            super::pc::device::CHECK_FEATURE_SUPPORT
+        );
+        assert_eq!(
+            slot_of(std::mem::offset_of!(
+                ID3D12Device_Vtbl,
+                GetDescriptorHandleIncrementSize
+            )),
+            super::pc::device::GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE
+        );
+        assert_eq!(
+            slot_of(std::mem::offset_of!(ID3D12Device_Vtbl, CreateRootSignature)),
+            super::pc::device::CREATE_ROOT_SIGNATURE
+        );
+    }
+    #[test]
     fn a_title_heap_is_sized_by_the_console_stride() {
         assert_eq!(
             title_heap_bytes(2, 241),

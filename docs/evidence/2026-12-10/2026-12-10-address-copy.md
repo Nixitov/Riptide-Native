@@ -1079,3 +1079,21 @@ Next: find the insert hook (the string is only a doc comment at d3d12_xs.rs:4594
 code is in the kernel/resource_watch hooks) and the title call that registers the
 region (an XMemAlloc / AllocatePhysical or a region-register API we answer without
 creating the title-side entry). One fix there, red test, then control 600 -> GBV -> pair.
+
+### Raw device slots audited against the SDK metadata: all correct (2026-12-11)
+
+`configure_host_waves` (new for WARP) calls GetAdapterLuid at `pc::device::GET_ADAPTER_LUID`
+= 43. A hand-count of d3d12.h suggested 30; the Windows metadata says otherwise, and a
+test now pins it from `ID3D12Device_Vtbl` itself:
+`offset_of!(ID3D12Device_Vtbl, GetAdapterLuid) / size_of::<usize>() == 43`. The same
+test pins CheckFeatureSupport (13), GetDescriptorHandleIncrementSize (15) and
+CreateRootSignature (16) - every raw device slot the loader calls. All four match, so
+the "wrong vtable slot" hypothesis is not supported by the metadata. The adapter walk
+itself (`HostEnumAdapters1` 12, `GetDesc1` 10, LUID at 0x128 in a 0x138 buffer) matches
+IDXGIFactory1/IDXGIAdapter1 and DXGI_ADAPTER_DESC1.
+
+With the guard page also untouched (guard-control600), both the overrun and the wrong-
+slot explanations for `INSERT-FAULT node=0xffffffff00000000` are dropped. The remaining
+explanation is the region register path: the title inserts a region keyed by the placed
+heap address and expects an entry created by an allocation call whose answer changed
+when the heap became placed (8a955074).
