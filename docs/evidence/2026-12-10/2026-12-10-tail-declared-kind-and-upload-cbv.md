@@ -113,3 +113,39 @@ draws_frame=4, `desc_translate_hit=0 desc_translate_miss=0`.
 
 Both runs stop cleanly at frame 3 (no dump); the 600-frame pair needs the
 frame-4 WARP removal understood first.
+
+## Follow-up: the frame-4 removal is a WARP worker null read
+
+`dred-frame4` (STOP 6, GBV, `RIPTIDE_DRED=2`, `12853d0e`):
+
+```text
+D3D12-DRED enabled level=2 auto-breadcrumbs=forced page-fault=forced
+D3D12-DRED page-fault va=0x0 existing=0x0 recent_freed=0x0
+D3D12-DRED breadcrumbs none
+EXCEPTION first code=0xc0000005 rip=<module-less page> info0=0x0 info1=0x0
+EXCEPTION stack depth=4 frames=["ntdll", "ntdll", "ntdll", <module-less page>]
+DEVICE-REMOVED reason=0x887a0005 frame=4 presents=3 source=fence-watch
+```
+
+The repeated AV is a thread whose entire stack is ntdll plus a module-less
+executable page (WARP's JIT), reading address 0; DRED has no breadcrumbs and no
+page fault on WARP. The `INSERT-FAULT`/`ERASE-FAULT` lines that print with it are
+the loader's own container-guard context (node in rsi), present identically at
+`68446522` (14 vs 16), so they are not the cause. All `WARP-SKIP` draws remain
+no-ops: the run has 0 `DrawInstanced without a bound host pipeline` and 1305
+"not in the pack" lines by frame 4.
+
+`bf830345` makes a plan whose GPU base is 0 a null descriptor
+(`null_if_gpu_va_zero`; tests `a_descriptor_naming_gpu_va_zero_is_a_null_not_a_view`,
+`a_host_cell_recording_a_zero_base_view_rebuilds_to_null`). It does not clear
+the removal: `control600-nullfix` still ends at frame 4 with the same AV.
+
+`c47c59fa` (`RIPTIDE_NULL_DESC=1`) sweeps bound table cells for a descriptor
+whose dwords 0-1 are 0 with a non-zero size/format. It names the composite's
+cell 2 (`[00000000,00000000,00000000,00000020,…]`), but the D3D12 host descriptor
+layout is opaque: on WARP a valid CBV need not keep its VA in dwords 0-1, so the
+sweep is a console-side probe only, not proof of a null resource.
+
+Control 600 remains blocked at frame 4 (WARP device removal); GBV 150 and the
+600-frame records pair cannot run until it is understood.
+
