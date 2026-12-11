@@ -15846,6 +15846,21 @@ fn copy_view_to_shadow(record: HeapRecord, host_handle: u64, handle: u64) {
     if record.start == record.host_start {
         return;
     }
+    if std::env::var_os("RIPTIDE_TITLE_CELL_LOG").is_some() {
+        // The title keeps free-list links in free descriptor cells; a write into
+        // one overwrites a link. Name the writer, the cell index and the word.
+        // SAFETY: both cells are CPU memory; the source is a host descriptor.
+        let first = unsafe { std::ptr::read_unaligned(host_handle as *const u32) };
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+        if n < 64 || n.is_multiple_of(4096) {
+            eprintln!(
+                "TITLE-CELL-WRITE api=copy_view cell={handle:#x} k={} stride={} first={first:#010x} n={n}",
+                handle.saturating_sub(record.start) / 32,
+                record.stride
+            );
+        }
+    }
     // SAFETY: the host heap slot and the title's shadow are both committed
     // CPU memory, `stride` bytes each.
     unsafe {
