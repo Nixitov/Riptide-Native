@@ -8800,6 +8800,16 @@ mod descriptor_record_tests {
     }
 
     #[test]
+    fn a_title_heap_is_sized_by_the_console_stride() {
+        assert_eq!(
+            title_heap_bytes(2, 241),
+            0x7880,
+            "241 RTV cells at 128 bytes"
+        );
+        assert_eq!(title_heap_bytes(1, 128), 2048, "samplers are 16 bytes");
+        assert_eq!(title_heap_bytes(0, 3), 96);
+    }
+    #[test]
     fn a_console_sized_heap_is_placed_on_a_64_increment_host() {
         let count = 1_245_184u32;
         let console = u64::from(count) * 32;
@@ -33868,6 +33878,12 @@ fn reserves_view_null_slot(record: HeapRecord) -> bool {
     record.kind == 0 && record.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0
 }
 
+/// The bytes of descriptor memory the title owns for a heap: count times the
+/// console stride. The host heap may be larger per cell; the title never sees that.
+fn title_heap_bytes(kind: u32, count: u32) -> u64 {
+    u64::from(console_stride(kind)) * u64::from(count.max(1))
+}
+
 fn heap_placement_matches(address: u64, placement_size: u64, count: u32, kind: u32) -> bool {
     address != 0 && placement_size == u64::from(console_stride(kind)) * u64::from(count.max(1))
 }
@@ -34252,13 +34268,37 @@ extern "system" fn create_descriptor_heap(
             drain_info_queue(device.host, "null-fill");
         }
     }
-    // A placed heap's CPU handle is the title's own 32-bit address; the host
-    // heap stays the shader-visible side. This is the virtual-heap storage
-    // split, not a copy at creation.
+    // A placed heap's CPU handle is the title's own 32-bit address. Every other
+    // heap gets a title-visible SHADOW of `count * console_stride(kind)` bytes: the
+    // title steps its own cells at the console size (32/16/128/128), while our host
+    // heap uses the host increment (64 on WARP). The title must never be handed raw
+    // host descriptor memory, or its walk runs off that heap's end.
     let start = if placed {
         placement.address
     } else {
-        host_start
+        let bytes = usize::try_from(title_heap_bytes(requested.kind, requested.count)).unwrap_or(0);
+        let title_shadow = if bytes == 0 {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: a fresh committed private region; it lives for the process.
+            unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    bytes,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            }
+        };
+        if title_shadow.is_null() {
+            eprintln!(
+                "D3D12-DESC shadow-alloc failed kind={} count={} bytes={bytes} (falling back to the host heap)",
+                requested.kind, requested.count
+            );
+            host_start
+        } else {
+            title_shadow as u64
+        }
     };
     eprintln!(
         "D3D12-DESC placement address={:#x} size={} expected={size} placed={placed} host_start={host_start:#x} start={start:#x}",
