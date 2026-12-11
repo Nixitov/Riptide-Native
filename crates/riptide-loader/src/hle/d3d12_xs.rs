@@ -6341,6 +6341,12 @@ fn view_handle(label: &'static str, handle: u64) -> Option<(u64, HeapRecord)> {
 /// stride; the translated shader indexes the heap by the console index, so a
 /// console byte offset must be scaled into host bytes before it is used as a host
 /// address. On a device whose increment is 32 this is the identity; on WARP it is 64.
+static HOST_INCREMENT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn set_host_increment(kind: u32, value: u64) {
+    HOST_INCREMENT[kind.min(3) as usize].store(value.max(1), Ordering::Relaxed);
+}
+
 #[cfg(test)]
 static TEST_INCREMENT: AtomicU64 = AtomicU64::new(0);
 
@@ -6352,8 +6358,7 @@ fn host_increment(kind: u32) -> u64 {
             return forced;
         }
     }
-    static INCREMENT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-    let slot = &INCREMENT[kind.min(3) as usize];
+    let slot = &HOST_INCREMENT[kind.min(3) as usize];
     let value = slot.load(Ordering::Relaxed);
     if value != 0 {
         return value;
@@ -34256,6 +34261,19 @@ extern "system" fn create_descriptor_heap(
         device: this,
     });
     let pointer = Box::into_raw(heap);
+    {
+        // The heap's increment is the device's, and every console offset -> host
+        // address mapping must use it (WARP reports 64 for views).
+        let get = unsafe {
+            host_method::<HostDescriptorIncrement>(
+                device.host,
+                pc::device::GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE,
+            )
+        };
+        // SAFETY: a live host device and a heap type.
+        let increment = u64::from(unsafe { get(device.host, requested.kind) });
+        set_host_increment(requested.kind, increment);
+    }
     let total = DESCRIPTOR_HEAPS.fetch_add(1, Ordering::Relaxed) + 1;
     // The tail the console uses past the host cap. The title writes descriptors
     // at `start`; watch the tail so a write above the cap is counted.
