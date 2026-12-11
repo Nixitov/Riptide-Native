@@ -202,5 +202,33 @@ reverted: suppressing it caused a deterministic frame-1 write-to-0 in the title
 progress. `GetCompletedValue`/`SetEventOnCompletion` already pass through to the
 host fence and report the real completed value on every queue.
 
+## Minimal-set bisect: no single command is the trigger
+
+Work ids (new numbering, clears included): frame 1 = clear 1; frame 2 = clear 2,
+draw 3, clear 4, draws 5/6/7 (vs3035/ps1983, vs3035/ps1983, vs2619/ps2949,
+vs4577/ps3321); frames 3/4 = clears 8/12 + draws 9-11/13-15.
+
+| skip | removal |
+|---|---|
+| 1-4 | frame 4 |
+| 5-7 | frame 4 |
+| 1-7 (all frames 0-2 work) | frame 4, with only frame-3 work executed |
+| 8-15 (frames 3-4 work) | frame 4 |
+| 8-15 + `SKIP_PRESENT_COPY` | frame 4 |
+| 1-15 | first work frame 5, removal frame 6 |
+| 1-999999 (no work at all) | **STOP 6 clean** |
+
+Work is necessary, but **no proper subset of work avoids the removal**: every
+proper subset that still executes a frame leaves the fault, while skipping all
+work is clean and moving the first executed frame moves the removal to the next
+frame after it. The minimal set is therefore empty; the trigger is a *per-frame
+GPU cycle* (a complete frame of work followed by another), not a command,
+descriptor or release. A dump tied to one command cannot name it; the next
+target is the producer target (cell 1, the 3840x2160 scene texture) and its
+barrier/view state across the first two complete frames, where the known
+527/1003 state classes repeat. No behavioral guess was committed: the previous
+tail-kind, VA-0 and release hypotheses are all refuted by measurement.
+
+
 
 
