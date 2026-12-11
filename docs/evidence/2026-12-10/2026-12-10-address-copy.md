@@ -1134,3 +1134,19 @@ in FREE memory (`info1_owner=memory type 0`, not reserved) - neither our placeme
 hypothesis is that when the heap is placed the title expects its CPU handle to be an
 offset in the same address space as the GPU handle; we return the placement CPU address
 and the GPU handle separately.
+
+### Handle pairs, WARP vs NVIDIA (2026-12-11)
+
+WARP `shadow-control600`: view heap `cpu_handle=0x1410000`,
+`gpu_handle=0x2591e6d0000`; fault `rdi=0xef29c9400`, `r9=0x1410000`, sum
+`0xef3dd9400` (free memory). NVIDIA `screen-retire-off`: `cpu_handle=0x2b140000`,
+`gpu_handle=0x5678a01000000`.
+
+Arithmetic check: neither device's rdi is `gpu_handle - cpu_handle` (WARP:
+0x2591d8be000, not 0xef29c9400), and rdi is not a host GPU VA on either. So the
+title's base is not derived from the pair we return; it is a GPU-VA-style base
+(0xef...) it uses as the mapping for the CPU placement. Both devices return the CPU
+handle as the placement and a host VA as the GPU handle, yet only WARP faults, so the
+handle values alone do not explain the difference - the path that reaches this RVA
+(rather than rdi or the pair) differs. No fix follows from the measurement; a real-GPU
+inline probe at this RVA (user present) is needed to see rdi's origin there.
