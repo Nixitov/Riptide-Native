@@ -670,3 +670,18 @@ copy and bind paths are still unproven. What this pair shows: the record write
 covers the class (578/60 frames, none refused except a null view and sizes the
 15-bit code cannot hold), and the boot is unchanged with records in in-place heaps.
 The next acceptance needs a pack that draws, or a bench that binds a table.
+
+### pack-warp-3: coverage fixed, a descriptor-type mismatch appears
+
+Merge: 15,135 merged / 14,635 failed (vs 6,314 on the NVIDIA pack); top
+failures are GFX10 translation limits ( descriptor outside the heaps,
+n LDS address,  descriptor changed after loading) plus SHADER-HOP.
+
+Bench control 600 with pack-warp-3: loaded verified; misses 684 distinct / 684
+total (down from 62,857), but the device is removed at frame 3 (GBV run:
+frame 4). GBV names a new class: id=939 ... Descriptor Heap Index: [733046],
+Descriptor Type in Heap: SRV, Register Type: CBV, Shader Stage: PIXEL, Draw
+Index: [1] — inside WARP's 802,816 slots, so a binding/contents mismatch
+now reachable because draws happen. No frame report, so draws_frame was not
+printed; the process dies before the STREAM line. Descriptor pair not run.
+
