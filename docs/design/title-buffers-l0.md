@@ -110,10 +110,15 @@ heap the bytes land in.
    `the_buffer_switch_is_off_unless_asked_for`,
    `a_buffer_stays_local_when_free_ram_is_below_the_floor`,
    `the_switch_wires_through_the_placement_decision`.
-2. **WRITE_BACK + CPU fill.** A separate L0 heap for buffers with
-   `WRITE_BACK`; `Map` once, `memcpy` from the title VA when its page is
-   `Mapped`, `Unmap` at submit; drop the staging upload for this class and
-   compare `map_upload_ms` / `refresh_us`.
+2. **WRITE_BACK + CPU fill** (commit `fec3ed6b`). A separate buffer heap with
+   `WRITE_BACK`; the resource is mapped once at creation, refreshed from the
+   title's pages by one `xmem::read` copy per submit in both
+   `ExecuteCommandLists` entries, and the entry is unmapped in
+   `resource_release`. No staging resource and no hash, which is the CPU side
+   the upload path spent (benchmark in `2026-12-11-title-buffers-l0-slice-2.md`:
+   64 KiB 400 ns vs 50,800 ns, 1 MiB 12,800 ns vs 827,000 ns, best of 200).
+   Pooled and unplaced backings keep the plain L0 heap, since they have no
+   single console address to refresh from.
 3. **Hot-buffer dual copy.** From 1 MiB up keep a local copy fed by changed
    64 KiB pieces, as `card_for` does, if slice 2 shows the bus read in the frame
    time. Only after the real-GPU numbers exist.
