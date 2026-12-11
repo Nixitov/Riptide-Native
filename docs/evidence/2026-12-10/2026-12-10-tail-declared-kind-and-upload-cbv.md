@@ -1,0 +1,115 @@
+# The composite's CBV cell: tail path takes the pack's declared kind; a loader upload CBV
+
+Date: 2026-12-10 (run window 2026-12-11). Host: Windows 11 Pro 10.0.26200;
+AMD Ryzen 7 7800X3D; NVIDIA RTX 5080 (unused: WARP bench only); Rust 1.98.1.
+
+Commits on `research/483-pso-gap` (no push):
+
+- `2996059a` probe: plan-probe window + `DESC-PLAN-WATCH` before the range caches.
+- `f395de71` fix: the tail path uses the pack's declared cell kind, not the root range.
+- `c99f93fd` probe: `DESC-TAIL-WATCH`/`DESC-TAIL-NOTE` name the tail decision.
+- `2eacfe9f` fix: a CBV over a loader-owned upload rebuilds on the upload's GPU VA.
+- docs: this note.
+
+## The failing cell, measured
+
+GBV at `68446522` (before this slice) named `id=939` heap index 372600
+(`gbv-after-shadow`). With the new probes at `2996059a` (`descplan-composite`,
+STOP 10) the same index resolves to byte offset **0xb5ef00**, which is
+**past the 10 MB backed shadow** of the title descriptor heap:
+
+```text
+DESC-HEAP-SHADOW va=0x17c90000 logical=39845888 backed=10485760
+DESC-TABLE-TARGET frame=2 label=graphics table slot=0 offset=0xb5ef00 cached=false mirrored=0 skipped=[0,1,2,3]
+DESC-TAIL-NOTE index=372600 kind=Cbv declared=Some(Cbv)
+DESC-TAIL-WATCH index=372600 cell_byte=0xb5ef00 kind=Cbv declared=Some(Cbv) in_table=true plan=rebuild title=[00000000,00000000,00000000,00000010,...] host=[00000000,00000000,00000000,00000000,...] recorded=None
+```
+
+The bind-time mirror **skips every cell** (`readable_runs` refuses the unbacked
+tail), so the whole table is served by the submit-time tail path
+(`tail_bind_in_place`, `d3d12_xs.rs:7566`; `sync_tail_page`,
+`d3d12_xs.rs:7679`). Until `f395de71` that path called
+`translate_console_cell(&words, kind, None)` (`write_tail_cell`,
+`d3d12_xs.rs:7834`): it used only the root range's register type, so a cell the
+title's range types SRV but the pack declares `BufferKind::Cbv` was rebuilt as
+an SRV. GBV 939 compares the descriptor type in the heap with the shader's
+register type, and the PS reads b0 as a CBV.
+
+## Root cause and fixes
+
+1. `note_tail_table_kind` (`d3d12_xs.rs:7528`) now takes the pipeline's
+   `buffer_kinds_for_slot` and stores `(CellKind, Option<BufferKind>)` per heap
+   cell, using the same `cell_kind_for` decision the bind-time mirror uses
+   (`d3d12_xs.rs:11704`). `sync_tail_page`/`write_tail_cell` consume it, so the
+   pack's declared kind wins over the range in the tail path too. Red:
+   `the_tail_path_takes_the_packs_declared_cbv_over_an_srv_range` (fails with
+   the declared kind ignored, passes with it).
+2. The plan then became `rebuild` but the write still failed: the recorded view
+   is over the **constant-upload book**, a loader-owned resource
+   (`loader_owned_gpu`, `d3d12_xs.rs:10905`), which
+   `create_decoded_cbv_view` could not resolve (it searched only title
+   wrappers), so the cell kept its old descriptor. `cbv_upload_location`
+   (`d3d12_xs.rs:11287`) creates the CBV over the upload's own host GPU VA
+   (256-aligned, whole-256 size, bounded by the upload). Red:
+   `a_cbv_over_a_loader_upload_uses_the_uploads_own_gpu_va`.
+3. Host-stride audit of the flagged sites: `7633` (skipped-cell zeroing) used
+   `record.stride` on host memory; it now uses `host_offset` (host increment is
+   64 on WARP, console stride 32). The other uses are console/title units
+   (`6755, 7054, 7648, 8215, 11217-11218, 26630, 26782, 27290`), host units
+   already (`17354`), or diagnostics that still read host cells with the console
+   stride (`27085, 27554, 27744`) — left as diagnostics, not behavior.
+
+## Gates
+
+`cargo fmt --all -- --check` clean; `cargo clippy -p riptide-loader --lib
+--release -- -D warnings` clean; `cargo test -p riptide-loader --lib` 913
+passed (debug and `--release`).
+
+## GBV run (`gbv-uploadfix`, STOP 10, pack-warp-3, `2eacfe9f`)
+
+```text
+D3D12-MSG sev=ERROR id=646 count=1   (known)
+D3D12-MSG sev=ERROR id=527 count=1/2 (known)
+D3D12-MSG sev=ERROR id=822 count=1/2 (known)
+D3D12-MSG sev=ERROR id=1003 count=1/2 (known static-upload class)
+D3D12-MSG sev=ERROR id=709 count=1/2 (known pass-through root constants)
+id=939 count=0
+```
+
+The composite draws at frames 2-4 ran with GBV (`COMPOSITE-PROBE n=0..2`,
+`b0_8=0xb5dea0/0xb7dea0/0xb9dea0`); 939 is gone. No 1016 beyond the startup
+message.
+
+## Control 600: blocked at frame 4 (pre-existing on WARP)
+
+`control600-tailfix` (STOP 600, no GBV) ends:
+
+```text
+D3D12-STREAM frame=4 lists_frame=0 ... draws_frame=3 dispatches_frame=0 copies_frame=0
+D3D12-SUBMIT reason Queue.ExecuteCommandListsX before=0x887a0005 (DXGI_ERROR_DEVICE_REMOVED)
+DEVICE-REMOVED reason=0x887a0005 frame=4 presents=3 source=submit
+```
+
+The title then int3s (`BREAKPOINT frame 4 game_scarlett_master.exe+0x2474606`)
+and writes a dump. This is not this slice: the control at `68446522`
+(`stride2-control600`) has the same frame-4 removal (`source=fence-watch`), and
+`guard/shadow/placed-control600` have the same three dump sites. No CPU-PROFILE
+line is printed (first report is frame 60), so `misses` is unavailable at 600.
+Last reachable control frame, STOP 3 (`records-off-s3`):
+frames=3, draws_frame=4, `desc_translate_hit=0 desc_translate_miss=0`.
+
+## Descriptor-records slice-2 pair (STOP 600 blocked; measured at STOP 3)
+
+`RIPTIDE_DESC_RECORDS=1 RIPTIDE_DESC_WINDOW=0` (`records-on-s3`):
+
+```text
+STOP-AT-FRAME n=3
+DESC-RECORD writes=7 inline=0 no_shadow=0 refused=1 refuse_encode=1 refuse_stride=0 refuse_unreadable=0 resolves=6 cache_hits=0 rebuilds=0 stale=0 window=0 ns=4406800
+D3D12-STREAM frame=3 ... draws_frame=4
+```
+
+Off (`records-off-s3`, defaults): no `DESC-RECORD` line; frames=3,
+draws_frame=4, `desc_translate_hit=0 desc_translate_miss=0`.
+
+Both runs stop cleanly at frame 3 (no dump); the 600-frame pair needs the
+frame-4 WARP removal understood first.
