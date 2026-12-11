@@ -2140,6 +2140,13 @@ extern "system" fn create_committed_resource(
             note_l0_attempt(request, &requested);
             Some(system_l0_heap())
         }
+        // A committed resource has no console address the refresh could copy
+        // from, so the mapped variant is never chosen here; keep the plain L0
+        // heap if the policy ever names it.
+        HostPlacement::SystemL0Mapped => {
+            note_l0_attempt(request, &requested);
+            Some(system_l0_heap())
+        }
     };
     let mut host_heap_type = l0_heap
         .as_ref()
@@ -19800,21 +19807,28 @@ fn buffers_l0_enabled() -> bool {
 /// The forced placement of a read-only buffer. Buffers with a write flag
 /// (UAV destinations, targets) and textures are unchanged: the title writes
 /// them on the GPU, where a bus read would be a stall. The free-RAM floor still
-/// applies, so a machine without room keeps its video memory.
+/// applies, so a machine without room keeps its video memory. The size rule is
+/// the reference's: under 1 MiB the copy stays in the PC's memory and the
+/// loader refreshes it; from 1 MiB up the buffer keeps a copy on the card.
 fn buffer_l0_placement(
     enabled: bool,
     dimension: u32,
     host_flags: u32,
+    bytes: u64,
     free_ram: u64,
     ram_floor: u64,
 ) -> HostPlacement {
-    if !enabled || dimension != 1 || host_flags & HOST_WRITABLE_FLAGS != 0 {
+    if !enabled
+        || dimension != 1
+        || host_flags & HOST_WRITABLE_FLAGS != 0
+        || !crate::hle::l0_buffer::fits_system_memory(bytes)
+    {
         return HostPlacement::Default;
     }
     if ram_floor != 0 && free_ram < ram_floor {
         return HostPlacement::Default;
     }
-    HostPlacement::SystemL0
+    HostPlacement::SystemL0Mapped
 }
 
 /// Where the host resource for a title resource is created.
@@ -19825,6 +19839,10 @@ enum HostPlacement {
     /// `D3D12_HEAP_TYPE_CUSTOM`, `WRITE_BACK` CPU pages, `MEMORY_POOL_L0`:
     /// system memory, which the local video-memory budget never counts.
     SystemL0,
+    /// The same system-memory heap, but the loader keeps a persistent CPU
+    /// mapping and refreshes the bytes itself (`l0_buffer`). Only a read-only
+    /// buffer under 1 MiB takes this placement.
+    SystemL0Mapped,
 }
 
 /// A read-only resource moves to system memory once local usage plus the
@@ -19880,7 +19898,7 @@ enum CreateRetry {
 /// it always was: a second identical result would add nothing.
 fn create_retry(placement: HostPlacement, hr: i32) -> CreateRetry {
     match (placement, hr >= 0) {
-        (HostPlacement::SystemL0, false) => CreateRetry::RetryLocal,
+        (HostPlacement::SystemL0 | HostPlacement::SystemL0Mapped, false) => CreateRetry::RetryLocal,
         _ => CreateRetry::Accept,
     }
 }
@@ -19946,13 +19964,31 @@ mod vram_guard_tests {
     fn a_read_only_buffer_moves_to_system_memory_when_the_switch_is_on() {
         // Dimension 1, no write flag: constants, vertex/index or sampled data.
         assert_eq!(
-            buffer_l0_placement(true, 1, 0, 32 * GB, 6 * GB),
-            HostPlacement::SystemL0
+            buffer_l0_placement(true, 1, 0, 65_536, 32 * GB, 6 * GB),
+            HostPlacement::SystemL0Mapped
         );
         // Flags 0x20000 (ALLOW_ONLY_NON_RT_DS_TEXTURES) is not a write flag.
         assert_eq!(
-            buffer_l0_placement(true, 1, 0x2_0000, 32 * GB, 6 * GB),
-            HostPlacement::SystemL0
+            buffer_l0_placement(true, 1, 0x2_0000, 65_536, 32 * GB, 6 * GB),
+            HostPlacement::SystemL0Mapped
+        );
+    }
+
+    #[test]
+    fn a_buffer_from_one_mib_up_keeps_a_copy_on_the_card() {
+        // The reference's size rule (`shadow.rs:249-258`): under 1 MiB the copy
+        // stays in the PC's memory; from 1 MiB up it gets a copy on the card.
+        assert_eq!(
+            buffer_l0_placement(true, 1, 0, (1 << 20) - 1, 32 * GB, 6 * GB),
+            HostPlacement::SystemL0Mapped
+        );
+        assert_eq!(
+            buffer_l0_placement(true, 1, 0, 1 << 20, 32 * GB, 6 * GB),
+            HostPlacement::Default
+        );
+        assert_eq!(
+            buffer_l0_placement(true, 1, 0, 16 << 20, 32 * GB, 6 * GB),
+            HostPlacement::Default
         );
     }
 
@@ -19965,7 +20001,7 @@ mod vram_guard_tests {
         };
         assert_eq!(
             placement_decide(4096, &desc, true, 64 * GB),
-            HostPlacement::SystemL0
+            HostPlacement::SystemL0Mapped
         );
         assert_eq!(
             placement_decide(4096, &desc, false, 64 * GB),
@@ -19978,11 +20014,11 @@ mod vram_guard_tests {
         // UAV destinations and targets are written by shaders every frame; a
         // bus read of them would stall, so they keep their local heap.
         assert_eq!(
-            buffer_l0_placement(true, 1, 0x4, 32 * GB, 6 * GB),
+            buffer_l0_placement(true, 1, 0x4, 65_536, 32 * GB, 6 * GB),
             HostPlacement::Default
         );
         assert_eq!(
-            buffer_l0_placement(true, 1, 0x1, 32 * GB, 6 * GB),
+            buffer_l0_placement(true, 1, 0x1, 65_536, 32 * GB, 6 * GB),
             HostPlacement::Default
         );
     }
@@ -19990,7 +20026,7 @@ mod vram_guard_tests {
     #[test]
     fn the_buffer_switch_does_not_move_textures() {
         assert_eq!(
-            buffer_l0_placement(true, 3, 0, 32 * GB, 6 * GB),
+            buffer_l0_placement(true, 3, 0, 65_536, 32 * GB, 6 * GB),
             HostPlacement::Default
         );
     }
@@ -19998,7 +20034,7 @@ mod vram_guard_tests {
     #[test]
     fn the_buffer_switch_is_off_unless_asked_for() {
         assert_eq!(
-            buffer_l0_placement(false, 1, 0, 32 * GB, 6 * GB),
+            buffer_l0_placement(false, 1, 0, 65_536, 32 * GB, 6 * GB),
             HostPlacement::Default
         );
     }
@@ -20006,13 +20042,13 @@ mod vram_guard_tests {
     #[test]
     fn a_buffer_stays_local_when_free_ram_is_below_the_floor() {
         assert_eq!(
-            buffer_l0_placement(true, 1, 0, 2 * GB, 6 * GB),
+            buffer_l0_placement(true, 1, 0, 65_536, 2 * GB, 6 * GB),
             HostPlacement::Default
         );
         // A zero floor disables the gate.
         assert_eq!(
-            buffer_l0_placement(true, 1, 0, 2 * GB, 0),
-            HostPlacement::SystemL0
+            buffer_l0_placement(true, 1, 0, 65_536, 2 * GB, 0),
+            HostPlacement::SystemL0Mapped
         );
     }
 
@@ -20020,6 +20056,10 @@ mod vram_guard_tests {
     fn a_failed_l0_create_is_retried_on_the_local_heap() {
         assert_eq!(
             create_retry(HostPlacement::SystemL0, E_INVALIDARG),
+            CreateRetry::RetryLocal
+        );
+        assert_eq!(
+            create_retry(HostPlacement::SystemL0Mapped, E_INVALIDARG),
             CreateRetry::RetryLocal
         );
     }
@@ -20423,6 +20463,83 @@ fn system_l0_heap() -> HeapProperties {
     }
 }
 
+/// Map a write-back L0 buffer once and register it for the submit refresh. The
+/// host resource stays owned by its wrapper; the entry is dropped before the
+/// resource is released.
+fn map_l0_buffer(host: *mut c_void, title: u64, bytes: u64) -> Option<*mut c_void> {
+    if host.is_null() || title == 0 || bytes == 0 {
+        return None;
+    }
+    let map = unsafe { host_method::<HostResourceMap>(host, pc::resource::MAP) };
+    let mut cpu: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a live host resource and the whole subresource 0.
+    let hr = unsafe { map(host, 0, std::ptr::null(), &mut cpu) };
+    if hr < 0 || cpu.is_null() {
+        static FAILED: AtomicU64 = AtomicU64::new(0);
+        let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 {
+            eprintln!(
+                "L0-BUFFER map failed n={n} host={host:p} title={title:#x} bytes={bytes} hr={hr:#x} (resource stays zero-filled)"
+            );
+        }
+        return None;
+    }
+    crate::hle::l0_buffer::register(
+        host as usize,
+        title,
+        cpu as usize,
+        usize::try_from(bytes).unwrap_or(0),
+    );
+    Some(cpu)
+}
+
+/// Release the persistent mapping and its refresh entry before the host
+/// resource goes away.
+fn unmap_l0_buffer(host: *mut c_void) {
+    if host.is_null() {
+        return;
+    }
+    if crate::hle::l0_buffer::forget(host as usize).is_some() {
+        let unmap = unsafe { host_method::<HostResourceUnmap>(host, pc::resource::UNMAP) };
+        // SAFETY: the mapping was made by `map_l0_buffer` for subresource 0.
+        unsafe { unmap(host, 0, std::ptr::null()) };
+    }
+}
+
+/// Every mapped L0 buffer is refreshed from its title range once per submit,
+/// before the lists that read it execute. This is the whole CPU side of the
+/// class: one copy from pages the title already wrote, no staging resource.
+fn refresh_l0_buffers() {
+    if crate::hle::l0_buffer::live().0 == 0 {
+        return;
+    }
+    let (buffers, bytes, refused) = crate::hle::l0_buffer::refresh_all(crate::hle::xmem::read);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_multiple_of(300) {
+        let (total, total_bytes, total_refused, ns) = crate::hle::l0_buffer::totals();
+        eprintln!(
+            "L0-REFRESH n={n} buffers={buffers} bytes={bytes} refused={refused} total={total} total_bytes={total_bytes} total_refused={total_refused} ns={ns}"
+        );
+    }
+}
+
+/// The custom heap for a title buffer the loader refreshes itself: the same
+/// system-memory pool with `WRITE_BACK` pages, so the resource can be mapped
+/// once and filled by the CPU (the reference's `shared_buffer`,
+/// `larp host.rs:17945-17953`). The title must not be writing these bytes while
+/// the GPU reads them; the refresh runs at submit, after the title's CPU
+/// writes and before the list that reads them.
+fn system_l0_write_back_heap() -> HeapProperties {
+    HeapProperties {
+        heap_type: D3D12_HEAP_TYPE_CUSTOM,
+        cpu_page_property: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+        memory_pool_preference: D3D12_MEMORY_POOL_L0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    }
+}
+
 /// The free physical memory the L0 fallback keeps in reserve. `RIPTIDE_L0_RAM_FLOOR_MB`
 /// (default 6144, `0` disables the gate): below it a read-only resource stays
 /// in video memory rather than moving its bytes to a machine that has no room.
@@ -20580,10 +20697,11 @@ fn placement_decide(
         buffers_l0,
         host_desc.dimension,
         host_flags,
+        request,
         free_ram,
         l0_ram_floor_bytes(),
     );
-    if forced == HostPlacement::SystemL0 {
+    if forced != HostPlacement::Default {
         return forced;
     }
     let overflow = vram_overflow_margin_bytes();
@@ -21852,6 +21970,7 @@ fn wait_submit_enabled() -> bool {
 
 extern "system" fn queue_execute(this: *mut QueueObject, count: u32, lists: *const *mut c_void) {
     refresh_constant_uploads();
+    refresh_l0_buffers();
     if !this.is_null() {
         // SAFETY: checked non-null; the queue lives for the call.
         let host = unsafe { (*this).host };
@@ -24079,6 +24198,7 @@ extern "system" fn queue_execute_x(
     _flags: u32,
 ) {
     refresh_constant_uploads();
+    refresh_l0_buffers();
     if !this.is_null() {
         note_call_ring(this as usize, "ExecuteCommandLists");
         // SAFETY: checked non-null; the queue lives for the call.
@@ -38748,7 +38868,7 @@ fn revive_view_at_bind(handle: u64) -> bool {
     }
     let layout = if view.resource.dimension == 1 { 1 } else { 0 };
     let Some((host, _gpu, bytes, _alignment, _heap)) =
-        create_host_backing(device, &view.resource, layout, std::ptr::null())
+        create_host_backing(device, &view.resource, layout, std::ptr::null(), 0)
     else {
         static FAILED: AtomicU64 = AtomicU64::new(0);
         let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -39320,7 +39440,7 @@ fn revive_backing(resource: *mut ResourceObject) -> bool {
     // SAFETY: a live device wrapper. A fresh backing starts COMMON; the title's
     // barriers after the reference move it to the state it needs.
     let Some((host, gpu, bytes, _alignment, _heap)) =
-        create_host_backing(unsafe { &*device }, &desc, layout, std::ptr::null())
+        create_host_backing(unsafe { &*device }, &desc, layout, std::ptr::null(), 0)
     else {
         retirement()
             .lock()
@@ -39396,7 +39516,7 @@ fn create_deferred_backing(resource: *mut ResourceObject) -> bool {
         .as_ref()
         .map_or(std::ptr::null(), |words| words.as_ptr().cast::<c_void>());
     let Some((host, gpu, bytes, _alignment, _heap)) =
-        create_host_backing(device_ref, &deferred.desc, deferred.layout, clear)
+        create_host_backing(device_ref, &deferred.desc, deferred.layout, clear, 0)
     else {
         // Keep the record so a later reference retries. The desc is logged in
         // full: a failure here is a placement the eager path would have made.
@@ -40482,6 +40602,7 @@ fn page_backing_acquire(
         &page_desc,
         0xffff_ffff,
         std::ptr::null(),
+        0,
     );
     let Some((host, gpu, bytes, _alignment, _heap_type)) = created else {
         // The reference is dropped with the failed acquire.
@@ -40704,7 +40825,7 @@ fn page_materialize(resource: *mut ResourceObject, reason: &'static str) -> bool
     }
     // SAFETY: a live device.
     let Some((host, gpu, bytes, _alignment, _heap_type)) =
-        create_host_backing(unsafe { &*device }, &desc, 0xffff_ffff, std::ptr::null())
+        create_host_backing(unsafe { &*device }, &desc, 0xffff_ffff, std::ptr::null(), 0)
     else {
         log_page_pool_fallback("materialize-failed", address, &desc);
         return false;
@@ -41908,6 +42029,9 @@ extern "system" fn resource_release(this: *mut ResourceObject) -> u32 {
                 page_backing_release(host_device, page_key);
             }
         } else if !host.is_null() {
+            // A mapped write-back buffer is unmapped and forgotten before its
+            // host resource can be released.
+            unmap_l0_buffer(host);
             if std::env::var_os("RIPTIDE_RETIRE_RESOURCES").is_some() {
                 if release_host_share(host as usize, host_bytes).is_some() {
                     retire_host_resource(host);
@@ -43615,7 +43739,7 @@ fn create_gpu_local_resource(
         return rc;
     }
     let Some((host_resource, gpu_address, info_size, info_alignment, heap_type)) =
-        create_host_backing(device, requested, layout, clear)
+        create_host_backing(device, requested, layout, clear, address)
     else {
         return refuse_backing(address, requested, "host refused the resource backing");
     };
@@ -43697,6 +43821,7 @@ fn create_host_backing(
     requested: &ResourceDesc,
     layout: u32,
     clear: *const c_void,
+    title: u64,
 ) -> Option<(*mut c_void, u64, u64, u64, u32)> {
     if device.host.is_null() {
         return None;
@@ -43728,6 +43853,14 @@ fn create_host_backing(
         return None;
     }
     let placement = placement_for(info.size, &host_desc);
+    // A mapped placement needs the console address the refresh copies from. A
+    // caller without one (a pooled page backing, a revived record) keeps the
+    // plain L0 fallback, which is filled by GPU copies as before.
+    let placement = if placement == HostPlacement::SystemL0Mapped && title == 0 {
+        HostPlacement::SystemL0
+    } else {
+        placement
+    };
     // An L0 page is system memory: its bytes never reach the local budget the
     // guard protects, so the request is not checked against it.
     let mut properties = match placement {
@@ -43738,6 +43871,10 @@ fn create_host_backing(
         HostPlacement::SystemL0 => {
             note_l0_attempt(info.size, requested);
             system_l0_heap()
+        }
+        HostPlacement::SystemL0Mapped => {
+            note_l0_attempt(info.size, requested);
+            system_l0_write_back_heap()
         }
     };
     let create = unsafe {
@@ -43832,6 +43969,9 @@ fn create_host_backing(
     }
     if properties.heap_type == D3D12_HEAP_TYPE_CUSTOM {
         note_l0_success(info.size);
+        if placement == HostPlacement::SystemL0Mapped {
+            map_l0_buffer(host_resource, title, requested.width);
+        }
     }
     let gpu = unsafe {
         host_method::<HostResourceGpuAddress>(host_resource, pc::resource::GET_GPU_VIRTUAL_ADDRESS)
@@ -43911,6 +44051,12 @@ extern "system" fn create_committed_resource3(
         // System memory: the request never reaches the local budget the guard
         // protects, so it is not checked against it.
         HostPlacement::SystemL0 => {
+            note_l0_attempt(request, &requested);
+            Some(system_l0_heap())
+        }
+        // A committed3 resource has no console address the refresh could copy
+        // from; keep the plain L0 heap as for the other committed path.
+        HostPlacement::SystemL0Mapped => {
             note_l0_attempt(request, &requested);
             Some(system_l0_heap())
         }

@@ -25,6 +25,8 @@ pub mod gpu_only;
 pub mod image_patch;
 pub mod kernel;
 pub(crate) mod lock_order;
+// Slice 2 of docs/design/title-buffers-l0.md: mapped write-back L0 buffers.
+pub(crate) mod l0_buffer;
 pub mod memory;
 pub(crate) mod native_bind;
 pub(crate) mod native_pack;
