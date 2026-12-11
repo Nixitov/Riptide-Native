@@ -8800,6 +8800,18 @@ mod descriptor_record_tests {
     }
 
     #[test]
+    fn a_console_sized_heap_is_placed_on_a_64_increment_host() {
+        let count = 1_245_184u32;
+        let console = u64::from(count) * 32;
+        let host = u64::from(count) * 64;
+        assert!(heap_placement_matches(0x31ad_0000, console, count, 0));
+        assert!(
+            !heap_placement_matches(0x31ad_0000, host, count, 0),
+            "the host increment must not size the console heap"
+        );
+        assert!(!heap_placement_matches(0, console, count, 0));
+    }
+    #[test]
     fn the_title_is_told_the_console_descriptor_size_on_any_host() {
         let _guard = setup();
         // A host whose increment is 64 (WARP) must not change what the title steps
@@ -33856,6 +33868,10 @@ fn reserves_view_null_slot(record: HeapRecord) -> bool {
     record.kind == 0 && record.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0
 }
 
+fn heap_placement_matches(address: u64, placement_size: u64, count: u32, kind: u32) -> bool {
+    address != 0 && placement_size == u64::from(console_stride(kind)) * u64::from(count.max(1))
+}
+
 fn descriptor_host_count(requested: &DescriptorHeapDesc) -> (u32, bool) {
     let shader_visible = requested.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0;
     if requested.kind == 0 && shader_visible && requested.count > HOST_VIEW_HEAP_CAP {
@@ -34057,8 +34073,15 @@ extern "system" fn create_descriptor_heap(
     };
     // SAFETY: a host device and a host heap type.
     let stride = unsafe { get_increment(device.host, requested.kind) };
-    let size = u64::from(stride) * u64::from(requested.count.max(1));
-    let placed = placement.address != 0 && placement.size == size;
+    // The placement is the title's own console memory: its size is count times the
+    // CONSOLE stride. The host heap may use another increment underneath (WARP: 64).
+    let size = u64::from(console_stride(requested.kind)) * u64::from(requested.count.max(1));
+    let placed = heap_placement_matches(
+        placement.address,
+        placement.size,
+        requested.count,
+        requested.kind,
+    );
     eprintln!(
         "D3D12-DESC heap request kind={} ({}) count={} flags={:#x} nodes={} shader_visible={} dropped_flags={dropped_flags:#x}{}",
         requested.kind,
@@ -34313,8 +34336,9 @@ extern "system" fn create_descriptor_heap(
     // The tail the console uses past the host cap. The title writes descriptors
     // at `start`; watch the tail so a write above the cap is counted.
     if capped {
-        let tail = start + u64::from(host_count) * u64::from(stride);
-        let tail_len = u64::from(requested.count - host_count) * u64::from(stride);
+        let tail = start + u64::from(host_count) * u64::from(console_stride(requested.kind));
+        let tail_len =
+            u64::from(requested.count - host_count) * u64::from(console_stride(requested.kind));
         let start_info = query_mbi(start);
         let tail_info = query_mbi(tail);
         eprintln!(
