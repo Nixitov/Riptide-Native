@@ -34777,8 +34777,10 @@ extern "system" fn create_descriptor_heap(
     let host_flags = requested.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE;
     let dropped_flags = requested.flags & !DESCRIPTOR_HEAP_SHADER_VISIBLE;
     // The host's shader-visible CBV/SRV/UAV heap maximum. The console heap is
-    // larger (1,245,184 in the retail title); cap the host heap and count every
-    // touch past the cap. This is a probe, not a silent truncation.
+    // larger (1,245,184 in the retail title); the host heap is capped at
+    // 1,000,000 on every device (D3D12 limit, id=645). A driver that accepts
+    // more leaves the heap undefined, and dynamic ResourceDescriptorHeap
+    // indexing faults; the console tail is served by the table-window ring.
     let (host_count, capped) = descriptor_host_count(&requested);
     // The console description is followed by a placement: the title's own
     // 32-bit address for the descriptor memory. The CPU handle must be that
@@ -34845,9 +34847,8 @@ extern "system" fn create_descriptor_heap(
     };
     let mut host: *mut c_void = std::ptr::null_mut();
     let mut hr = E_FAIL;
-    let mut host_count = host_count;
-    let mut capped = capped;
-    // A tier-3 host may hold the whole console heap; the cap is the fallback.
+    // The host count never exceeds the cap: `heap_counts_to_try` clamps it, and
+    // the accepted full-size path is gone on every device.
     for count in heap_counts_to_try(requested.count, host_count) {
         let host_desc = DescriptorHeapDesc {
             kind: requested.kind,
@@ -34866,14 +34867,9 @@ extern "system" fn create_descriptor_heap(
             )
         };
         if hr >= 0 && !host.is_null() {
-            if capped && count == requested.count {
-                eprintln!(
-                    "DESC-HEAP-FULL kind={} count={count} (the host holds the whole console heap; no cap)",
-                    requested.kind
-                );
-                host_count = count;
-                capped = false;
-            }
+            // The host count is never above the cap by construction: the
+            // full-size path is gone on every device (a shader-visible view
+            // heap above the limit is undefined and faults heap indexing).
             break;
         }
         eprintln!(
@@ -35391,14 +35387,13 @@ fn clamp_srv_mips(words: &mut [u32], resource_mips: u32) -> Result<(), &'static 
     Ok(())
 }
 
-/// The host heap sizes to try, largest first: the console's own count, then
-/// the shader-visible cap when the count exceeds it.
+/// The host heap size to try: the requested count clamped to the cap. A count
+/// above the shader-visible CBV/SRV/UAV limit is never attempted, even when the
+/// driver would accept it (WARP does): such a heap is undefined, and dynamic
+/// `ResourceDescriptorHeap` indexing faults. The console tail past the cap is
+/// served by the table-window ring.
 fn heap_counts_to_try(requested: u32, cap: u32) -> Vec<u32> {
-    if cap < requested {
-        vec![requested, cap]
-    } else {
-        vec![requested]
-    }
+    vec![requested.min(cap)]
 }
 
 /// What to do with a placement outside every registered page pool once the
@@ -53722,14 +53717,18 @@ mod descriptor_heap_attempt_tests {
     use super::*;
 
     #[test]
-    fn a_capped_heap_tries_the_console_size_before_the_cap() {
-        // Run hang-1: the title's ring walks 4096 descriptors a frame through a
-        // 1,245,184-slot console heap; at the 1,000,000 cap the first frame past
-        // it read beyond the host heap and the GPU hung.
-        assert_eq!(
-            heap_counts_to_try(1_245_184, 1_000_000),
-            vec![1_245_184, 1_000_000]
-        );
+    fn a_capped_heap_never_tries_a_count_above_the_cap() {
+        // The console heap is 1,245,184 descriptors, but the shader-visible
+        // CBV/SRV/UAV limit is 1,000,000 on every device (D3D12 id=645). A
+        // driver that accepts more (WARP) leaves the heap undefined, and
+        // dynamic ResourceDescriptorHeap indexing faults (frame-4 removal).
+        // The console tail is served by the table-window ring instead.
+        assert_eq!(heap_counts_to_try(1_245_184, 1_000_000), vec![1_000_000]);
+    }
+
+    #[test]
+    fn a_heap_below_the_cap_keeps_its_size() {
+        assert_eq!(heap_counts_to_try(802_815, 1_000_000), vec![802_815]);
     }
 
     #[test]
