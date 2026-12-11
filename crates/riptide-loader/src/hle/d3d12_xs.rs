@@ -8829,6 +8829,23 @@ mod descriptor_record_tests {
         );
     }
     #[test]
+    fn a_title_cell_receives_only_the_console_stride() {
+        let src: *mut [u8; 64] = Box::leak(Box::new([0xAAu8; 64]));
+        let dst: *mut [u8; 64] = Box::leak(Box::new([0u8; 64]));
+        let mut record = heap(dst as u64);
+        record.host_start = src as u64;
+        record.stride = 64; // a heap record carrying the host increment
+        copy_view_to_shadow(record, src as u64, dst as u64);
+        // SAFETY: both are leaked 64-byte boxes in this test process.
+        let bytes = unsafe { std::ptr::read_unaligned(dst as *const [u8; 64]) };
+        assert_eq!(&bytes[..32], &[0xAAu8; 32], "the console cell is written");
+        assert_eq!(
+            &bytes[32..],
+            &[0u8; 32],
+            "the next console cell is left alone; a 64-byte copy overwrites a free cell's link"
+        );
+    }
+    #[test]
     fn a_title_heap_is_sized_by_the_console_stride() {
         assert_eq!(
             title_heap_bytes(2, 241),
@@ -15867,7 +15884,7 @@ fn copy_view_to_shadow(record: HeapRecord, host_handle: u64, handle: u64) {
         std::ptr::copy_nonoverlapping(
             host_handle as *const u8,
             handle as *mut u8,
-            record.stride as usize,
+            usize::try_from(console_stride(record.kind)).unwrap_or(32),
         )
     };
 }
