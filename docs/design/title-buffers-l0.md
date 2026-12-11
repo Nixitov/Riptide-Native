@@ -121,4 +121,44 @@ heap the bytes land in.
    single console address to refresh from.
 3. **Hot-buffer dual copy.** From 1 MiB up keep a local copy fed by changed
    64 KiB pieces, as `card_for` does, if slice 2 shows the bus read in the frame
-   time. Only after the real-GPU numbers exist.
+   time. Only after the real-GPU numbers exist. Not done now: it needs a second
+   card resource per buffer, per-piece dirty tracking and a GPU-side compare —
+   the reference's `card_for`/`Card` machinery — and its trigger is the frame
+   time measurement below, which WARP cannot produce.
+
+## 7. Real-GPU validation plan (user present; not run while away)
+
+Run the default path first; then the switch off/on at each stop. Keep every
+cache.
+
+**Environment.** The parity set used by `screen-long-f` (fresh verified pack,
+`RIPTIDE_NATIVE_PACK`, `RIPTIDE_CPU_PROFILE=1`, `RIPTIDE_STOP_AT_FRAME`,
+`RIPTIDE_MAP_UPLOAD=1`, `RIPTIDE_STORAGE=1`, `RIPTIDE_LAZY_XMEM=1`,
+`RIPTIDE_PAGE_POOL=1`, `RIPTIDE_CONSOLE=series-x`, `RIPTIDE_LAZY_PSO=1`,
+`RIPTIDE_PRESENT_WINDOW=1`, input/network vars as in `docs/live-runs.md`), with
+`RIPTIDE_L0_RAM_FLOOR_MB` at its default 6144. The ON half adds
+`RIPTIDE_BUFFERS_L0=1`; nothing else changes between halves.
+
+**Stops.** 600, then 1000, then 1400, each off then on.
+
+**Compare, at each stop:**
+
+- VRAM: `CPU-PROFILE vram_usage` and `D3D12-RESOURCE` live totals, against
+  `screen-long-f` at the same frame. Expect the moved class gone: ~1.1 GB by
+  859, so a visible drop from 1000 up.
+- CPU: `refresh_us`, `map_upload_ms` and the frame delta from `CPU-PROFILE`;
+  `L0-REFRESH buffers/bytes/refused/ns`. The pass must stay under ~1 ms at
+  steady state (0.9 MB took 0.15-0.21 ms at boot; scale by the live byte count).
+- Frames: fps p50/p99 and the last frame reached, against `screen-long-f`.
+- `l0_resources`/`l0_bytes` track the read-only buffer set; no `D3D12-RESOURCE
+  l0` line names a write-having buffer; `l0_fallbacks=0`; `L0-BUFFER map
+  failed` absent; `refused=0` in steady frames.
+
+**Acceptance.** Same last frame and draws/frame per stop, no new debug ids, no
+`DEVICE_HUNG`/`DEVICE_REMOVED`; `refused=0`; VRAM lower by the moved class (not
+just equal); fps p50/p99 not below `screen-long-f` by more than 1%; private
+bytes stay above the free-RAM floor.
+
+**Stop conditions.** Any device removal, `refused>0` at steady state, or an fps
+regression on a buffer of 1 MiB or more: keep that size class local (slice 3)
+before the switch is defaulted on.
