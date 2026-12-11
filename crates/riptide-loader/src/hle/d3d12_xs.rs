@@ -5985,7 +5985,22 @@ fn create_compute_pipeline_state_x_inner(
     } else {
         let input = probe.as_deref().unwrap_or(cs);
         match crate::hle::shader::prepare_with_state(input, head.node_mask, head.flags) {
-            Ok(crate::hle::shader::Prepared::Unchanged) => {}
+            Ok(crate::hle::shader::Prepared::Unchanged) => {
+                // The pack (or an earlier pass) already put host DXIL here: this is
+                // the only place that artifact can be captured for a disassembly.
+                let short = hash.to_hex();
+                let prefix = &short[..16];
+                eprintln!(
+                    "SHADER-UNCHANGED original={} bytes={} blake3={prefix}",
+                    head.cs_len,
+                    input.len()
+                );
+                let _ = write_shader_dump(
+                    prefix,
+                    &format!("{prefix}-{}-unchanged.dxil", input.len()),
+                    input,
+                );
+            }
             Ok(crate::hle::shader::Prepared::Rebuilt(bytes)) => {
                 eprintln!(
                     "SHADER-REBUILD original={} rebuilt={} blake3={}",

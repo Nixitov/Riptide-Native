@@ -741,3 +741,29 @@ returns (it is the pack's DXIL), then `dxc -dumpbin` the PS with the matching le
 list every `ResourceDescriptorHeap` access (index expression, class) against
 `buffer_kinds`. Only then decide between "the ISA analysis missed the CBV" and
 "the emitted DXIL reads a class the analysis typed differently".
+
+### id=939: the register type is the console root signature's (2026-12-11, later)
+
+`Device.CreateRootSignature` forwards the title's blob to the host unchanged
+(`d3d12_xs.rs:2333`), so a descriptor-table range's register type in GBV is the
+console root signature's own range type, not our translation. That matches id=709
+in the same run ("parameter [0] ... type SRV"): the bound host root signature is
+the title's.
+
+So the cell is wrong, not the range: the table's cell 0 holds an SRV we created on
+an earlier bind. The mirror skips it as `known_host` (its host bytes are a
+descriptor in `HOST_DESCRIPTOR_CELLS`) because the pack declares **no kind** for
+that cell (`declared=None`), so the Null-plan path - which would write a null of
+the declared kind - never runs. The skip must compare the kind the cell was
+*created* as against the kind the range declares now; `SrvRecord` does not carry
+that kind today.
+
+The `Prepared::Unchanged` dump is in (`SHADER-UNCHANGED`, `<blake3>-<len>-unchanged.dxil`):
+49 DXILs captured in `dxil-run2`. Correlating one with the failing PS needs the PS
+container's hash at PSO creation: the DEFERRED `ps=` length is the console
+container length in the stream, while the bytes the pack supplies are a different
+length, so length matching fails. Next: log the PS stage's hash at PSO creation.
+
+Draw 1 is a title draw (DEFERRED PSO from the title's CreateGraphicsPipelineStateX);
+the injected composite/present passes are recorded on our own lists and were not
+drawing at frame 3.
