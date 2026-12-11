@@ -265,6 +265,30 @@ usable bench only up to the first heap-indexing draw; control 600, GBV 150 and
 the records pair at 600 are unattainable on WARP until a WARP-only non-heap
 path exists (root descriptors or descriptor records).
 
+### Over-limit heap ruled out (`a18428f5`)
+
+`heap_counts_to_try` tried the console count (1,245,184) first and kept it when
+the driver accepted it (`DESC-HEAP-FULL`). A shader-visible CBV/SRV/UAV heap
+above the D3D12 limit of 1,000,000 (debug layer id=645) is undefined. The fix
+clamps on every device: `heap_counts_to_try(requested, cap)` returns
+`vec![requested.min(cap)]`, and the full-size path is gone. Red test
+`a_capped_heap_never_tries_a_count_above_the_cap`; 920 tests, fmt/clippy clean.
+
+With the cap in effect (`D3D12-DESC heap created ... count=1245184
+host_count=1000000 capped=true`):
+
+| only id | result |
+|---|---|
+| 6 (ps-2949 heap indexing) | removal frame 4 |
+| 7 (ps-3321 + vs-4577 heap indexing) | removal frame 4 |
+
+So the over-limit heap is **not** the cause. It is still a real correctness fix
+(the API limit is 1,000,000; NVIDIA refused the oversized heap anyway). The
+conclusion stands: WARP fails on the first draw whose shader uses SM 6.6
+`ResourceDescriptorHeap` indexing, with valid DXIL; WARP is a bench only up to
+that draw.
+
+
 
 
 
