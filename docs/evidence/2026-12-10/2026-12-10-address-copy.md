@@ -924,3 +924,20 @@ on our returned host CPU handle from a debug-layer-only int3.
 For the real-GPU default path: the console table (32/16/128/128) is now what the title is
 told on every device, which is the console fact; the host values were only ever diagnostic.
 No fix was made this round.
+
+### Console-stride placement works; the next stop is an unbacked placement (2026-12-11)
+
+Run `placed-control600` at 8a955074 (no debug layer, STOP 600):
+`D3D12-DESC placement address=0x37db0000 size=39845888 expected=39845888 placed=true
+host_start=0x186d5070000 start=0x37db0000`, and **0 BREAKPOINT frames** - the frame-8
+int3 was the placement refusal (host increment used to size the console heap), not the
+debug layer. The title now gets its own console address as the heap's CPU base.
+
+The run still ends early (frame ~8, title stack, `EXCEPTION fault r10=... 
+r10_owner=private/heap`), and the log names why: `D3D12-DESC placement commit
+address=0x37db0000 logical=39845888 backed=10485760` - only 10 MiB of the 38 MiB heap
+is backed, so a later write into the title's own heap has no page behind it.
+
+Next: back the whole placement (or commit on the title's page fault) instead of only
+the pages committed at creation; one fix, red test, then control 600 -> GBV 150 ->
+slice-2 pair.
