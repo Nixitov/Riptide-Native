@@ -6382,7 +6382,7 @@ fn host_increment(kind: u32) -> u64 {
 
 /// The host address for a console byte offset inside record's heap.
 fn host_offset(record: HeapRecord, console_offset: u64) -> u64 {
-    let stride = u64::from(record.stride.max(1));
+    let stride = u64::from(console_stride(record.kind).max(1));
     (console_offset / stride).saturating_mul(host_increment(record.kind))
 }
 /// Map a title CPU descriptor handle to the host CPU handle for a descriptor
@@ -8804,9 +8804,10 @@ mod descriptor_record_tests {
         let _guard = setup();
         // A host whose increment is 64 (WARP) must not change what the title steps
         // its own console heap by: the shaders and the cells are in 32s.
-        assert_eq!(reported_increment(0, 64), 32);
-        assert_eq!(reported_increment(0, 32), 32);
-        assert_eq!(reported_increment(3, 8), 32);
+        assert_eq!(reported_increment(0, 64), 32, "views");
+        assert_eq!(reported_increment(1, 64), 16, "samplers");
+        assert_eq!(reported_increment(2, 32), 128, "render targets");
+        assert_eq!(reported_increment(3, 8), 128, "depth");
         let record = heap(0x1000);
         TEST_INCREMENT.store(64, Ordering::Relaxed);
         assert_eq!(host_offset(record, 0x40), 0x80);
@@ -8825,12 +8826,12 @@ mod descriptor_record_tests {
             "WARP: one console cell is two host cells"
         );
         assert_eq!(host_offset(record, 0x20), 0x40);
-        let mut wide = record;
-        wide.stride = 64;
+        let mut sampler = record;
+        sampler.kind = 1;
         assert_eq!(
-            host_offset(wide, 0x40),
-            0x40,
-            "a 64-byte console stride stays one cell"
+            host_offset(sampler, 0x20),
+            0x80,
+            "16-byte sampler cells still scale to the host increment"
         );
         TEST_INCREMENT.store(0, Ordering::Relaxed);
     }
@@ -33821,13 +33822,17 @@ extern "system" fn get_descriptor_handle_increment_size(this: *mut DeviceObject,
 /// for views), and `host_offset` scales a console offset into host bytes underneath;
 /// the title, its cells and the translated shaders stay in console units.
 fn reported_increment(kind: u32, host_size: u32) -> u32 {
-    let _ = (kind, host_size);
-    32
+    let _ = host_size;
+    console_stride(kind)
 }
 
 /// The console's descriptor stride: every descriptor is 32 bytes in the title's CPU
 /// heap, and every translated shader indexes the host heap by that console index.
-const DESCRIPTOR_CONSOLE_STRIDE: u32 = 32;
+const DESCRIPTOR_CONSOLE_STRIDES: [u32; 4] = [32, 16, 128, 128];
+
+fn console_stride(kind: u32) -> u32 {
+    DESCRIPTOR_CONSOLE_STRIDES[kind.min(3) as usize]
+}
 
 /// The host's shader-visible CBV/SRV/UAV heap maximum. The console heap can be
 /// larger (1,245,184 in the retail title); cap the host heap and count every
@@ -34237,7 +34242,8 @@ extern "system" fn create_descriptor_heap(
         placement.address, placement.size
     );
     let shadow_count = if placed {
-        (shadow.backed / u64::from(DESCRIPTOR_CONSOLE_STRIDE)).min(u64::from(host_count)) as u32
+        (shadow.backed / u64::from(console_stride(requested.kind))).min(u64::from(host_count))
+            as u32
     } else {
         host_count
     };
@@ -34285,7 +34291,7 @@ extern "system" fn create_descriptor_heap(
         // The *console* descriptor stride: what the title's CPU handles, its table
         // cells and the translated shaders all assume (32). The host heap's own
         // increment may be larger (WARP: 64) and is applied by `host_offset`.
-        stride: DESCRIPTOR_CONSOLE_STRIDE,
+        stride: console_stride(requested.kind),
         host,
         device: this,
     });
