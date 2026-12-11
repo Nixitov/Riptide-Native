@@ -1442,6 +1442,9 @@ fn report_at(frame: u64, due: bool) {
                 "DESC-RECORD-ENTRY writes={writes} resolves={resolves} stale={stale} entries={entries}"
             );
         }
+        if let Some((resolves, rebuilds, stale)) = crate::hle::d3d12_xs::desc_target_counters() {
+            eprintln!("DESC-RECORD-TARGET resolves={resolves} rebuilds={rebuilds} stale={stale}");
+        }
     }
     let (eligible, count) = crate::hle::d3d12_xs::gpu_only_counters();
     let (

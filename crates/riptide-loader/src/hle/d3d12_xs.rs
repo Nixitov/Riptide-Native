@@ -9569,6 +9569,9 @@ struct ViewDesc {
     /// The title's `DeviceObject` pointer, for `create_host_backing` at revive.
     device_wrapper: usize,
     words: [u32; 8],
+    /// The console VA the view named (0 when the title passed no resource), so a
+    /// bind resolves the resource current at that address.
+    title_address: u64,
     /// The resource description the view named, so a bind after eviction can
     /// create a fresh host from the same description (LARP's view-at-bind).
     resource: ResourceDesc,
@@ -11327,6 +11330,18 @@ fn write_view_record(
     }
 }
 
+/// `DESC-RECORD-TARGET` counters: bind-time target resolutions, in-cell
+/// rebuilds and stale refusals. `None` when the switch is off.
+pub(crate) fn desc_target_counters() -> Option<(u64, u64, u64)> {
+    if !desc_records_enabled() {
+        return None;
+    }
+    Some((
+        TARGET_RESOLVES.load(Ordering::Relaxed),
+        TARGET_REBUILDS.load(Ordering::Relaxed),
+        TARGET_STALE.load(Ordering::Relaxed),
+    ))
+}
 /// `DESC-RECORD-ENTRY` counters: entry writes, resolutions, stale records and
 /// the live table size. `None` when the switch is off.
 pub(crate) fn desc_entry_counters() -> Option<(u64, u64, u64, u64)> {
@@ -13087,6 +13102,16 @@ mod desc_translate_tests {
         assert!(!super::descriptor_names_va_zero([
             0x1000, 0, 0, 0, 0, 0, 0, 0
         ]));
+    }
+
+    #[test]
+    fn a_target_view_rebuilds_only_when_the_current_backing_differs() {
+        // Slice 3c: a bound RTV/DSV resolves to the resource current at its
+        // console VA. Same host: nothing to do; a different host: rebuild in the
+        // same cell; no recorded host: leave it to the retirement path.
+        assert!(!super::target_needs_rebuild(0x1000, 0x1000));
+        assert!(super::target_needs_rebuild(0x1000, 0x2000));
+        assert!(!super::target_needs_rebuild(0, 0x2000));
     }
 
     #[test]
@@ -17002,6 +17027,8 @@ fn create_view_impl(
                     device: device.host as usize,
                     device_wrapper: this as usize,
                     words,
+                    // SAFETY: `host_view_resource` accepted the wrapper.
+                    title_address: unsafe { (*resource).title_address },
                     // SAFETY: `host_view_resource` accepted the wrapper.
                     resource: unsafe { (*resource).desc },
                 },
@@ -27089,12 +27116,23 @@ extern "system" fn list_targets(
                     }
                 }
             }
-            let mut resource = rtv_resources()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(&title)
-                .copied()
-                .unwrap_or(0);
+            let mut resource = if desc_records_enabled() {
+                resolve_target_view(title).unwrap_or_else(|| {
+                    rtv_resources()
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .get(&title)
+                        .copied()
+                        .unwrap_or(0)
+                })
+            } else {
+                rtv_resources()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&title)
+                    .copied()
+                    .unwrap_or(0)
+            };
             // A bound target is a use: refresh its idle clock. A target whose
             // host was retired has no wrapper and its cell was nulled; leave it
             // as the null descriptor rather than naming the dead host.
@@ -33368,11 +33406,21 @@ extern "system" fn list_clear_rtv(
         return E_INVALIDARG as u32 as u64;
     }
     let handle = handle as u64;
-    let mut mapped = rtv_resources()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&handle)
-        .copied();
+    let mut mapped = if desc_records_enabled() {
+        resolve_target_view(handle).or_else(|| {
+            rtv_resources()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&handle)
+                .copied()
+        })
+    } else {
+        rtv_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&handle)
+            .copied()
+    };
     if mapped.is_none()
         && retired_views()
             .lock()
@@ -38119,6 +38167,102 @@ fn revived_hosts() -> &'static Mutex<Vec<usize>> {
 }
 
 static REVIVED_AT_BIND: AtomicU64 = AtomicU64::new(0);
+
+/// Slice 3c: a bound target handle was resolved to the resource current at its
+/// console VA (and, when the backing changed, rebuilt in the same cell).
+pub(crate) static TARGET_RESOLVES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TARGET_REBUILDS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TARGET_STALE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a bound target's recorded host differs from the current one. No
+/// recorded host means the retirement path owns it.
+fn target_needs_rebuild(recorded: usize, current: usize) -> bool {
+    recorded != 0 && recorded != current
+}
+
+/// Resolve a re-bound RTV/DSV handle to the resource current at the console VA
+/// the view recorded. Same host: nothing to do. A different host: rebuild the
+/// same view in the same host cell (creation during recording is legal). An
+/// incompatible resource keeps the old mapping, never an illegal create.
+fn resolve_target_view(handle: u64) -> Option<usize> {
+    let view = view_descs()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&handle)
+        .copied()?;
+    if view.title_address == 0 || view.device == 0 {
+        return None;
+    }
+    let pointer = newest_covering(view.title_address, 1)?;
+    // SAFETY: the registry holds live wrappers.
+    let host = unsafe { (*pointer).host };
+    if host.is_null() {
+        return None;
+    }
+    let current = host as usize;
+    let depth = view.slot == pc::device::CREATE_DEPTH_STENCIL_VIEW;
+    let recorded = if depth {
+        depth_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&handle)
+            .copied()
+            .unwrap_or(0)
+    } else {
+        rtv_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&handle)
+            .copied()
+            .unwrap_or(0)
+    };
+    if recorded == current {
+        TARGET_RESOLVES.fetch_add(1, Ordering::Relaxed);
+        return Some(current);
+    }
+    if !target_needs_rebuild(recorded, current) {
+        return None;
+    }
+    // SAFETY: the registry holds live wrappers.
+    let (resource_desc, resource_format) = unsafe {
+        let desc = (*pointer).desc;
+        (desc, host_resource_desc(&desc).format)
+    };
+    if !revive_view_allowed(depth, resource_desc.flags, view.words[0], resource_format) {
+        TARGET_STALE.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let Some((host_handle, _record)) = view_handle("Device.ResolveTargetView", handle) else {
+        TARGET_STALE.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    // SAFETY: a live device, the current host resource, the recorded host view
+    // description and the host cell the title's handle maps to.
+    unsafe {
+        let create = host_method::<HostCreateView>(view.device as *mut c_void, view.slot);
+        create(
+            view.device as *mut c_void,
+            host,
+            view.words.as_ptr().cast(),
+            host_handle,
+        );
+    }
+    if depth {
+        depth_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(handle, current);
+    } else {
+        rtv_resources()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(handle, current);
+    }
+    note_shadow_cell(handle, host_handle, current);
+    TARGET_REBUILDS.fetch_add(1, Ordering::Relaxed);
+    TARGET_RESOLVES.fetch_add(1, Ordering::Relaxed);
+    Some(current)
+}
 
 /// A retired RTV/DSV handle is bound again: create a fresh host from the
 /// description the view recorded, build the same view into the same CPU handle,
