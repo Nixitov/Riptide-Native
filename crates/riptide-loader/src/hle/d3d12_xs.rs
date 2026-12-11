@@ -11782,6 +11782,10 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
         if let Some(created) = plan_creates_kind(plan, kind) {
             note_cell_kind(words, created);
         }
+        // Any view written here makes a previous null at this slot unknown: the
+        // tail path's per-cell skip must not assume the cell is still that null
+        // (GBV id=939: an SRV left where a CBV range reads).
+        note_tail_cell_state(dst, TailCell::Other);
     }
     if !wrote {
         match plan {

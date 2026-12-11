@@ -809,3 +809,28 @@ index, device removed at fence watch. This is the fifth candidate that leaves th
 unchanged. Next measurement, in one run: whether `translate_mirrored_cell` is called
 for cell 0 at all (log inside the loop before the `known_host` branch, with the
 branch's inputs), plus GetDescriptorHandleIncrementSize once at device creation.
+
+### id=939 root cause: WARP's descriptor increment is 64, the shader indexes in 32s (2026-12-11)
+
+Measurement `trace-gbv` (`RIPTIDE_CELL_TRACE=1`, GBV, STOP 10), one run, same bind:
+
+- `DESC-TRACE increment 0=64 1=64 2=32 3=8 4=0`: WARP's CBV_SRV_UAV descriptor
+  increment is 64, not the 32 every other device reports.
+- `DESC-TRACE cache offset=0x165eec0 count=4 unchanged=false` - the range is walked.
+- `DESC-TRACE cell=0 ... known_host=false mapped=None retired=false kind=Cbv` with
+  words `[0,0,0,0x10, ptr, 0x189, 0x100, 0]` - cell 0 is visited and planned, and it
+  is not a console V#/T# (plan null). So no skip is involved.
+
+The index arithmetic then explains id=939: b0 is the table's byte offset
+(0x165eec0); the shader indexes `ResourceDescriptorHeap[b0/32 + k]`, i.e. it assumes
+32-byte descriptors. In a 64-byte heap descriptor index `b0/64` is the cell we
+mirrored; `b0/32` is twice that, a slot we never wrote, holding the heap's creation
+null-fill (an SRV). GPU-based validation reads that slot, sees an SRV where the CBV
+range expects a CBV, and names index 733046 = 0x165eec0 / 32. On NVIDIA the increment
+is 32, so both units agree and the class never appeared.
+
+Fix direction (one variable, next build): hand the table offset to the shader in
+*descriptor units of the host heap* (byte offset / GetDescriptorHandleIncrementSize),
+and index the heap in the same units in `riptide-shader` (the emitter's heap base).
+The null-state invalidation added this round is correct but unrelated; id=939 is
+unchanged by it (`state-gbv`).
