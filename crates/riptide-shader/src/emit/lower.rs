@@ -13872,16 +13872,37 @@ impl<'a> Lower<'a> {
             }
             let mut args = Vec::new();
             let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
-                if count != 4 || *offen || *offset != 0 {
+                // A typed store writes every component of its view (DXIL:
+                // "for RWTypedBuffer, the mask must cover all resource
+                // components"), and the console's writes the channels its
+                // format names and leaves the rest of the element as it is.
+                // Where the format names fewer than four, the element is read
+                // back through the same view and its components are stored.
+                if *offen || *offset != 0 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                args.push(self.handle(site, src, false, (10 | u, 0x409))?);
-                args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
-                for x in vals {
-                    args.push(self.as_float(x));
+                if uav {
+                    self.s.flags |= flags::TYPED_UAV_LOADS;
                 }
+                let h = self.handle(site, src, false, (10 | u, 0x409))?;
+                let element = index.unwrap_or(self.s.m.i32(0));
+                let mut four: Vec<V> = vals.into_iter().map(|x| self.as_float(x)).collect();
+                if four.len() < 4 {
+                    let r = self.s.op(
+                        c,
+                        "bufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        68,
+                        &[h, element, iu],
+                    );
+                    for k in four.len()..4 {
+                        four.push(self.s.m.extract(c, r, k as u32));
+                    }
+                }
+                args.push(h);
+                args.extend([element, iu]);
+                args.extend(four);
                 (69, "bufferStore.f32")
             } else {
                 match index {
@@ -15370,6 +15391,44 @@ mod tests {
             .expect("a store of the last channel lowers");
         assert_eq!(op_calls(&alpha.dxil, "dx.op.textureLoad"), 1, "read back");
         assert_eq!(op_calls(&alpha.dxil, "dx.op.textureStore"), 1, "the store");
+    }
+
+    /// A typed buffer store (`opcode` channels named by its format) through a
+    /// UAV V# of the table at s[4:5], at the element v1 with data in v0.
+    fn typed_store_words(opcode: u32) -> Vec<u32> {
+        let w0 = 0xE000_0000 | ((opcode & 0x7F) << 18) | ((opcode >> 7) << 25) | 1 << 13; // idxen
+        let w1 = 2 << 16 | 1; // rsrc s[8:11], vaddr v1, vdata v0
+        vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], null
+            0xFA00_0000,
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            w0,
+            w1,
+            S_ENDPGM,
+        ]
+    }
+
+    #[test]
+    fn a_typed_store_of_some_channels_keeps_the_rest_of_the_element() {
+        // The console writes the channels the format names and leaves the
+        // others as the element has them. DXIL's typed store mask must cover
+        // every component of the view, so the element is read back first and
+        // its components are stored where the format names none.
+        let one =
+            lower_group(&typed_store_words(0x084), [1, 1, 1], false).expect("a d16 x store lowers");
+        assert_eq!(op_calls(&one.dxil, "dx.op.bufferLoad"), 1, "read back");
+        assert_eq!(op_calls(&one.dxil, "dx.op.bufferStore"), 1, "the store");
+        // Two 32-bit channels, likewise.
+        let two = lower_group(&typed_store_words(0x005), [1, 1, 1], false)
+            .expect("a format xy store lowers");
+        assert_eq!(op_calls(&two.dxil, "dx.op.bufferLoad"), 1, "read back");
+        assert_eq!(op_calls(&two.dxil, "dx.op.bufferStore"), 1, "the store");
+        // All four channels are unchanged: no read, one store.
+        let four = lower_group(&typed_store_words(0x087), [1, 1, 1], false)
+            .expect("a d16 xyzw store lowers");
+        assert_eq!(op_calls(&four.dxil, "dx.op.bufferLoad"), 0, "no read back");
+        assert_eq!(op_calls(&four.dxil, "dx.op.bufferStore"), 1, "the store");
     }
 
     #[test]
