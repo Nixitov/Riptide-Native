@@ -413,6 +413,13 @@ try {
     $envLines.Add("cache=$cacheFull")
     $envLines.Add("runner=$runner")
     $envLines.Add("runner_sha256=$built")
+    # Which source the runner was built from: a run is only evidence for the
+    # commit it ran, and a reused worktree can hold an older build.
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    $commit = (git -C $repoRoot rev-parse HEAD 2>$null)
+    $dirty = @(git -C $repoRoot status --porcelain 2>$null).Count
+    $envLines.Add("commit=$commit")
+    $envLines.Add("dirty=$dirty")
     $envLines.Add("real_device=$([bool]($RealDevice -or $Warp))")
     $envLines.Add("warp=$(if ($Warp) { 'True (flag file)' } else { 'False' })")
     $envLines.Add("arguments=--exe `"$Exe`" --cache `"$cacheFull`" --runner-hash $built")
