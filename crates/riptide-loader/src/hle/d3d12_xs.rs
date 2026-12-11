@@ -19789,6 +19789,34 @@ fn vram_allows(usage: u64, budget: u64, request: u64, margin: u64) -> bool {
 /// resource with none of them is read-only and may live in system memory.
 const HOST_WRITABLE_FLAGS: u32 = 0x1 | 0x2 | 0x4 | 0x20;
 
+/// `RIPTIDE_BUFFERS_L0=1`: a read-only buffer goes to system memory even when
+/// the local budget has room. The reference keeps title buffers' copies in the
+/// PC's memory and only the big ones (>= 1 MiB) on the card, after a bus-read
+/// measurement (LARP `shadow.rs:4707`, `:219-258`). Default off.
+fn buffers_l0_enabled() -> bool {
+    std::env::var_os("RIPTIDE_BUFFERS_L0").is_some_and(|value| value == "1")
+}
+
+/// The forced placement of a read-only buffer. Buffers with a write flag
+/// (UAV destinations, targets) and textures are unchanged: the title writes
+/// them on the GPU, where a bus read would be a stall. The free-RAM floor still
+/// applies, so a machine without room keeps its video memory.
+fn buffer_l0_placement(
+    enabled: bool,
+    dimension: u32,
+    host_flags: u32,
+    free_ram: u64,
+    ram_floor: u64,
+) -> HostPlacement {
+    if !enabled || dimension != 1 || host_flags & HOST_WRITABLE_FLAGS != 0 {
+        return HostPlacement::Default;
+    }
+    if ram_floor != 0 && free_ram < ram_floor {
+        return HostPlacement::Default;
+    }
+    HostPlacement::SystemL0
+}
+
 /// Where the host resource for a title resource is created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostPlacement {
@@ -19860,8 +19888,8 @@ fn create_retry(placement: HostPlacement, hr: i32) -> CreateRetry {
 #[cfg(test)]
 mod vram_guard_tests {
     use super::{
-        CreateRetry, HostPlacement, create_retry, host_placement, host_placement_ram,
-        l0_shape_supported, system_l0_heap, vram_allows,
+        CreateRetry, HostPlacement, buffer_l0_placement, create_retry, host_placement,
+        host_placement_ram, l0_shape_supported, placement_decide, system_l0_heap, vram_allows,
     };
 
     const GB: u64 = 1024 * 1024 * 1024;
@@ -19912,6 +19940,80 @@ mod vram_guard_tests {
             ..super::ResourceDesc::default()
         };
         assert!(!l0_shape_supported(&desc));
+    }
+
+    #[test]
+    fn a_read_only_buffer_moves_to_system_memory_when_the_switch_is_on() {
+        // Dimension 1, no write flag: constants, vertex/index or sampled data.
+        assert_eq!(
+            buffer_l0_placement(true, 1, 0, 32 * GB, 6 * GB),
+            HostPlacement::SystemL0
+        );
+        // Flags 0x20000 (ALLOW_ONLY_NON_RT_DS_TEXTURES) is not a write flag.
+        assert_eq!(
+            buffer_l0_placement(true, 1, 0x2_0000, 32 * GB, 6 * GB),
+            HostPlacement::SystemL0
+        );
+    }
+
+    #[test]
+    fn the_switch_wires_through_the_placement_decision() {
+        let desc = super::ResourceDesc {
+            dimension: 1,
+            width: 4096,
+            ..super::ResourceDesc::default()
+        };
+        assert_eq!(
+            placement_decide(4096, &desc, true, 64 * GB),
+            HostPlacement::SystemL0
+        );
+        assert_eq!(
+            placement_decide(4096, &desc, false, 64 * GB),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn a_write_having_buffer_stays_local_with_the_switch_on() {
+        // UAV destinations and targets are written by shaders every frame; a
+        // bus read of them would stall, so they keep their local heap.
+        assert_eq!(
+            buffer_l0_placement(true, 1, 0x4, 32 * GB, 6 * GB),
+            HostPlacement::Default
+        );
+        assert_eq!(
+            buffer_l0_placement(true, 1, 0x1, 32 * GB, 6 * GB),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn the_buffer_switch_does_not_move_textures() {
+        assert_eq!(
+            buffer_l0_placement(true, 3, 0, 32 * GB, 6 * GB),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn the_buffer_switch_is_off_unless_asked_for() {
+        assert_eq!(
+            buffer_l0_placement(false, 1, 0, 32 * GB, 6 * GB),
+            HostPlacement::Default
+        );
+    }
+
+    #[test]
+    fn a_buffer_stays_local_when_free_ram_is_below_the_floor() {
+        assert_eq!(
+            buffer_l0_placement(true, 1, 0, 2 * GB, 6 * GB),
+            HostPlacement::Default
+        );
+        // A zero floor disables the gate.
+        assert_eq!(
+            buffer_l0_placement(true, 1, 0, 2 * GB, 0),
+            HostPlacement::SystemL0
+        );
     }
 
     #[test]
@@ -20452,10 +20554,38 @@ pub(crate) fn available_physical_bytes() -> u64 {
 /// A missing measurement is taken first, so the first large resource of a
 /// stream is not placed blind. A shape the custom heap refuses is local.
 fn placement_for(request: u64, host_desc: &ResourceDesc) -> HostPlacement {
+    placement_decide(
+        request,
+        host_desc,
+        buffers_l0_enabled(),
+        free_physical_bytes(),
+    )
+}
+
+/// The placement decision with its inputs injected, so the buffer switch and the
+/// free-RAM gate are testable without a device or an environment.
+fn placement_decide(
+    request: u64,
+    host_desc: &ResourceDesc,
+    buffers_l0: bool,
+    free_ram: u64,
+) -> HostPlacement {
     if !l0_shape_supported(host_desc) {
         return HostPlacement::Default;
     }
     let host_flags = host_desc.flags;
+    // The buffer switch runs before the overflow margin: it forces placement
+    // when the budget is not the reason, and is itself gated on free RAM.
+    let forced = buffer_l0_placement(
+        buffers_l0,
+        host_desc.dimension,
+        host_flags,
+        free_ram,
+        l0_ram_floor_bytes(),
+    );
+    if forced == HostPlacement::SystemL0 {
+        return forced;
+    }
     let overflow = vram_overflow_margin_bytes();
     if overflow == 0 || host_flags & HOST_WRITABLE_FLAGS != 0 {
         return HostPlacement::Default;
@@ -20471,7 +20601,7 @@ fn placement_for(request: u64, host_desc: &ResourceDesc) -> HostPlacement {
         VRAM_BUDGET.load(Ordering::Relaxed),
         request,
         overflow,
-        free_physical_bytes(),
+        free_ram,
         l0_ram_floor_bytes(),
     )
 }
