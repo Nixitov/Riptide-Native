@@ -20307,6 +20307,10 @@ fn wait_for_submit(
     let lists: Vec<usize> = submitted.iter().map(|&list| list as usize).collect();
     crate::hle::release_scheduler::note_submitted(this as usize, value, &lists, &[]);
     crate::hle::release_scheduler::note_completed(this as usize, value);
+    // The submission is provably finished: free the title's releases that
+    // waited for it and refresh the fence words the title may read directly.
+    drain_deferred_host_releases();
+    refresh_fence_mirrors();
     Ok(value)
 }
 
@@ -21178,14 +21182,10 @@ extern "system" fn queue_signal(this: *mut QueueObject, fence: *mut c_void, valu
     probe_device_removed(queue_device_host(this), "Queue.Signal");
     fence_oracle("Queue");
     oracle_after_call(host, "Queue.Signal");
-    if hr == S_OK {
-        // SAFETY: the registry says this is one of our fence objects.
-        unsafe {
-            (*(fence as *mut FenceObject))
-                .value
-                .store(value, Ordering::Release)
-        };
-    }
+    // Signal enqueues; the GPU reaches it later. The mirrored word is only
+    // advanced by an observed completion (`refresh_fence_mirrors`), never with
+    // the enqueued value: an early completion makes the title release resources
+    // the GPU still reads.
     eprintln!("D3D12-FENCE queue signal value={value} hr={hr:#x}");
     hr
 }
@@ -23461,6 +23461,30 @@ fn is_fence_object(pointer: *mut c_void) -> bool {
             .contains(&(pointer as usize))
 }
 
+/// Mirror every live fence's real host completed value into the word the title
+/// can read directly (`fence_gpu_address`). The value passed to Signal is not
+/// completion: publishing it early makes the title release resources the GPU
+/// still reads.
+fn refresh_fence_mirrors() {
+    let registry = fence_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for &pointer in registry.iter() {
+        let fence = pointer as *mut FenceObject;
+        // SAFETY: the registry holds live fence wrappers and its lock is held,
+        // so `fence_release` cannot free one under this loop.
+        unsafe {
+            let host = (*fence).host;
+            if host.is_null() {
+                continue;
+            }
+            let get = host_method::<HostGetCompletedValue>(host, pc::fence::GET_COMPLETED_VALUE);
+            let completed = get(host);
+            (*fence).value.store(completed, Ordering::Release);
+        }
+    }
+}
+
 extern "system" fn fence_query(
     _this: *mut FenceObject,
     iid: *const [u8; 16],
@@ -23535,6 +23559,9 @@ extern "system" fn fence_completed(this: *mut FenceObject) -> u64 {
     let value = unsafe { get(host) };
     // SAFETY: checked non-null; mirror the host value for direct reads.
     unsafe { (*this).value.store(value, Ordering::Release) };
+    // A completion was just observed: free the title's releases that were
+    // waiting for it.
+    drain_deferred_host_releases();
     crate::hle::census::note("Fence.GetCompletedValue");
     crate::hle::census::sample("Fence.GetCompletedValue", value);
     crate::hle::census::first_after_read(
@@ -23582,10 +23609,8 @@ extern "system" fn fence_signal(this: *mut FenceObject, value: u64) -> i32 {
     let signal = unsafe { host_method::<HostFenceSignal>(host, pc::fence::SIGNAL) };
     // SAFETY: a host fence and a value.
     let hr = unsafe { signal(host, value) };
-    if hr == S_OK {
-        // SAFETY: checked non-null; mirror the value for direct reads.
-        unsafe { (*this).value.store(value, Ordering::Release) };
-    }
+    // The enqueued value is not completion; the mirror advances only when a
+    // completion is observed (`refresh_fence_mirrors`).
     eprintln!("D3D12-FENCE signal value={value} hr={hr:#x}");
     hr
 }
@@ -40906,6 +40931,63 @@ extern "system" fn resource_add_ref(this: *mut ResourceObject) -> u32 {
 
 static RETIRED_HOST_RESOURCES: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
 
+/// Host resources whose title Release came while a list naming them could still
+/// execute: (host, bytes), freed by `drain_deferred_host_releases` once the
+/// release scheduler sees every naming submission's fence complete.
+static DEFERRED_HOST_RELEASES: OnceLock<Mutex<Vec<(usize, u64)>>> = OnceLock::new();
+
+fn deferred_host_releases() -> &'static Mutex<Vec<(usize, u64)>> {
+    DEFERRED_HOST_RELEASES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Free one host whose release is now provably safe.
+fn release_host_now(host: usize, bytes: u64) {
+    null_cells_naming(host);
+    // SAFETY: the host is a live ID3D12Resource with no reference left.
+    unsafe { host_release(host as *mut c_void) };
+    crate::hle::cpu_profile::note_host_resource_released(bytes);
+}
+
+/// Free every deferred host whose lists' fences have completed. The deferred
+/// entries are taken under the lock and released after it: freeing nulls
+/// descriptor cells, which takes the descriptor lock.
+fn drain_deferred_host_releases() {
+    let due: HashSet<usize> = crate::hle::release_scheduler::take_released_hosts()
+        .into_iter()
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    let taken: Vec<(usize, u64)> = {
+        let mut deferred = deferred_host_releases()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut taken = Vec::new();
+        let mut index = 0;
+        while index < deferred.len() {
+            if due.contains(&deferred[index].0) {
+                taken.push(deferred.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        taken
+    };
+    for &(host, bytes) in &taken {
+        release_host_now(host, bytes);
+    }
+    if !taken.is_empty() {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_multiple_of(1024) {
+            eprintln!(
+                "D3D12-RELEASE-DRAIN n={n} freed={} hosts={taken:?}",
+                taken.len()
+            );
+        }
+    }
+}
+
 /// Keep a released host resource alive for the process instead of releasing it.
 /// A diagnostic only: the reference retires host objects until the submission
 /// that may read them finishes (`mandy/.../host.rs:72-77`, "freeing there is a
@@ -40978,10 +41060,25 @@ extern "system" fn resource_release(this: *mut ResourceObject) -> u32 {
                 }
             } else if let Some(bytes) = release_host_share(host as usize, host_bytes) {
                 // A live descriptor cell may still name this resource: null it
-                // before the host memory goes away.
-                null_cells_naming(host as usize);
-                unsafe { host_release(host) };
-                crate::hle::cpu_profile::note_host_resource_released(bytes);
+                // before the host memory goes away. When a list naming the host
+                // may still execute, the release waits for its fence: WARP is
+                // slow enough that an early free is a GPU use-after-free.
+                if crate::hle::release_scheduler::release_or_defer(host as usize) {
+                    release_host_now(host as usize, bytes);
+                } else {
+                    static INFLIGHT: AtomicU64 = AtomicU64::new(0);
+                    let n = INFLIGHT.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 8 {
+                        let (open, pending) = crate::hle::release_scheduler::pending_counts();
+                        eprintln!(
+                            "D3D12-RELEASE-INFLIGHT n={n} host={host:p} va={title_address:#x} bytes={bytes} open_lists={open} pending={pending}"
+                        );
+                    }
+                    deferred_host_releases()
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push((host as usize, bytes));
+                }
             }
         }
         unsafe { drop(Box::from_raw(this)) };
@@ -48228,7 +48325,11 @@ mod tests {
         );
         assert_eq!(hr, S_OK);
         assert_eq!(host_value, value as u64);
-        assert_eq!(fence.value.load(Ordering::Relaxed), value as u64);
+        assert_eq!(
+            fence.value.load(Ordering::Relaxed),
+            0,
+            "Signal must not publish the enqueued value as completion"
+        );
     }
 
     #[cfg(target_arch = "x86_64")]

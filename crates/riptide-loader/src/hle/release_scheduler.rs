@@ -52,6 +52,8 @@ pub(crate) struct Scheduler {
     observed: bool,
     /// Diagnostics only.
     submissions: u64,
+    /// Hosts whose title Release was deferred until their fences complete.
+    deferred: HashSet<u64>,
 }
 
 impl Scheduler {
@@ -125,6 +127,33 @@ impl Scheduler {
             .any(|submission| submission.hosts.contains(&host))
     }
 
+    /// A title Release of `host`: true when it may be freed now, false when it
+    /// is deferred until every submission that named it completes.
+    pub(crate) fn release_or_defer(&mut self, host: u64) -> bool {
+        if host == 0 {
+            return true;
+        }
+        if self.releasable(host) {
+            return true;
+        }
+        self.deferred.insert(host);
+        false
+    }
+
+    /// Deferred hosts whose fences have now completed, in ascending order.
+    pub(crate) fn take_released(&mut self) -> Vec<u64> {
+        let hosts: Vec<u64> = self.deferred.iter().copied().collect();
+        let mut released: Vec<u64> = hosts
+            .into_iter()
+            .filter(|&host| self.releasable(host))
+            .collect();
+        for host in &released {
+            self.deferred.remove(host);
+        }
+        released.sort_unstable();
+        released
+    }
+
     /// Open lists (any state), pending submissions, and the highest completed
     /// value seen on `queue`.
     pub(crate) fn pending_counts(&self) -> (usize, usize) {
@@ -176,6 +205,26 @@ pub(crate) fn releasable(host: usize) -> bool {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .releasable(host as u64)
+}
+
+/// A title Release: true when the host may be freed now, false when it is
+/// deferred (`take_released_hosts` returns it after its fences complete).
+pub(crate) fn release_or_defer(host: usize) -> bool {
+    scheduler()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .release_or_defer(host as u64)
+}
+
+/// Deferred hosts whose fences have completed.
+pub(crate) fn take_released_hosts() -> Vec<usize> {
+    scheduler()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take_released()
+        .into_iter()
+        .map(|host| host as usize)
+        .collect()
 }
 
 pub(crate) fn pending_counts() -> (usize, usize) {
@@ -280,6 +329,28 @@ mod tests {
         assert!(!scheduler.releasable(HOST), "pending submission");
         scheduler.note_completed(1, 3);
         assert!(scheduler.releasable(HOST));
+    }
+
+    #[test]
+    fn a_title_release_of_an_in_flight_host_defers() {
+        // The title's own Release, while a list that named the host is
+        // submitted but its fence has not completed: the host must not be
+        // freed; the scheduler hands it back once the fence completes.
+        let mut scheduler = ready();
+        scheduler.note_reference(0x71, HOST);
+        scheduler.note_submitted(1, 9, &[0x71], &[]);
+        scheduler.note_completed(1, 8);
+        assert!(!scheduler.release_or_defer(HOST), "release must defer");
+        assert!(scheduler.take_released().is_empty());
+        scheduler.note_completed(1, 9);
+        assert_eq!(scheduler.take_released(), vec![HOST]);
+    }
+
+    #[test]
+    fn a_title_release_with_no_named_list_is_immediate() {
+        let mut scheduler = ready();
+        assert!(scheduler.release_or_defer(HOST));
+        assert!(scheduler.take_released().is_empty());
     }
 
     #[test]
