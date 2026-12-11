@@ -1209,3 +1209,20 @@ So no writer in this audit scales a *title* address by the host increment. The
 overwriting writer is not in this set; the next measurement is the title-write check
 log (`address != start + 32*k`) or the hardware data breakpoint on the free cell's
 link. No fix, no bench, no pair this round.
+
+### copy_view_to_shadow wrote 64 bytes into 32-byte cells; the class persists (2026-12-11)
+
+`RIPTIDE_TITLE_CELL_LOG` named the writer in `celllog100`:
+`TITLE-CELL-WRITE api=copy_view cell=0x1d1d0000 k=0 stride=64 first=0xb3dee2b0`, and the
+same run's fault had r9=0x1d1d0000 (that heap), r10=0x20 (the increment), and the bad
+free-list link rdx=0xb3dee2b0 - exactly the first dword we wrote. `copy_view_to_shadow`
+was copying `record.stride` (64 on WARP) into 32-byte title cells, over the next cell's
+free-list link.
+
+Fixed at 857b1706: the copy is bounded by console_stride(kind); test writes a 64-byte
+host source into a title cell and asserts the next cell is untouched.
+
+Run `cellstride-control600`: still faults, same class -
+r9=0x3b510000, r10=0x20, rdx=0xb2e5e8a0, rdi=0xb2e5e8a0*0x20 - so another write still
+puts a host-descriptor-shaped dword into a free cell. The cell log (`first=` and `k=`)
+is the instrument: rerun with it and match the new link, or use the data breakpoint.
