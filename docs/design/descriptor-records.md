@@ -499,3 +499,31 @@ Windows (slice 4) stay unimplemented while `window=0`: all WARP pairs read 0 and
 `a_changed_key_outside_recording_is_rewritten_in_place`) when two lists name
 different generations. Implement windows only if a real session shows `window>0`.
 
+### 10.4 Default-path audit items for the first real-GPU run
+
+- **Host increments**: read the `D3D12-DESC increment console kind=N -> console
+  C (host size=H)` lines for kinds 0-3. NVIDIA should report 32 for views and
+  samplers and its own value for RTV/DSV (WARP reports 8 for DSV). `host_offset`
+  and `host_stride` use H per heap kind; the title is told C (32/16/128/128).
+  Any kind whose H != C is the one to watch.
+- **Title shadow write**: `copy_view_to_shadow` now copies `min(H, C)` bytes
+  (`shadow_copy_bytes`), never C from an H-wide host cell (RTV/DSV C=128, WARP
+  DSV H=8). A pre-fix build over-read 96-120 bytes per RTV/DSV view create; the
+  fix is `af6b2cc2`. Check no `TITLE-CELL-WRITE` line names a cell beyond its
+  heap's last cell.
+- **CopyDescriptors**: source and destination are the same heap kind, so their
+  host increments are equal; the CPU fallback for a shader-visible source copies
+  `count * H` contiguously, which is correct then. The per-record host stride is
+  used everywhere else. Verify a DSV copy does not touch a neighbour.
+- **Release deferral**: a host named by an open list that never submits stays
+  live (fail closed). Watch `release-scheduled`/`release-probe` counts and VRAM
+  at 600/1000/1400; `retire-deferred` should not grow past the pre-records run.
+- **Heap cap**: NVIDIA already refused 1,245,184, so the cap only removes one
+  failed create at boot; the heap is 1,000,000 cells on both devices.
+- **Per-frame CPU cost**: the default path gained one integer division plus one
+  atomic increment load per host cell (`host_offset`) on mirror/tail/copy paths,
+  and the release scheduler on releases. Compare the `CPU-PROFILE` frame delta
+  with `screen-long-f`; if the division shows, replace it with a shift table
+  (console strides are powers of two).
+
+
