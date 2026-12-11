@@ -959,3 +959,20 @@ the title's 0x37db0000 range. So the divergence after the placement fix is host-
 Next: cdb the `placed-control600` dump (same command as before) and name the loader
 RVA that dereferenced r10; it is the first host-side fault in this chain, and the
 placement/descriptor work before it is now accepted by the title.
+
+### The next fault is title code initializing a 128-byte-stride table (2026-12-11)
+
+`placed-control600` dump, `.ecxr`: rip `riptide_image_b99f876b74d4a77f+0x1f770b3`
+(the riptide-image DLLs are the prepared *title* images, 120 MB, so this is title code),
+`mov dword ptr [rax],1` in a loop `cmp rax,rdx; mov [rax],1; lea r10,[r8+rcx];
+mov [rax],0FFFFFFFFh`. Registers: rax 0x186c9b34020, rdx 0x186c9b3b8a0 (end),
+rcx **0x80** (128), r9 1 - a per-descriptor initializer stepping 128 bytes, writing 1
+then -1, over 0x7880 bytes. The first write faults: the array is not where the title
+thinks it is (private-heap range, not the placement at 0x37db0000).
+
+128 is the console's RTV/DSV descriptor size in the oracle table (LARP
+descriptor.rs:339), so the reported size is consistent with the loop's stride; the
+fault is in the allocation the loop walks, not in the size HLE. Next: find where that
+array is allocated (the 0x7880-byte block at 0x186c9b34020) and what count x size
+product produced it - a stack walk from the same dump, or a breakpoint on the
+allocator with the caller's RVA.
