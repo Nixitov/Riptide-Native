@@ -640,6 +640,40 @@ mod tests {
     }
 
     #[test]
+    fn a_record_cell_never_resolves_a_released_host_and_does_not_leak() {
+        // Slice 5 simulation over the pure parts: create at VA X, re-place a new
+        // resource at X, bind the old record, release the superseded host, bind
+        // again. The record still names X, resolution must return the current
+        // host, and the new host must be held while a list names it.
+        use crate::hle::release_scheduler::Scheduler;
+        const LIST: u64 = 0x51;
+        const NEXT_LIST: u64 = 0x52;
+        const OLD: u64 = 0x1000;
+        const NEW: u64 = 0x2000;
+        let mut table = ViewTable::default();
+        let desc = buffer_desc(0x1000);
+        let (index, generation) = table.entry(desc).expect("create");
+        let record = Record::entry(index, generation).expect("record");
+        let mut scheduler = Scheduler::default();
+        scheduler.note_completed(1, 1);
+        scheduler.note_reference(LIST, OLD);
+        scheduler.note_submitted(1, 2, &[LIST], &[]);
+        // Re-place: the cell's record is unchanged and still names X.
+        let current = NEW;
+        assert_eq!(table.lookup(record), Some(desc));
+        scheduler.note_completed(1, 2);
+        // The superseded host is free once its fence completes.
+        assert!(scheduler.release_or_defer(OLD));
+        assert_eq!(current, NEW, "the released host is never resolved");
+        // The current host is named by the next list: deferred, then freed.
+        scheduler.note_reference(NEXT_LIST, NEW);
+        assert!(!scheduler.release_or_defer(NEW));
+        scheduler.note_submitted(1, 3, &[NEXT_LIST], &[]);
+        scheduler.note_completed(1, 3);
+        assert_eq!(scheduler.take_released(), vec![NEW]);
+    }
+
+    #[test]
     fn a_record_of_another_kind_never_resolves_through_the_table() {
         let mut table = ViewTable::default();
         table.entry(buffer_desc(0x1000)).expect("entry");

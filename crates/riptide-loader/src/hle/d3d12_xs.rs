@@ -9282,6 +9282,12 @@ impl NamedCells {
             .collect()
     }
 
+    /// The cell no longer holds this host's bytes (a record replaced them), so
+    /// it must stop naming the host: the release no longer waits on it.
+    fn forget(&mut self, cell: u64) -> bool {
+        cell != 0 && self.cells.remove(&cell).is_some()
+    }
+
     /// The cells naming `resource`, removed from the registry so no later
     /// release writes through the same slot twice.
     fn take_for(&mut self, resource: usize) -> Vec<(u64, NamedCell)> {
@@ -9473,6 +9479,18 @@ fn note_named_cell(cell: u64, words: [u32; 8], resource: usize) {
         cells.cells.clear();
     }
     cells.set(cell, words, resource);
+}
+
+/// A record replaced the host bytes in `cell`: the cell names a description now,
+/// not the host, so a release must not wait for it (slice 5).
+fn forget_named_cell(cell: u64) {
+    if cell == 0 {
+        return;
+    }
+    desc_named_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .forget(cell);
 }
 
 /// Also record the title's CPU staging (shadow) cell that received the same
@@ -11277,6 +11295,7 @@ fn write_constant_record(record: HeapRecord, handle: u64, address: u64, size: u3
     // SAFETY: the title cell is the handle the title passed, committed for its
     // stride; a record is one whole cell.
     unsafe { std::ptr::write_unaligned(handle as *mut [u32; 8], encoded.encode()) };
+    forget_named_cell(handle);
     if in_place {
         RecordWrite::Inline
     } else {
@@ -11321,6 +11340,7 @@ fn write_view_record(
     // stride; a record is one whole cell.
     unsafe { std::ptr::write_unaligned(handle as *mut [u32; 8], encoded.encode()) };
     descriptor_record::ENTRY_WRITES.fetch_add(1, Ordering::Relaxed);
+    forget_named_cell(handle);
     if in_place {
         descriptor_record::INLINE.fetch_add(1, Ordering::Relaxed);
         RecordWrite::Inline
@@ -13102,6 +13122,17 @@ mod desc_translate_tests {
         assert!(!super::descriptor_names_va_zero([
             0x1000, 0, 0, 0, 0, 0, 0, 0
         ]));
+    }
+
+    #[test]
+    fn a_cell_that_now_holds_a_record_stops_naming_its_host() {
+        // Slice 5: a record cell names a description, not the host the view was
+        // created against, so a release must not wait on that cell.
+        let mut cells = super::NamedCells::default();
+        cells.set(0x100, [1; 8], 0x9000);
+        assert!(cells.forget(0x100));
+        assert!(cells.snapshot().is_empty());
+        assert!(!cells.forget(0x100));
     }
 
     #[test]
