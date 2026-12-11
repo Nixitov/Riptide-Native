@@ -33270,6 +33270,18 @@ extern "system" fn list_clear_rtv(
     let call = unsafe {
         host_method::<HostClearRenderTargetView>(host, pc::list::CLEAR_RENDER_TARGET_VIEW)
     };
+    if skip_work_now(
+        "clear-rtv",
+        usize::try_from(count).unwrap_or(usize::MAX),
+        0,
+        0,
+    ) {
+        eprintln!(
+            "D3D12-LIST ClearRenderTargetView skipped resource={resource:#x} color=[{:.3},{:.3},{:.3},{:.3}]",
+            color[0], color[1], color[2], color[3]
+        );
+        return S_OK as u32 as u64;
+    }
     // SAFETY: a live host list, a host RTV CPU handle, four floats and the
     // title's rectangles (or null for the whole resource).
     unsafe { call(host, clear_handle, color.as_ptr(), count, rects_ptr.cast()) };
