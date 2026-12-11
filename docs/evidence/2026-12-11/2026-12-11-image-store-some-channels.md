@@ -71,6 +71,35 @@ The 49 still failing were blocked behind the image store and now name their own 
 reason (11 "a whole-wave section step", 8 `v_ldexp_f32`, 6 "a descriptor's address or
 format read as data", ...).
 
+## What the next reasons need (measured)
+
+`riptide-shader-why` with a temporary trace at each site:
+
+- **"a descriptor changed after loading" (1012).** 990 containers fail on one idiom. The
+  descriptor's four dwords are assembled in SGPRs from a V#/CBV already in SGPRs:
+  `s_and_b32 s65, s57, 0xc000ffff`, `s_mul_i32 s66, s58, s30`, `s_or_b32 s67, s31,
+  0x30000000`, `s_mov_b32 s64, s60`, then `tbuffer_load_format_xy v[24:25], v48,
+  s[64:67], offen`. The remaining ~22 mix `s_xor_b32`/`s_xor_b64` with
+  `s_load_dwordx4`/`x8` dwords. Both are a **descriptor built in registers from values
+  read out of title memory**, not a descriptor loaded from a table or heap: there is no
+  heap index to hand the host. LARP refuses the same case. A sound way needs a view over
+  the memory model's pages at a runtime address (the `MEMORY`/`SLOT_MEMORY` path that
+  addresses already use), which is design work, not a patch.
+- **"a descriptor outside the heaps" (241).** Backtrace: `smem` → `handle` →
+  `heap_index`, with the descriptor load's `Address.param` equal to `resource::MEMORY`
+  (the sentinel for "title memory at an address no root parameter gives"). The same
+  memory-backed view would take both of these reasons.
+- **"a structured buffer of unknown stride" (138).** Every instance has a used-resource
+  entry whose **stride is 0** (`Srv, Table, stride 0` for the loads, `Uav` for the
+  atomics): the metadata records no stride, which is what a *typed* view looks like
+  (raw records 1, structured records N). Lowering those as typed `bufferLoad` at the
+  element index would be exact only when the V# format is known to the translator, and
+  atomics need a raw byte offset, so the stride would have to come from the host's
+  `SLOT_TABLE_STRIDES` at run time — a view kind cannot be chosen from a runtime stride.
+
+Both big reasons and the stride reason therefore wait on the host-side descriptor
+memory path; none of them is a translator-local change.
+
 ## Gates
 
 `cargo fmt`, `cargo clippy -p riptide-shader --all-targets -- -D warnings`,
@@ -80,7 +109,7 @@ format read as data", ...).
 
 The translator's source hash changes, so `pack-new-17` (and the WARP pack) must be
 rebuilt with `native_pack --merge-manifest` before anything measures this; no pack was
-rebuilt here.
+rebuilt here. The WARP pack additionally needs its pack built for WARP's caps, as before.
 
 ## Tools added
 
