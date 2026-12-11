@@ -1116,3 +1116,21 @@ crates rather than for the message string.
 
 No fix, no red test, no bench and no pair this round: both discriminators need the
 follow-up (a forced-cap run; the hook's source by hook name) and neither was settled.
+
+### Discriminator (a) answered: the WARP full heap is the driver accepting it (2026-12-11)
+
+Heap creation retries with the whole console count and keeps it when the driver
+accepts: `if capped && count == requested.count { ... host_count = count; capped = false; }`
+with the log line `DESC-HEAP-FULL ... (the host holds the whole console heap; no cap)`.
+WARP accepted the 1,245,184-descriptor heap, NVIDIA did not and kept 1,000,000. So the
+host-count difference is the device's capacity, by design, not a target divergence - the
+forced-cap run is unnecessary.
+
+The runner's handler (run.rs:5525-5591) confirms INSERT-FAULT is diagnostic: `target` is
+a stride and `region` is meaningless there. The real fact is the title's read at
+[rdi + r9], r9 = the placed CPU address 0x1410000, rdi = 0xef29c9400, and the sum lands
+in FREE memory (`info1_owner=memory type 0`, not reserved) - neither our placement
+(0x24160000) nor a lazy page. 0xef... looks like a title GPU VA, so the working
+hypothesis is that when the heap is placed the title expects its CPU handle to be an
+offset in the same address space as the GPU handle; we return the placement CPU address
+and the GPU handle separately.
