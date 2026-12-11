@@ -8800,6 +8800,19 @@ mod descriptor_record_tests {
     }
 
     #[test]
+    fn the_title_is_told_the_console_descriptor_size_on_any_host() {
+        let _guard = setup();
+        // A host whose increment is 64 (WARP) must not change what the title steps
+        // its own console heap by: the shaders and the cells are in 32s.
+        assert_eq!(reported_increment(0, 64), 32);
+        assert_eq!(reported_increment(0, 32), 32);
+        assert_eq!(reported_increment(3, 8), 32);
+        let record = heap(0x1000);
+        TEST_INCREMENT.store(64, Ordering::Relaxed);
+        assert_eq!(host_offset(record, 0x40), 0x80);
+        TEST_INCREMENT.store(0, Ordering::Relaxed);
+    }
+    #[test]
     fn a_host_address_scales_the_console_index_by_the_host_increment() {
         let _guard = setup();
         let record = heap(0x1000);
@@ -33796,12 +33809,25 @@ extern "system" fn get_descriptor_handle_increment_size(this: *mut DeviceObject,
         .insert(kind);
     if first {
         eprintln!(
-            "D3D12-DESC increment console kind={kind} ({}) -> host size={size}",
+            "D3D12-DESC increment console kind={kind} ({}) -> console 32 (host size={size})",
             descriptor_kind_name(kind)
         );
     }
-    size
+    reported_increment(kind, size)
 }
+
+/// The descriptor size the title is told. It is a console fact: 32 bytes for every
+/// descriptor heap type. Our host heap may use another increment (WARP reports 64
+/// for views), and `host_offset` scales a console offset into host bytes underneath;
+/// the title, its cells and the translated shaders stay in console units.
+fn reported_increment(kind: u32, host_size: u32) -> u32 {
+    let _ = (kind, host_size);
+    32
+}
+
+/// The console's descriptor stride: every descriptor is 32 bytes in the title's CPU
+/// heap, and every translated shader indexes the host heap by that console index.
+const DESCRIPTOR_CONSOLE_STRIDE: u32 = 32;
 
 /// The host's shader-visible CBV/SRV/UAV heap maximum. The console heap can be
 /// larger (1,245,184 in the retail title); cap the host heap and count every
@@ -34211,7 +34237,7 @@ extern "system" fn create_descriptor_heap(
         placement.address, placement.size
     );
     let shadow_count = if placed {
-        (shadow.backed / u64::from(stride)).min(u64::from(host_count)) as u32
+        (shadow.backed / u64::from(DESCRIPTOR_CONSOLE_STRIDE)).min(u64::from(host_count)) as u32
     } else {
         host_count
     };
@@ -34256,7 +34282,10 @@ extern "system" fn create_descriptor_heap(
         host_count,
         start,
         host_start,
-        stride,
+        // The *console* descriptor stride: what the title's CPU handles, its table
+        // cells and the translated shaders all assume (32). The host heap's own
+        // increment may be larger (WARP: 64) and is applied by `host_offset`.
+        stride: DESCRIPTOR_CONSOLE_STRIDE,
         host,
         device: this,
     });
