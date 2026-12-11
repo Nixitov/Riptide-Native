@@ -6332,11 +6332,54 @@ fn view_handle(label: &'static str, handle: u64) -> Option<(u64, HeapRecord)> {
     let host_handle = if record.start == record.host_start {
         handle
     } else {
-        record.host_start + offset
+        record.host_start + host_offset(record, offset)
     };
     Some((host_handle, record))
 }
 
+/// The host descriptor cells are increment bytes apart while the console's are
+/// stride; the translated shader indexes the heap by the console index, so a
+/// console byte offset must be scaled into host bytes before it is used as a host
+/// address. On a device whose increment is 32 this is the identity; on WARP it is 64.
+#[cfg(test)]
+static TEST_INCREMENT: AtomicU64 = AtomicU64::new(0);
+
+fn host_increment(kind: u32) -> u64 {
+    #[cfg(test)]
+    {
+        let forced = TEST_INCREMENT.load(Ordering::Relaxed);
+        if forced != 0 {
+            return forced;
+        }
+    }
+    static INCREMENT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let slot = &INCREMENT[kind.min(3) as usize];
+    let value = slot.load(Ordering::Relaxed);
+    if value != 0 {
+        return value;
+    }
+    let device = desc_host_device() as *mut c_void;
+    let value = if device.is_null() {
+        32
+    } else {
+        let get = unsafe {
+            host_method::<HostDescriptorIncrement>(
+                device,
+                pc::device::GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE,
+            )
+        };
+        // SAFETY: a live host device and a heap type.
+        u64::from(unsafe { get(device, kind) }).max(1)
+    };
+    slot.store(value, Ordering::Relaxed);
+    value
+}
+
+/// The host address for a console byte offset inside record's heap.
+fn host_offset(record: HeapRecord, console_offset: u64) -> u64 {
+    let stride = u64::from(record.stride.max(1));
+    (console_offset / stride).saturating_mul(host_increment(record.kind))
+}
 /// Map a title CPU descriptor handle to the host CPU handle for a descriptor
 /// copy that may land past the placed shadow. The translated shader indexes
 /// the host heap, which is the larger range; the shadow bound stays for view
@@ -6369,7 +6412,7 @@ fn descriptor_copy_handle(label: &'static str, handle: u64) -> Option<(u64, Heap
     let host_handle = if record.start == record.host_start {
         handle
     } else {
-        record.host_start + offset
+        record.host_start + host_offset(record, offset)
     };
     Some((host_handle, record))
 }
@@ -7055,7 +7098,9 @@ fn mirror_table_range_typed(
             continue;
         }
         let from = record.start.saturating_add(cell_offset);
-        let to = record.host_start.saturating_add(cell_offset);
+        let to = record
+            .host_start
+            .saturating_add(host_offset(record, cell_offset));
         if cell_offset.saturating_add(stride) > span
             || !runs_cover(&title_runs, from, from + stride)
             || !runs_cover(&host_runs, to, to + stride)
@@ -7631,7 +7676,9 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
     }
     let cells = tail_page_cells(len as u64, stride);
     let base_cell = page.saturating_sub(record.start) / stride;
-    let host_page = record.host_start.saturating_add(page - record.start);
+    let _host_page = record
+        .host_start
+        .saturating_add(host_offset(record, page - record.start));
     let host_cells = u64::from(record.host_count).saturating_sub(base_cell);
     let mut translated = 0u64;
     for cell in 0..cells.min(host_cells) {
@@ -7666,7 +7713,9 @@ fn sync_tail_page(record: HeapRecord, offset: u64, count: u64, srv_cells: Option
                 !cells.contains(&u16::try_from(local).unwrap_or(u16::MAX))
             })
         });
-        let host_cell = host_page.saturating_add(cell * stride);
+        let host_cell = record
+            .host_start
+            .saturating_add(host_offset(record, page - record.start + cell * stride));
         if desc_records_enabled() {
             // A record resolves before the byte compare: its bytes do not change
             // when the console resource is re-placed, only its answer does.
@@ -8745,6 +8794,28 @@ mod descriptor_record_tests {
         assert!(!known_host_skip(words, CellKind::Cbv));
     }
 
+    #[test]
+    fn a_host_address_scales_the_console_index_by_the_host_increment() {
+        let _guard = setup();
+        let record = heap(0x1000);
+        // No device in a test: the increment defaults to 32, the identity.
+        assert_eq!(host_offset(record, 0x40), 0x40);
+        TEST_INCREMENT.store(64, Ordering::Relaxed);
+        assert_eq!(
+            host_offset(record, 0x40),
+            0x80,
+            "WARP: one console cell is two host cells"
+        );
+        assert_eq!(host_offset(record, 0x20), 0x40);
+        let mut wide = record;
+        wide.stride = 64;
+        assert_eq!(
+            host_offset(wide, 0x40),
+            0x40,
+            "a 64-byte console stride stays one cell"
+        );
+        TEST_INCREMENT.store(0, Ordering::Relaxed);
+    }
     #[test]
     fn an_srv_cell_is_not_kept_under_a_cbv_range_and_rebuilds_or_nulls() {
         let _guard = setup();

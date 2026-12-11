@@ -834,3 +834,23 @@ Fix direction (one variable, next build): hand the table offset to the shader in
 and index the heap in the same units in `riptide-shader` (the emitter's heap base).
 The null-state invalidation added this round is correct but unrelated; id=939 is
 unchanged by it (`state-gbv`).
+
+### Host descriptor addressing scales by the increment (2026-12-11)
+
+`host_increment(kind)` reads GetDescriptorHandleIncrementSize once per heap kind
+(32 with no device, 64 on WARP); `host_offset(record, console_offset)` returns
+`(console_offset / record.stride) * increment`. Routed through it: `view_handle` and
+`descriptor_copy_handle` (title CPU handle to host CPU handle), the table mirror's
+destination cell, the tail page and per-cell host address, and the reserved-window
+copy. Every one is `host_start + host_offset(...)` instead of `host_start + console
+offset`; on a 32-byte device this is byte-identical to the old arithmetic.
+
+Red/green test `a_host_address_scales_the_console_index_by_the_host_increment`:
+0x40 -> 0x40 at increment 32, 0x40 -> 0x80 at 64, and a heap whose console stride is
+64 stays one cell. The shader's b0 stays the console byte offset, so the invariant
+`host descriptor index == console index` holds on every device.
+
+Not yet measured: the GBV bench after this change. Sites left on the old arithmetic
+and to be checked next: the record-cell resolver's host cell (it goes through the
+mirror), `CopyDescriptors(Simple)` destination handles (they use
+`descriptor_copy_handle`, now scaled), and the null fill (writes through view handles).
