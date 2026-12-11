@@ -8846,6 +8846,33 @@ mod descriptor_record_tests {
         );
     }
     #[test]
+    fn a_null_write_sizes_the_host_cell_by_the_host_increment_and_the_title_cell_by_the_console_stride()
+     {
+        let _guard = setup();
+        let host: *mut [u8; 128] = Box::leak(Box::new([0xAAu8; 128]));
+        let title: *mut [u8; 128] = Box::leak(Box::new([0xBBu8; 128]));
+        let mut record = heap(title as u64);
+        record.host_start = host as u64;
+        TEST_INCREMENT.store(64, Ordering::Relaxed);
+        write_null_view_with("test", record, host as u64, title as u64, true);
+        TEST_INCREMENT.store(0, Ordering::Relaxed);
+        // SAFETY: both are leaked 128-byte boxes in this test process.
+        let (h, t) = unsafe {
+            (
+                std::ptr::read_unaligned(host as *const [u8; 128]),
+                std::ptr::read_unaligned(title as *const [u8; 128]),
+            )
+        };
+        assert_eq!(&h[..64], &[0u8; 64], "the whole 64-byte host cell is null");
+        assert_eq!(&h[64..], &[0xAAu8; 64], "the next host cell is untouched");
+        assert_eq!(&t[..32], &[0u8; 32], "the 32-byte title cell is null");
+        assert_eq!(
+            &t[32..],
+            &[0xBBu8; 96],
+            "the next title cell (a free-list link) is untouched"
+        );
+    }
+    #[test]
     fn a_title_heap_is_sized_by_the_console_stride() {
         assert_eq!(
             title_heap_bytes(2, 241),
@@ -15848,13 +15875,15 @@ fn write_null_view_with(
     if count <= 4 || count.is_multiple_of(4096) {
         eprintln!("DESC-NULL-WRITTEN count={count} label={label} handle={handle:#x}");
     }
-    let stride = record.stride as usize;
+    // The host cell is one host increment; the title cell is one console stride.
+    let host_stride = usize::try_from(host_increment(record.kind)).unwrap_or(32);
+    let title_stride = usize::try_from(console_stride(record.kind)).unwrap_or(32);
     // SAFETY: the host heap slot (and, when asked, the title's shadow) are
-    // committed CPU memory, `stride` bytes each.
+    // committed CPU memory of those sizes.
     unsafe {
-        std::ptr::write_bytes(host_handle as *mut u8, 0, stride);
+        std::ptr::write_bytes(host_handle as *mut u8, 0, host_stride);
         if write_shadow && record.start != record.host_start {
-            std::ptr::write_bytes(handle as *mut u8, 0, stride);
+            std::ptr::write_bytes(handle as *mut u8, 0, title_stride);
         }
     }
 }
@@ -34149,7 +34178,13 @@ extern "system" fn create_descriptor_heap(
         )
     };
     // SAFETY: a host device and a host heap type.
-    let stride = unsafe { get_increment(device.host, requested.kind) };
+    let host_stride = unsafe { get_increment(device.host, requested.kind) };
+    // Everything the title sees (its cells, the record, the watch) uses the
+    // console stride; only the host heap underneath uses `host_stride`. A record
+    // carrying the host increment made copy_view_to_shadow and the null writer
+    // overrun 32-byte title cells by 32 bytes on WARP (increment 64), into the
+    // next cell's free-list link: the descriptor allocator fault at +0x55ac280.
+    let stride = console_stride(requested.kind);
     // The placement is the title's own console memory: its size is count times the
     // CONSOLE stride. The host heap may use another increment underneath (WARP: 64).
     let size = u64::from(console_stride(requested.kind)) * u64::from(requested.count.max(1));
@@ -34296,7 +34331,13 @@ extern "system" fn create_descriptor_heap(
         // memory (GPU-based validation flags such a read, and a driver may not
         // define it).
         let errors_before = debug_layer_errors_since(device.host).unwrap_or(0);
-        fill_null_descriptors(device.host, host_start, host_count, stride, requested.kind);
+        fill_null_descriptors(
+            device.host,
+            host_start,
+            host_count,
+            host_stride,
+            requested.kind,
+        );
         // The title's logical heap is larger than the host cap. Clamp a view
         // index at or past the host heap to the last cell, which stays null:
         // the alternative is a read past the heap (a GPU page fault on AMD).
