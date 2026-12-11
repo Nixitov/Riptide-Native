@@ -854,3 +854,26 @@ Not yet measured: the GBV bench after this change. Sites left on the old arithme
 and to be checked next: the record-cell resolver's host cell (it goes through the
 mirror), `CopyDescriptors(Simple)` destination handles (they use
 `descriptor_copy_handle`, now scaled), and the null fill (writes through view handles).
+
+### Increment fix in place; id=939 unchanged, and the stride question is now the one (2026-12-11)
+
+Run `incr2-gbv150` at 92f667b4 (the heap's own increment is now stored at heap
+creation): no frame-0 crash (the previous run's "CPU descriptor handle does not
+refer to a location in a descriptor heap" is gone), draws_frame=4, but id=939 is
+still at frame 3, byte-identical: index 733046, SRV in the heap, CBV in the pixel
+shader.
+
+The index arithmetic now says the remaining mismatch is our *console* stride, not
+the host increment. GBV's index 733046 is the console offset 0x165eec0 / 32, and the
+shader (built for the console) uses that unit. Our `HeapRecord.stride` is 64 for
+these heaps (the same number as WARP's increment), and the mirror steps
+`cell_offset = offset + cell * stride`, i.e. 64. So cell 0 is mirrored at console
+offset 0x165eec0 but cell 1 at 0x165ef40, while the title's cells and the shader's
+index space step 32. The cell the shader reads as a CBV is the one we wrote as
+cell 0's host address divided by 64 - a different host index - and the heap's
+null-fill (an SRV) stays where the shader looks.
+
+Next (one measurement, no fix): log the title's CreateDescriptorHeap argument (its
+requested increment) next to our `stride`. If the title asks 32, `stride` must be
+32 and the mirror's stepping is the bug; if it asks 64, the shader's unit is the
+thing to change and the loader cannot fix it alone.
