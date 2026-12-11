@@ -12272,6 +12272,27 @@ fn note_null_descriptors(record: HeapRecord, offset: u64, count: u64, label: &'s
     }
 }
 
+#[cfg(test)]
+mod work_skip_tests {
+    use super::{skip_work_contains, skip_work_ranges};
+
+    #[test]
+    fn the_skip_work_ranges_match_their_sequence_numbers() {
+        let ranges = skip_work_ranges(Some("10-12,20, 30-28"));
+        assert!(skip_work_contains(&ranges, 10));
+        assert!(skip_work_contains(&ranges, 12));
+        assert!(!skip_work_contains(&ranges, 13));
+        assert!(skip_work_contains(&ranges, 20));
+        assert!(!skip_work_contains(&ranges, 21));
+        // A reversed range names the same span.
+        assert!(skip_work_contains(&ranges, 28));
+        assert!(skip_work_contains(&ranges, 30));
+        assert!(!skip_work_contains(&ranges, 31));
+        assert!(!skip_work_contains(&skip_work_ranges(None), 1));
+        assert!(!skip_work_contains(&skip_work_ranges(Some("")), 1));
+    }
+}
+
 fn translate_mirrored_cell(
     console: &[u32],
     dst: u64,
@@ -27417,12 +27438,23 @@ fn resolve_tint_descriptor(this: *mut ListObject, native: &crate::hle::native_bi
         index.saturating_mul(32)
     );
     let stride = u64::from(record.stride.max(32));
-    for (label, base) in [("host", record.host_start), ("title", record.start)] {
+    for label in ["host", "title"] {
+        let base = if label == "host" {
+            record.host_start
+        } else {
+            record.start
+        };
         if base == 0 {
             eprintln!("TINT-RESOLVE cell {label} base is zero");
             continue;
         }
-        let at = base.wrapping_add(index.wrapping_mul(stride));
+        // Host cells step by the host increment (WARP: 64); the title's by the
+        // console stride.
+        let at = if label == "host" {
+            base.saturating_add(host_offset(record, index.saturating_mul(stride)))
+        } else {
+            base.wrapping_add(index.wrapping_mul(stride))
+        };
         if !desc_readable(at as usize, 32) {
             eprintln!("TINT-RESOLVE cell {label} at={at:#x} unreadable");
             continue;
@@ -27887,10 +27919,11 @@ fn maybe_composite_state(
     let offset = u64::from(dwords.get(8).copied().unwrap_or(0));
     let cell_stride = u64::from(record.stride.max(1));
     let cell = |index: u64| -> [u32; 8] {
-        let at = record
-            .host_start
-            .saturating_add(offset)
-            .saturating_add(index.saturating_mul(cell_stride));
+        // Host cells step by the host increment, not the console stride.
+        let at = record.host_start.saturating_add(host_offset(
+            record,
+            offset.saturating_add(index.saturating_mul(cell_stride)),
+        ));
         if !desc_readable(at as usize, 32) {
             return [0u32; 8];
         }
@@ -28076,10 +28109,10 @@ fn maybe_composite_va(this: *mut ListObject, native: &crate::hle::native_bind::L
     let heap = unsafe { (*this).heap_record };
     let offset = u64::from(dwords.get(8).copied().unwrap_or(0));
     let stride = u64::from(heap.stride.max(1));
+    // Host cells step by the host increment, not the console stride.
     let at = heap
         .host_start
-        .saturating_add(offset)
-        .saturating_add(stride);
+        .saturating_add(host_offset(heap, offset.saturating_add(stride)));
     if !desc_readable(at as usize, 32) {
         eprintln!("COMPOSITE-VA cell1 unreadable at={at:#x}");
         return;
@@ -30394,6 +30427,20 @@ extern "system" fn list_draw(
     if skip_draw_now() {
         return S_OK as u32 as u64;
     }
+    let vs_len = native
+        .binding
+        .pipeline
+        .vs
+        .as_ref()
+        .map_or(0, |vs| vs.dxil.len());
+    if skip_work_now(
+        "draw",
+        vertices,
+        vs_len,
+        native.binding.pipeline.host.dxil.len(),
+    ) {
+        return S_OK as u32 as u64;
+    }
     if !draw_rectangles(this, host, native, vertices, instances, first) {
         let call = unsafe { host_method::<HostDrawInstanced>(host, pc::list::DRAW_INSTANCED) };
         // SAFETY: a live host list with the bound graphics PSO.
@@ -30766,6 +30813,20 @@ extern "system" fn list_draw_indexed(
     }
     log_draw_id(native, "indexed", indices);
     if skip_draw_now() {
+        return S_OK as u32 as u64;
+    }
+    let vs_len = native
+        .binding
+        .pipeline
+        .vs
+        .as_ref()
+        .map_or(0, |vs| vs.dxil.len());
+    if skip_work_now(
+        "indexed",
+        indices,
+        vs_len,
+        native.binding.pipeline.host.dxil.len(),
+    ) {
         return S_OK as u32 as u64;
     }
     let call =
@@ -31249,6 +31310,67 @@ fn skip_draw_now() -> bool {
     true
 }
 
+/// The global sequence number of every submitted work command, so a bisect can
+/// name one draw/dispatch across frames.
+static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// `RIPTIDE_SKIP_WORK` ranges: `from-to` (inclusive) or a single number, comma
+/// separated. A reversed range names the same span. Not a fix.
+fn skip_work_ranges(spec: Option<&str>) -> Vec<(u64, u64)> {
+    let Some(spec) = spec else {
+        return Vec::new();
+    };
+    spec.split(',')
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            match part.split_once('-') {
+                Some((from, to)) => {
+                    let from = from.trim().parse::<u64>().ok()?;
+                    let to = to.trim().parse::<u64>().ok()?;
+                    Some(if from <= to { (from, to) } else { (to, from) })
+                }
+                None => part.parse::<u64>().ok().map(|seq| (seq, seq)),
+            }
+        })
+        .collect()
+}
+
+fn skip_work_contains(ranges: &[(u64, u64)], seq: u64) -> bool {
+    ranges.iter().any(|&(from, to)| seq >= from && seq <= to)
+}
+
+/// `RIPTIDE_WORK_LOG_FROM=<frame>` names every submitted draw/dispatch with its
+/// global sequence number; `RIPTIDE_SKIP_WORK=<from>-<to>[,...]` turns those
+/// sequence numbers into no-ops, still recording binds and barriers. A WARP
+/// fault that survives every set of descriptors can be bisected to one command.
+fn skip_work_now(kind: &'static str, detail: usize, vs: usize, ps: usize) -> bool {
+    static RANGES: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+    static LOG_FROM: OnceLock<Option<u64>> = OnceLock::new();
+    let ranges =
+        RANGES.get_or_init(|| skip_work_ranges(std::env::var("RIPTIDE_SKIP_WORK").ok().as_deref()));
+    let log_from = *LOG_FROM.get_or_init(|| {
+        std::env::var("RIPTIDE_WORK_LOG_FROM")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    });
+    let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let frame = frame_count();
+    let skip = skip_work_contains(ranges, seq);
+    if skip || log_from.is_some_and(|from| frame >= from) {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+        if skip || n < 256 {
+            eprintln!(
+                "WORK-ID seq={seq} frame={frame} kind={kind} detail={detail} vs={vs} ps={ps} skip={skip}"
+            );
+        }
+    }
+    skip
+}
+
 extern "system" fn list_dispatch(
     this: *mut ListObject,
     x: usize,
@@ -31320,6 +31442,14 @@ extern "system" fn list_dispatch(
         return 0;
     }
     // SAFETY: a live host list, the bound compute PSO and the three counts.
+    if skip_work_now(
+        "dispatch",
+        usize::try_from(groups).unwrap_or(usize::MAX),
+        0,
+        native.binding.pipeline.host.dxil.len(),
+    ) {
+        return 0;
+    }
     unsafe { call(host, x as u32, y as u32, z as u32) };
     PLANE_TWIN_WRITTEN.store(true, Ordering::Relaxed);
     compute_note_dispatch(this, native);
