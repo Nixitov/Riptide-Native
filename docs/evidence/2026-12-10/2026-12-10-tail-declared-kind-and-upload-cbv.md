@@ -179,4 +179,28 @@ Diagnostics `27085` (TINT-RESOLVE), `27554` (COMPOSITE-STATE) and `27744`
 (COMPOSITE-VA) now read host cells with `host_offset` (host increment), not the
 console stride.
 
+## The title's Release is not early (measured)
+
+`62035514`: `resource_release` now asks the release scheduler
+(`release_or_defer`); a host named by an open list or a pending submission is
+kept and freed by `drain_deferred_host_releases` when the wait observes its
+fence. Red tests: `a_title_release_of_an_in_flight_host_defers`,
+`a_title_release_with_no_named_list_is_immediate`. 919 tests pass, fmt/clippy
+clean.
+
+`control600-defer` (STOP 600, no GBV): `D3D12-RELEASE-INFLIGHT` count **0**,
+`D3D12-RELEASE-DRAIN` count 0, removal unchanged at frame 4
+(fence-watch). Every `ExecuteCommandLists` waits on the host fence
+(`RIPTIDE_SUBMIT_WAIT_SECS=30`) and records the completion before returning, so
+at a title Release no list naming the host is in flight. The early-free race
+the title could have on console cannot occur here; the frame-4 removal is not
+this.
+
+The fence-mirror experiment (do not publish the enqueued Signal value) was
+reverted: suppressing it caused a deterministic frame-1 write-to-0 in the title
+(`game_scarlett_master.exe+0x2215c35`), so the title reads that word as
+progress. `GetCompletedValue`/`SetEventOnCompletion` already pass through to the
+host fence and report the real completed value on every queue.
+
+
 
