@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 blake3.workspace = true
 png.workspace = true
+rayon.workspace = true
 riptide-pack = { path = "../riptide-pack" }
 riptide-shader = { path = "../riptide-shader" }
 riptide-verify = { path = "../riptide-verify" }

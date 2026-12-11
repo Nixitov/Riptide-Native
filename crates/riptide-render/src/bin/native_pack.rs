@@ -1131,12 +1131,46 @@ fn merge_exit(counts: &MergeCounts, allow_partial: bool) -> ExitCode {
     }
 }
 
-type TranslateRow<'a> = &'a mut dyn FnMut(&[u8]) -> Result<HostShader, String>;
-type VerifyRow<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), Vec<String>>;
+type TranslateRow<'a> = &'a (dyn Fn(&[u8]) -> Result<HostShader, String> + Sync);
+type VerifyRow<'a> = &'a (dyn Fn(&[u8]) -> Result<(), Vec<String>> + Sync);
 
+/// A row the parallel pass finished translating and keying: everything the
+/// serial pass needs to insert it, in manifest order. Holding the container is
+/// what lets the serial pass insert under the same key the parallel pass
+/// checked, without re-reading or re-translating the row.
+struct PreparedRow {
+    input: PathBuf,
+    line: usize,
+    container: Vec<u8>,
+    stage: Stage,
+    node_mask: u32,
+    pso_flags: u32,
+    blob: Vec<u8>,
+}
+
+/// A row's result after the work that may run on any thread. `Rejected` keeps
+/// its stderr lines rather than printing them, so a parallel merge emits them
+/// in manifest order exactly as the serial loop did.
+enum RowOutcome {
+    Ready(PreparedRow),
+    Rejected {
+        result: RowResult,
+        messages: Vec<String>,
+    },
+}
+
+fn rejected(result: RowResult, messages: Vec<String>) -> RowOutcome {
+    RowOutcome::Rejected { result, messages }
+}
+
+/// Translate, verify and key one manifest row without touching the builder.
+///
+/// This is the only per-row work that runs in parallel. The profile is applied
+/// before translation: the translator's wave cap changes the emitted DXIL as
+/// well as the key, so the blob and the key must be produced under the same
+/// host profile even if the caller forgets to.
 #[allow(clippy::too_many_arguments)]
-fn manifest_row_outcome(
-    builder: &mut PackBuilder,
+fn prepare_manifest_row(
     input: &Path,
     node_mask: u32,
     pso_flags: u32,
@@ -1145,80 +1179,209 @@ fn manifest_row_outcome(
     profile: HostWaves,
     translate_row: TranslateRow<'_>,
     verify_row: VerifyRow<'_>,
-) -> RowResult {
-    // Apply the profile before translation: the translator's wave cap changes
-    // the emitted DXIL as well as the key, so the blob and the key must be
-    // produced under the same host profile even if the caller forgets to.
+) -> RowOutcome {
     riptide_render::host::apply(profile);
     let container = match std::fs::read(input) {
         Ok(bytes) => bytes,
         Err(error) => {
-            eprintln!(
-                "NATIVE-PACK manifest read {} line {}: {error}",
-                input.display(),
-                line
+            return rejected(
+                RowResult::Failed,
+                vec![format!(
+                    "NATIVE-PACK manifest read {} line {}: {error}",
+                    input.display(),
+                    line
+                )],
             );
-            return RowResult::Failed;
         }
     };
     let host = match translate_row(&container) {
         Ok(host) => host,
         Err(error) => {
-            eprintln!(
-                "NATIVE-PACK manifest translate {} line {}: {error}",
-                input.display(),
-                line
+            return rejected(
+                RowResult::Failed,
+                vec![format!(
+                    "NATIVE-PACK manifest translate {} line {}: {error}",
+                    input.display(),
+                    line
+                )],
             );
-            return RowResult::Failed;
         }
     };
     if let Err(diagnostics) = verify_row(&host.dxil) {
-        for diagnostic in diagnostics {
-            eprintln!(
-                "NATIVE-PACK manifest verify {} line {}: {diagnostic}",
-                input.display(),
-                line
-            );
-        }
-        return RowResult::Failed;
+        return rejected(
+            RowResult::Failed,
+            diagnostics
+                .into_iter()
+                .map(|diagnostic| {
+                    format!(
+                        "NATIVE-PACK manifest verify {} line {}: {diagnostic}",
+                        input.display(),
+                        line
+                    )
+                })
+                .collect(),
+        );
     }
     let Some(stage) = native_pack_stage(host.stage) else {
-        eprintln!("NATIVE-PACK manifest unsupported stage {:?}", host.stage);
-        return RowResult::Failed;
+        return rejected(
+            RowResult::Failed,
+            vec![format!(
+                "NATIVE-PACK manifest unsupported stage {:?}",
+                host.stage
+            )],
+        );
     };
     let node_mask = key_node_mask(stage, node_mask);
     let Some(key) =
         native_pack_key_for_profile(profile, host.stage, &container, node_mask, pso_flags)
     else {
-        eprintln!("NATIVE-PACK manifest unsupported stage {:?}", host.stage);
-        return RowResult::Failed;
+        return rejected(
+            RowResult::Failed,
+            vec![format!(
+                "NATIVE-PACK manifest unsupported stage {:?}",
+                host.stage
+            )],
+        );
     };
     let key_hex: String = key.hash.iter().map(|byte| format!("{byte:02x}")).collect();
     if let Some(expected) = expected
         && expected != key_hex
     {
-        eprintln!(
-            "NATIVE-PACK manifest key mismatch {} line {} expected={expected} computed={key_hex}",
-            input.display(),
-            line
-        );
-        return RowResult::Mismatch;
-    }
-    let blob = encode_host_shader(&host);
-    match native_pack_add_for_profile(
-        builder, profile, stage, &container, node_mask, pso_flags, blob,
-    ) {
-        Ok(_) => RowResult::Merged,
-        Err(PackError::DuplicateKey) => RowResult::Duplicate,
-        Err(error) => {
-            eprintln!(
-                "NATIVE-PACK manifest add {} line {}: {error}",
+        return rejected(
+            RowResult::Mismatch,
+            vec![format!(
+                "NATIVE-PACK manifest key mismatch {} line {} expected={expected} computed={key_hex}",
                 input.display(),
                 line
-            );
-            RowResult::Failed
+            )],
+        );
+    }
+    RowOutcome::Ready(PreparedRow {
+        input: input.to_owned(),
+        line,
+        container,
+        stage,
+        node_mask,
+        pso_flags,
+        blob: encode_host_shader(&host),
+    })
+}
+
+/// Insert one prepared row and print its messages. Rows reach this in manifest
+/// order, so duplicate accounting and entry content match the serial merge
+/// byte for byte.
+fn commit_manifest_row(
+    builder: &mut PackBuilder,
+    profile: HostWaves,
+    outcome: RowOutcome,
+    emit: &mut dyn FnMut(&str),
+) -> RowResult {
+    match outcome {
+        RowOutcome::Ready(row) => match native_pack_add_for_profile(
+            builder,
+            profile,
+            row.stage,
+            &row.container,
+            row.node_mask,
+            row.pso_flags,
+            row.blob,
+        ) {
+            Ok(_) => RowResult::Merged,
+            Err(PackError::DuplicateKey) => RowResult::Duplicate,
+            Err(error) => {
+                emit(&format!(
+                    "NATIVE-PACK manifest add {} line {}: {error}",
+                    row.input.display(),
+                    row.line
+                ));
+                RowResult::Failed
+            }
+        },
+        RowOutcome::Rejected { result, messages } => {
+            for message in messages {
+                emit(&message);
+            }
+            result
         }
     }
+}
+
+/// Translate rows on `threads` cores in bounded chunks, then insert them in
+/// manifest order on this thread. A chunk is joined before its results are
+/// consumed, so the memory held is at most one chunk of translated rows, not
+/// the whole 100k-row manifest.
+#[allow(clippy::too_many_arguments)]
+fn merge_manifest_rows(
+    builder: &mut PackBuilder,
+    rows: &[ManifestRow],
+    profile: HostWaves,
+    threads: usize,
+    translate_row: TranslateRow<'_>,
+    verify_row: VerifyRow<'_>,
+    emit: &mut dyn FnMut(&str),
+) -> MergeCounts {
+    let threads = threads.max(1);
+    let pool = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => pool,
+        Err(error) => {
+            emit(&format!("NATIVE-PACK thread pool: {error}"));
+            let mut counts = MergeCounts::default();
+            for row in rows {
+                let outcome = prepare_manifest_row(
+                    &row.input,
+                    row.node_mask,
+                    row.pso_flags,
+                    row.expected.as_deref(),
+                    row.line,
+                    profile,
+                    translate_row,
+                    verify_row,
+                );
+                counts.record(commit_manifest_row(builder, profile, outcome, emit));
+            }
+            return counts;
+        }
+    };
+    let chunk_rows = threads.saturating_mul(8).clamp(8, 256);
+    let mut counts = MergeCounts::default();
+    use rayon::prelude::*;
+    for chunk in rows.chunks(chunk_rows) {
+        let outcomes: Vec<RowOutcome> = pool.install(|| {
+            chunk
+                .par_iter()
+                .map(|row| {
+                    prepare_manifest_row(
+                        &row.input,
+                        row.node_mask,
+                        row.pso_flags,
+                        row.expected.as_deref(),
+                        row.line,
+                        profile,
+                        translate_row,
+                        verify_row,
+                    )
+                })
+                .collect()
+        });
+        for outcome in outcomes {
+            counts.record(commit_manifest_row(builder, profile, outcome, emit));
+        }
+    }
+    counts
+}
+
+/// The thread count a manifest merge uses: all cores, or `RIPTIDE_PACK_THREADS`
+/// when it names a positive number.
+fn merge_manifest_threads() -> usize {
+    if let Ok(value) = std::env::var("RIPTIDE_PACK_THREADS")
+        && let Ok(threads) = value.trim().parse::<usize>()
+        && threads > 0
+    {
+        return threads;
+    }
+    std::thread::available_parallelism()
+        .map(|threads| threads.get())
+        .unwrap_or(1)
 }
 
 /// Merge a per-container manifest. Each row carries its own node mask and PSO
@@ -1305,10 +1468,8 @@ fn merge_manifest_with_profile(
             return ExitCode::from(1);
         }
     };
-    let mut counts = MergeCounts::default();
-    let mut translate_row =
-        |container: &[u8]| translate(container).map_err(|error| error.to_string());
-    let mut verify_row = |dxil: &[u8]| -> Result<(), Vec<String>> {
+    let translate_row = |container: &[u8]| translate(container).map_err(|error| error.to_string());
+    let verify_row = |dxil: &[u8]| -> Result<(), Vec<String>> {
         riptide_verify::verify_with_psv0(dxil)
             .map(|_| ())
             .map_err(|diagnostics| {
@@ -1318,19 +1479,16 @@ fn merge_manifest_with_profile(
                     .collect()
             })
     };
-    for row in rows {
-        counts.record(manifest_row_outcome(
-            &mut builder,
-            &row.input,
-            row.node_mask,
-            row.pso_flags,
-            row.expected.as_deref(),
-            row.line,
-            profile,
-            &mut translate_row,
-            &mut verify_row,
-        ));
-    }
+    let threads = merge_manifest_threads();
+    let counts = merge_manifest_rows(
+        &mut builder,
+        &rows,
+        profile,
+        threads,
+        &translate_row,
+        &verify_row,
+        &mut |message| eprintln!("{message}"),
+    );
     let (bytes, _) = match builder.build() {
         Ok(built) => built,
         Err(error) => {
@@ -1434,9 +1592,9 @@ fn single_pack(input: PathBuf, output: PathBuf, node_mask: u32, pso_flags: u32) 
 mod tests {
     use super::{
         Command, ExitCode, FINGERPRINT_TAIL, HostShader, ManifestRow, MergeCounts, PackBuilder,
-        PackLine, ProfileLine, RowResult, env_line, escape_switch, fingerprint_parts,
-        first_pack_key, manifest_row_outcome, merge_exit, parse_args, parse_key_args,
-        parse_manifest, profile_line, run,
+        PackLine, ProfileLine, RowResult, commit_manifest_row, env_line, escape_switch,
+        fingerprint_parts, first_pack_key, merge_exit, merge_manifest_rows, parse_args,
+        parse_key_args, parse_manifest, prepare_manifest_row, profile_line, run,
     };
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -1690,21 +1848,18 @@ mod tests {
         std::fs::write(&input, b"synthetic").unwrap();
 
         let mut builder = PackBuilder::default();
-        let mut translate_row = |_container: &[u8]| Ok::<_, String>(fake_host());
-        let mut verify_row =
+        let translate_row = |_container: &[u8]| Ok::<_, String>(fake_host());
+        let verify_row =
             |_dxil: &[u8]| -> Result<(), Vec<String>> { Err(vec!["bad record".to_owned()]) };
-        let result = manifest_row_outcome(
-            &mut builder,
-            &input,
-            0,
-            0,
-            None,
-            1,
-            riptide_render::host::waves_for_vendor(riptide_render::host::VENDOR_NVIDIA),
-            &mut translate_row,
-            &mut verify_row,
-        );
+        let profile = riptide_render::host::waves_for_vendor(riptide_render::host::VENDOR_NVIDIA);
+        let outcome =
+            prepare_manifest_row(&input, 0, 0, None, 1, profile, &translate_row, &verify_row);
+        let mut printed = Vec::new();
+        let result = commit_manifest_row(&mut builder, profile, outcome, &mut |message| {
+            printed.push(message.to_owned());
+        });
         assert_eq!(result, RowResult::Failed);
+        assert!(printed.iter().any(|line| line.contains("bad record")));
 
         let mut counts = MergeCounts::default();
         counts.record(result);
@@ -1731,29 +1886,24 @@ mod tests {
         std::fs::write(&input, container).unwrap();
 
         let mut builder = PackBuilder::default();
-        let mut translated_wave = None;
-        let mut translate_row = |_container: &[u8]| -> Result<HostShader, String> {
-            translated_wave = Some(riptide_shader::emit::host_settings()[0]);
+        let translated_wave = std::sync::atomic::AtomicU32::new(u32::MAX);
+        let translate_row = |_container: &[u8]| -> Result<HostShader, String> {
+            translated_wave.store(
+                riptide_shader::emit::host_settings()[0],
+                std::sync::atomic::Ordering::Relaxed,
+            );
             Ok(fake_host())
         };
-        let mut verify_row = |_dxil: &[u8]| -> Result<(), Vec<String>> { Ok(()) };
-        let result = manifest_row_outcome(
-            &mut builder,
-            &input,
-            0,
-            0,
-            None,
-            1,
-            profile,
-            &mut translate_row,
-            &mut verify_row,
-        );
+        let verify_row = |_dxil: &[u8]| -> Result<(), Vec<String>> { Ok(()) };
+        let outcome =
+            prepare_manifest_row(&input, 0, 0, None, 1, profile, &translate_row, &verify_row);
+        let result = commit_manifest_row(&mut builder, profile, outcome, &mut |_| {});
 
         assert_eq!(result, RowResult::Merged);
         assert_eq!(
-            translated_wave,
-            Some(64),
-            "manifest_row_outcome translated before it applied the AMD profile"
+            translated_wave.load(std::sync::atomic::Ordering::Relaxed),
+            64,
+            "prepare_manifest_row translated before it applied the AMD profile"
         );
 
         let (bytes, _) = builder.build().unwrap();
@@ -2157,6 +2307,113 @@ mod tests {
                 "{}\n",
                 super::hex(&riptide_shader::emit::translation_fingerprint())
             )
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The parallel merge is the serial merge, observed: same entry bytes, same
+    /// counters and the same message order, on a manifest with a duplicate, a
+    /// read failure, a key mismatch and a node-masked row.
+    #[test]
+    fn parallel_and_serial_manifests_build_identical_packs() {
+        let _host = HostGuard::new();
+        let dir = merge_dir("manifest-identity");
+        let profile = amd_profile();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let a = write("a.bin", b"container a");
+        let b = write("b.bin", b"container b");
+        let c = write("c.bin", b"container c");
+        let d = write("d.bin", b"container d");
+        let e = write("e.bin", b"container e");
+        let missing = dir.join("missing.bin");
+        let expected_d: String = riptide_render::roots::native_pack_key_for_profile(
+            profile,
+            riptide_shader::HwStage::Cs,
+            b"container d",
+            super::key_node_mask(riptide_pack::Stage::Cs, 0),
+            0,
+        )
+        .unwrap()
+        .hash
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+        let text = format!(
+            "{}\t0\t0\n{}\t0\t0\n{}\t0\t0\n{}\t0\t0\n{}\t0\t0\tdeadbeef\n{}\t0\t0\t{expected_d}\n{}\t1\t7\n",
+            a.display(),
+            b.display(),
+            a.display(),
+            missing.display(),
+            c.display(),
+            d.display(),
+            e.display(),
+        );
+        let rows = parse_manifest(&text).unwrap();
+
+        let translate_row = |_container: &[u8]| Ok::<_, String>(fake_host());
+        let verify_row = |_dxil: &[u8]| -> Result<(), Vec<String>> { Ok(()) };
+        // The serial reference is the plain row-by-row loop the parallel merge
+        // replaced: prepare then commit, in manifest order.
+        let run_serial = || {
+            let mut builder = PackBuilder::default();
+            let mut counts = MergeCounts::default();
+            let mut messages = Vec::new();
+            for row in &rows {
+                let outcome = prepare_manifest_row(
+                    &row.input,
+                    row.node_mask,
+                    row.pso_flags,
+                    row.expected.as_deref(),
+                    row.line,
+                    profile,
+                    &translate_row,
+                    &verify_row,
+                );
+                counts.record(commit_manifest_row(
+                    &mut builder,
+                    profile,
+                    outcome,
+                    &mut |m| {
+                        messages.push(m.to_owned());
+                    },
+                ));
+            }
+            let (bytes, _) = builder.build().unwrap();
+            (bytes, counts, messages)
+        };
+        let run_parallel = |threads: usize| {
+            let mut builder = PackBuilder::default();
+            let mut messages = Vec::new();
+            let counts = merge_manifest_rows(
+                &mut builder,
+                &rows,
+                profile,
+                threads,
+                &translate_row,
+                &verify_row,
+                &mut |message| messages.push(message.to_owned()),
+            );
+            let (bytes, _) = builder.build().unwrap();
+            (bytes, counts, messages)
+        };
+
+        let serial = run_serial();
+        let parallel = run_parallel(4);
+        assert_eq!(serial.0, parallel.0, "pack bytes differ");
+        assert_eq!(serial.1, parallel.1, "counts differ");
+        assert_eq!(serial.2, parallel.2, "message order differs");
+        assert_eq!(
+            serial.1,
+            MergeCounts {
+                merged: 4,
+                failed: 1,
+                mismatch: 1,
+                duplicate: 1,
+            }
         );
         let _ = std::fs::remove_dir_all(dir);
     }
