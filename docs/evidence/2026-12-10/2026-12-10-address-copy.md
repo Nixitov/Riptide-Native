@@ -976,3 +976,16 @@ fault is in the allocation the loop walks, not in the size HLE. Next: find where
 array is allocated (the 0x7880-byte block at 0x186c9b34020) and what count x size
 product produced it - a stack walk from the same dump, or a breakpoint on the
 allocator with the caller's RVA.
+
+### Console-stride shadow: the 128-stride walk is gone, a new fault follows (2026-12-11)
+
+Run `shadow-control600` at e903aa53 (no debug, STOP 600): every unplaced heap now
+returns a title-visible shadow - SAMPLER 0x259232d0000, RTV 0x259232f0000, DSV
+0x25923370000 - sized count * console_stride(kind), and no BREAKPOINT frames. The
+title's 241-cell x 128 RTV walk no longer faults. The run still ends early with a new
+`EXCEPTION fault r10=0x20 ... info1=0xef3dd9400 info1_owner=memory type 0x0`
+(not private/heap), frame 0 in the stack - a different class from the 128-stride walk.
+
+No STOP 600, no GBV, no pair this round. Next: cdb the shadow-control600 dump at the
+new exception (`r10=0x20` looks like a size/stride operand again) and name the module
+and RVA before changing anything else.
