@@ -32,7 +32,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Memory::{
     GetWriteWatch, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
-    PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery,
+    PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -34310,6 +34310,19 @@ extern "system" fn create_descriptor_heap(
     } else {
         host_count
     };
+    if placed && std::env::var_os("RIPTIDE_GUARD_PLACEMENT").is_some() {
+        // Diagnostic: a no-access page right after the placement's logical end. A
+        // writer that still uses a host-sized length into the title range faults on
+        // exactly this page, and the dump names it.
+        let guard = start.saturating_add(size);
+        let mut old = 0u32;
+        // SAFETY: only the protection of one page after a committed placement changes.
+        let armed = unsafe { VirtualProtect(guard as *const c_void, 1, PAGE_NOACCESS, &mut old) };
+        eprintln!(
+            "DESC-GUARD armed address={guard:#x} placement={start:#x} size={size} ok={}",
+            armed != 0
+        );
+    }
     register_heap(HeapRecord {
         start,
         host_start,
