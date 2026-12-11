@@ -8254,6 +8254,7 @@ fn mirror_bound_table(
         .binding
         .pipeline
         .buffer_kinds_for_slot(u8::try_from(slot).unwrap_or(u8::MAX));
+    log_watched_table_plan(record, offset, range, srv_cells.as_deref(), &buffer_kinds);
     let (mirrored, skipped) = if cached {
         (0, Vec::new())
     } else {
@@ -12023,7 +12024,9 @@ fn log_plan_probe(
         return;
     }
     static LOGGED: AtomicU64 = AtomicU64::new(0);
-    if LOGGED.fetch_add(1, Ordering::Relaxed) >= 96 {
+    if !plan_probe_window_contains(watched_descriptor_offset(), offset)
+        && LOGGED.fetch_add(1, Ordering::Relaxed) >= 96
+    {
         return;
     }
     let words = |at: &[u32]| {
@@ -12038,6 +12041,68 @@ fn log_plan_probe(
         plan.label(),
         words(console)
     );
+}
+
+/// The heap-byte window around `RIPTIDE_WATCH_DESC` whose cells the plan probe
+/// always logs, whatever the global 96-line cap has already spent. The watched
+/// value is a table base; a range's cells follow it by the console stride. GBV
+/// id=939 names one heap index, so the bind that draws with that table must be
+/// visible even when other tables spent the cap first.
+const PLAN_PROBE_WINDOW: u64 = 0x1000;
+
+fn plan_probe_window_contains(watch: Option<u64>, offset: u64) -> bool {
+    watch.is_some_and(|watch| offset >= watch && offset - watch < PLAN_PROBE_WINDOW)
+}
+
+/// `RIPTIDE_DESC_PLAN=1` + `RIPTIDE_WATCH_DESC=<table offset>`: name every cell
+/// of the watched table before any range cache can skip it: the title words,
+/// the host words, the bound kind and the plan. The per-frame and unchanged
+/// caches otherwise hide the decision, and GBV id=939 asks exactly what the
+/// cell was planned as at the bind that reads it.
+fn log_watched_table_plan(
+    record: HeapRecord,
+    offset: u64,
+    range: u64,
+    srv_cells: Option<&[u16]>,
+    buffer_kinds: &[(u32, riptide_shader::emit::BufferKind)],
+) {
+    if std::env::var_os("RIPTIDE_DESC_PLAN").is_none() {
+        return;
+    }
+    if !plan_probe_window_contains(watched_descriptor_offset(), offset) {
+        return;
+    }
+    let stride = u64::from(record.stride.max(1));
+    for cell in 0..range {
+        let cell_offset = offset.saturating_add(cell.saturating_mul(stride));
+        let title_at = record.start.saturating_add(cell_offset);
+        let host_at = record.host_start.saturating_add(cell_offset);
+        let mut title_words = [0u32; 8];
+        let mut host_words = [0u32; 8];
+        if desc_readable(title_at as usize, 32) {
+            // SAFETY: checked the 32-byte title cell.
+            title_words = unsafe { std::ptr::read_unaligned(title_at as *const [u32; 8]) };
+        }
+        if desc_readable(host_at as usize, 32) {
+            // SAFETY: checked the 32-byte host cell.
+            host_words = unsafe { std::ptr::read_unaligned(host_at as *const [u32; 8]) };
+        }
+        let buffer_kind = buffer_kinds
+            .iter()
+            .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
+            .map(|(_, kind)| *kind);
+        let kind = cell_kind_for(record.kind, cell, srv_cells, buffer_kind);
+        let plan = translate_console_cell_inner(&title_words, kind, buffer_kind, false);
+        let recorded = srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&title_words)
+            .is_some();
+        eprintln!(
+            "DESC-PLAN-WATCH table={offset:#x} cell={cell} cell_offset={cell_offset:#x} kind={kind:?} declared={buffer_kind:?} plan={} srv_recorded={recorded} title={title_words:08x?} host={host_words:08x?}",
+            plan.label()
+        );
+    }
 }
 
 fn translate_mirrored_cell(
@@ -12537,6 +12602,27 @@ mod desc_translate_tests {
             }
             other => panic!("a verbatim console copy must still decode as a V#, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_plan_probe_window_names_the_watched_table_cells() {
+        // The composite table at heap cell 372600 (byte offset 0xb5ef00): its
+        // cells must be logged whatever the global 96-line plan cap already
+        // spent, or a GBV 939 cell is invisible in the log.
+        assert!(super::plan_probe_window_contains(Some(0xb5ef00), 0xb5ef00));
+        assert!(super::plan_probe_window_contains(
+            Some(0xb5ef00),
+            0xb5ef00 + 0x40
+        ));
+        assert!(super::plan_probe_window_contains(
+            Some(0xb5ef00),
+            0xb5ef00 + super::PLAN_PROBE_WINDOW - 1
+        ));
+        assert!(!super::plan_probe_window_contains(
+            Some(0xb5ef00),
+            0xb5ef00 + super::PLAN_PROBE_WINDOW
+        ));
+        assert!(!super::plan_probe_window_contains(None, 0xb5ef00));
     }
 
     #[test]
@@ -27215,6 +27301,10 @@ fn maybe_composite_probe(
     let kinds = slot
         .map(|slot| native.binding.pipeline.buffer_kinds_for_slot(slot as u8))
         .unwrap_or_default();
+    // The probe must report the plan the bind uses, not a fixed SRV hint: the
+    // root range (and the pack's declared kind) decide the register type, and
+    // GBV 939 is a mismatch between that decision and the shader.
+    let srv_cells = slot.and_then(|slot| root_srv_cells(this, "graphics table", slot));
     for cell in 0..4u64 {
         let title_at = record
             .start
@@ -27237,7 +27327,8 @@ fn maybe_composite_probe(
             .iter()
             .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
             .map(|(_, kind)| *kind);
-        let plan = translate_console_cell_inner(&words, CellKind::Srv, kind, false);
+        let cell_kind = cell_kind_for(record.kind, cell, srv_cells.as_deref(), kind);
+        let plan = translate_console_cell_inner(&words, cell_kind, kind, false);
         let record_view = srv_descriptors()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
