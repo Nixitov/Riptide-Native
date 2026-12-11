@@ -97,6 +97,14 @@ format read as data", ...).
   atomics need a raw byte offset, so the stride would have to come from the host's
   `SLOT_TABLE_STRIDES` at run time — a view kind cannot be chosen from a runtime stride.
 
+- **"a typed buffer store of some channels or at an offset" (58).** All 58 in the sample
+  are `buffer_store_format_d16_x` (50), `_xy` (4), `_xyz` (3) or `_x` (1) with
+  `idxen`, `offen` false, offset 0, on a used entry of `Uav, stride 0`: a *typed* view
+  whose element size comes from the instruction's format, writing 1-3 channels of a
+  possibly wider host view. Exactness needs the element size from the format code and a
+  16-bit raw store (`rawBufferStore.i16`) where the console writes a half; not a
+  one-line change.
+
 Both big reasons and the stride reason therefore wait on the host-side descriptor
 memory path; none of them is a translator-local change.
 
