@@ -1014,3 +1014,23 @@ unplaced heaps), 92f667b4 (increment from the heap's own device), f7c86c68
 Next: decide whether a placed descriptor heap must be *mapped* (all pages backed) or
 whether the title's base arithmetic means it should keep host memory; one measurement
 on the dump's rdi's origin decides it.
+
+### shadow-control600 fault is an insert into a title table with a garbage node (2026-12-11)
+
+Cross-checks: the NVIDIA run `screen-retire-off` also has `placed=true` for the view
+heap (0x2b140000, 10 MiB committed), so "host memory on NVIDIA" was wrong - both
+devices place. One real divergence: NVIDIA caps `host_count=1000000` where WARP keeps
+`host_count=1245184` for the same 1,245,184-cell heap, so the two runs do not exercise
+the same host-heap layout.
+
+The WARP dump's fault is inside our *insert hook*, not a plain title read:
+`INSERT-FAULT node=0xffffffff00000000 ... foreign=true target=0x20 region=0x1410000
+... c8=0x1000001fe0000 d8=0xa8 e0=0x2`, with the title registers rdi=0xef29c9400,
+r9=0x1410000 (the placed heap address), r10=0x20. The title inserts its heap region
+into a table whose node pointer is 0xffffffff00000000 - an uninitialised entry - and
+the hook faults on it.
+
+Next: the insert hook's own code (the string is in a doc comment at d3d12_xs.rs:45945)
+and the title structure it walks; decide whether the entry is ours to initialise or
+whether accepting the placement is what drives the title into this table at all
+(the same table is not walked when the CPU handle is host memory).
