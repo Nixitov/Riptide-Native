@@ -1072,25 +1072,42 @@ mod tail_sync_tests {
     #[test]
     fn an_unchanged_range_is_skipped() {
         let hash = [7u8; 32];
-        mirror_range_remember(0x100, 4, 4, 0x55, hash, 9, 0x1000, 1_000_000, 0);
+        mirror_range_remember(0x100, 4, 4, 0x55, 0x77, hash, 9, 0x1000, 1_000_000, 0);
         assert!(mirror_range_unchanged(
-            0x100, 4, 4, 0x55, hash, 9, 0x1000, 1_000_000, 0
+            0x100, 4, 4, 0x55, 0x77, hash, 9, 0x1000, 1_000_000, 0
         ));
         assert!(!mirror_range_unchanged(
-            0x100, 4, 4, 0x55, [8u8; 32], 9, 0x1000, 1_000_000, 0
+            0x100, 4, 4, 0x55, 0x77, [8u8; 32], 9, 0x1000, 1_000_000, 0
         ));
         assert!(!mirror_range_unchanged(
-            0x100, 4, 4, 0x55, hash, 10, 0x1000, 1_000_000, 0
+            0x100, 4, 4, 0x55, 0x77, hash, 10, 0x1000, 1_000_000, 0
         ));
         assert!(!mirror_range_unchanged(
-            0x100, 4, 5, 0x55, hash, 9, 0x1000, 1_000_000, 0
+            0x100, 4, 5, 0x55, 0x77, hash, 9, 0x1000, 1_000_000, 0
         ));
         assert!(!mirror_range_unchanged(
-            0x100, 4, 4, 0x56, hash, 9, 0x1000, 1_000_000, 0
+            0x100, 4, 4, 0x56, 0x77, hash, 9, 0x1000, 1_000_000, 0
         ));
         assert!(!mirror_range_unchanged(
-            0x100, 4, 4, 0x55, hash, 9, 0x2000, 1_000_000, 0
+            0x100, 4, 4, 0x55, 0x77, hash, 9, 0x2000, 1_000_000, 0
         ));
+        // The same table bound by a pipeline that declares a cell as a CBV where
+        // the remembered bind read it as an SRV is not the same range.
+        assert!(!mirror_range_unchanged(
+            0x100, 4, 4, 0x55, 0x78, hash, 9, 0x1000, 1_000_000, 0
+        ));
+    }
+
+    #[test]
+    fn a_declared_kind_changes_the_range_key() {
+        use riptide_shader::emit::BufferKind;
+        let raw = [(0u32, BufferKind::Raw)];
+        let cbv = [(0u32, BufferKind::Cbv)];
+        let structured = [(0u32, BufferKind::Structured(16))];
+        assert_ne!(buffer_kinds_hash(&raw), buffer_kinds_hash(&cbv));
+        assert_ne!(buffer_kinds_hash(&cbv), buffer_kinds_hash(&structured));
+        assert_ne!(buffer_kinds_hash(&structured), buffer_kinds_hash(&raw));
+        assert_eq!(buffer_kinds_hash(&raw), buffer_kinds_hash(&raw));
     }
 }
 
@@ -6617,7 +6634,7 @@ fn resolve_record_cell(
         descriptor_record::CellRewrite::NeedsWindow => {
             // Slice 2 writes in place and counts it: a list that is recording may
             // still read this cell at execution (evidence: address-copy.md
-            // Â§"Nulling unrebuilt views"). Slice 4 gives it a per-list window.
+            // ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§"Nulling unrebuilt views"). Slice 4 gives it a per-list window.
             descriptor_record::WINDOWS.fetch_add(1, Ordering::Relaxed);
         }
         descriptor_record::CellRewrite::InPlace => {}
@@ -6811,6 +6828,10 @@ struct MirrorRange {
     generation: u64,
     declared: u64,
     srv_hash: u64,
+    /// Hash of the bound pipeline's declared cell kinds: the same table bound by
+    /// another shader may need a cell as a CBV where it was an SRV
+    /// (GPU-based validation id=939), which the title bytes cannot show.
+    kinds_hash: u64,
     host_start: u64,
     host_count: u32,
     kind: u32,
@@ -6836,6 +6857,36 @@ fn srv_cells_hash(srv_cells: Option<&[u16]>) -> u64 {
     )
 }
 
+/// The declared kind of one cell, as a stable tag for the cache key.
+fn buffer_kind_tag(kind: riptide_shader::emit::BufferKind) -> [u8; 8] {
+    let (tag, stride) = match kind {
+        riptide_shader::emit::BufferKind::Raw => (1u32, 0u32),
+        riptide_shader::emit::BufferKind::Structured(stride) => (2, stride),
+        riptide_shader::emit::BufferKind::Typed => (3, 0),
+        riptide_shader::emit::BufferKind::Cbv => (4, 0),
+    };
+    let mut out = [0u8; 8];
+    out[..4].copy_from_slice(&tag.to_le_bytes());
+    out[4..].copy_from_slice(&stride.to_le_bytes());
+    out
+}
+
+/// A range cache is only reusable while the *same* declared kinds are bound: a
+/// table bound by another pipeline may need a cell as a CBV where it was an SRV,
+/// and the title bytes are identical either way.
+fn buffer_kinds_hash(kinds: &[(u32, riptide_shader::emit::BufferKind)]) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    for (at, kind) in kinds {
+        hasher.update(&at.to_le_bytes());
+        hasher.update(&buffer_kind_tag(*kind));
+    }
+    u64::from_le_bytes(
+        hasher.finalize().as_bytes()[..8]
+            .try_into()
+            .expect("eight bytes"),
+    )
+}
+
 /// Whether the same table range is byte-identical and no descriptor map changed.
 #[allow(clippy::too_many_arguments)]
 fn mirror_range_unchanged(
@@ -6843,6 +6894,7 @@ fn mirror_range_unchanged(
     count: u64,
     declared: u64,
     srv_hash: u64,
+    kinds_hash: u64,
     title_hash: [u8; 32],
     generation: u64,
     host_start: u64,
@@ -6858,6 +6910,7 @@ fn mirror_range_unchanged(
                 && range.generation == generation
                 && range.declared == declared
                 && range.srv_hash == srv_hash
+                && range.kinds_hash == kinds_hash
                 && range.host_start == host_start
                 && range.host_count == host_count
                 && range.kind == kind
@@ -6870,6 +6923,7 @@ fn mirror_range_remember(
     count: u64,
     declared: u64,
     srv_hash: u64,
+    kinds_hash: u64,
     title_hash: [u8; 32],
     generation: u64,
     host_start: u64,
@@ -6889,6 +6943,7 @@ fn mirror_range_remember(
             generation,
             declared,
             srv_hash,
+            kinds_hash,
             host_start,
             host_count,
             kind,
@@ -6945,12 +7000,14 @@ fn mirror_table_range_typed(
     }
     let title_hash = *blake3::hash(&title_bytes).as_bytes();
     let srv_hash = srv_cells_hash(srv_cells);
+    let kinds_hash = buffer_kinds_hash(buffer_kinds);
     let generation = DESC_GENERATION.load(Ordering::Relaxed);
     if mirror_range_unchanged(
         offset,
         count,
         declared,
         srv_hash,
+        kinds_hash,
         title_hash,
         generation,
         record.host_start,
@@ -7041,8 +7098,10 @@ fn mirror_table_range_typed(
             // A record in `srv_descriptors` is not proof the cell already holds
             // a host descriptor: the title can copy its own console bytes into
             // it. Only the host-cell set is. A miss falls through to the
-            // record-backed translation below.
-            let known_host = host_cell_known(host_words).is_some();
+            // record-backed translation below. A cell the pack declares a kind for
+            // is never skipped: the slot may hold a view of another kind from an
+            // earlier bind (GBV id=939: an SRV left where the shader reads a CBV).
+            let known_host = known_host_skip(host_words, buffer_kind);
             // The table cell names this host for the current list: the release
             // scheduler must keep it until this list's submit fence completes.
             if let Some(host) = mapped_host.filter(|&host| host != 0) {
@@ -7143,6 +7202,7 @@ fn mirror_table_range_typed(
         count,
         declared,
         srv_hash,
+        kinds_hash,
         title_hash,
         generation,
         record.host_start,
@@ -7648,6 +7708,7 @@ fn write_tail_cell(
     // DESC_WRITE_LOCK's rank, so it runs before the lock.
     let decode_start = Instant::now();
     let plan = translate_console_cell(&words, kind, None);
+    log_plan_probe(&words, host_cell, kind, host_cell, None, plan);
     note_tail_plan(plan);
     crate::hle::cpu_profile::note_tail_decode(micros(decode_start.elapsed()));
     // Commit and check the cell before taking DESC_WRITE_LOCK: the commit may
@@ -8595,6 +8656,59 @@ mod descriptor_record_tests {
         assert_eq!(
             write_constant_record(sampler, cell as u64, 0x1000, 0x100),
             RecordWrite::Refused
+        );
+    }
+
+    #[test]
+    fn an_undecodable_cell_in_a_declared_range_requests_a_null_of_the_declared_kind() {
+        let _guard = setup();
+        let before = NULL_PLAN_CELLS.load(Ordering::Relaxed);
+        let dst: *mut [u32; 8] = Box::leak(Box::new([0x1122_3344u32; 8]));
+        // The cell as logged in `plan-probe600`: floats where a descriptor should
+        // be, read as a CBV by the pixel shader, while an earlier bind created an
+        // SRV in the same slot (GBV id=939, heap index 733046 = offset 0x165ef00).
+        let console = [0u32, 0, 0xbf80_0000, 0xbf80_0000, 0, 0, 0, 0];
+        assert!(!translate_mirrored_cell(
+            &console,
+            dst as u64,
+            CellKind::Cbv,
+            0x165ef00,
+            None
+        ));
+        assert_eq!(
+            NULL_PLAN_CELLS.load(Ordering::Relaxed),
+            before + 1,
+            "a null plan must replace the cell, not leave the old descriptor"
+        );
+        assert_eq!(null_view_kind(CellKind::Cbv), NullView::Cbv);
+        assert_eq!(null_view_kind(CellKind::Srv), NullView::Srv);
+    }
+
+    #[test]
+    fn a_declared_kind_beats_the_known_host_skip() {
+        let _guard = setup();
+        // The host cell the mirror wrote on an earlier bind: a descriptor of the
+        // other kind (an SRV), which is what GBV id=939 found at index 733046.
+        let mut words = [0u32; 8];
+        words[0] = 0xdead_1000;
+        words[1] = 0x1;
+        note_host_cell(
+            words,
+            SrvRecord {
+                host: 0x1234,
+                title: 0,
+                desc: ResourceDesc::default(),
+                view: None,
+            },
+        );
+        assert!(host_cell_known(words).is_some());
+        assert!(
+            known_host_skip(words, None),
+            "no declared kind: the host bytes stand"
+        );
+        assert!(
+            !known_host_skip(words, Some(riptide_shader::emit::BufferKind::Cbv)),
+            "a declared CBV must re-read the cell, not keep the SRV"
         );
     }
 
@@ -9574,6 +9688,15 @@ static HOST_DESCRIPTOR_CELLS: OnceLock<Mutex<HashMap<[u32; 8], SrvRecord>>> = On
 
 fn host_descriptor_cells() -> &'static Mutex<HashMap<[u32; 8], SrvRecord>> {
     HOST_DESCRIPTOR_CELLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether the mirror may leave a cell alone because its *host* bytes are a
+/// descriptor we wrote. Never when the bound pipeline declares the cell's kind: the
+/// slot may hold a view of the other kind from an earlier bind, and the shader's
+/// declared role must win (GPU-based validation id=939 compares the descriptor's
+/// type in the heap with the shader's register type).
+fn known_host_skip(words: [u32; 8], buffer_kind: Option<riptide_shader::emit::BufferKind>) -> bool {
+    buffer_kind.is_none() && host_cell_known(words).is_some()
 }
 
 fn host_cell_known(words: [u32; 8]) -> Option<SrvRecord> {
@@ -11533,6 +11656,38 @@ fn log_translate_miss(console: &[u32], offset: u64) {
 
 /// Translate one mirrored table cell through the shared plan. True when a
 /// non-null host view replaced the verbatim console bytes.
+/// `RIPTIDE_DESC_PLAN=1`: one line per translated cell, the first few only, naming the
+/// console words, the table offset, the shader-declared kind and the plan. A GBV
+/// descriptor-type mismatch needs exactly this: which cell, read as what, planned as what.
+fn log_plan_probe(
+    console: &[u32],
+    dst: u64,
+    kind: CellKind,
+    offset: u64,
+    buffer_kind: Option<riptide_shader::emit::BufferKind>,
+    plan: HostCellPlan,
+) {
+    if std::env::var_os("RIPTIDE_DESC_PLAN").is_none() {
+        return;
+    }
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) >= 96 {
+        return;
+    }
+    let words = |at: &[u32]| {
+        let mut out = [0u32; 4];
+        for (slot, word) in out.iter_mut().zip(at.iter()) {
+            *slot = *word;
+        }
+        out
+    };
+    eprintln!(
+        "DESC-PLAN offset={offset:#x} dst={dst:#x} kind={kind:?} declared={buffer_kind:?} plan={} console={:08x?}",
+        plan.label(),
+        words(console)
+    );
+}
+
 fn translate_mirrored_cell(
     console: &[u32],
     dst: u64,
@@ -11541,6 +11696,7 @@ fn translate_mirrored_cell(
     buffer_kind: Option<riptide_shader::emit::BufferKind>,
 ) -> bool {
     let plan = translate_console_cell(console, kind, buffer_kind);
+    log_plan_probe(console, dst, kind, offset, buffer_kind, plan);
     match plan {
         HostCellPlan::Copy(_) => {
             let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
@@ -11622,10 +11778,61 @@ fn translate_mirrored_cell(
         HostCellPlan::Null => {
             crate::hle::cpu_profile::note_desc_translate_miss();
             crate::hle::cpu_profile::note_desc_decode_reject();
+            NULL_PLAN_CELLS.fetch_add(1, Ordering::Relaxed);
             log_translate_miss(console, offset);
+            // Never leave the previous descriptor in a declared cell: it may be of
+            // another type (the GBV 939 class: an SRV left where the shader reads a
+            // CBV). A null of the *declared* kind is what the slot must hold.
+            null_plan_requested(dst, kind);
             false
         }
     }
+}
+
+/// A table cell that planned to nothing in a declared range: the count of them, and
+/// the first few by host address, so a descriptor-type mismatch has a number.
+static NULL_PLAN_CELLS: AtomicU64 = AtomicU64::new(0);
+
+/// Which null view a cell of `kind` must hold when nothing could be made of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NullView {
+    Cbv,
+    Srv,
+}
+
+fn null_view_kind(kind: CellKind) -> NullView {
+    match kind {
+        CellKind::Cbv => NullView::Cbv,
+        CellKind::Srv | CellKind::Other => NullView::Srv,
+    }
+}
+
+/// Replace whatever the cell held with a null view of `kind`. A cell the title
+/// rewrites to something undecodable must not keep a descriptor of another type:
+/// GPU-based validation names exactly that (id=939, SRV in the heap read as a CBV).
+fn null_plan_requested(dst: u64, kind: CellKind) {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+        eprintln!(
+            "DESC-NULL-PLAN dst={dst:#x} kind={kind:?} null={:?}",
+            null_view_kind(kind)
+        );
+    }
+    let device = desc_host_device();
+    if device == 0 {
+        return;
+    }
+    // The host cell write is a device call into the shared visible heap: same lock
+    // as every other cell write.
+    with_descriptor_write(|| {
+        if !desc_host_readable(dst as usize, 32) {
+            return;
+        }
+        match null_view_kind(kind) {
+            NullView::Cbv => write_null_cbv(device as *mut c_void, dst),
+            NullView::Srv => write_null_srv(device as *mut c_void, dst),
+        }
+    });
 }
 
 #[cfg(test)]
@@ -13503,7 +13710,7 @@ fn ia_bytes_summary(bytes: &[u8]) -> (usize, String) {
 
 /// The bytes an IA buffer actually holds, and which source supplied them. The
 /// title writes the host mapping at the bind VA; the model shadow behind the
-/// page table can be stale or zero (Run 540: host `20202cffÃ¢â‚¬Â¦`, shadow zero).
+/// page table can be stale or zero (Run 540: host `20202cffÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¦`, shadow zero).
 /// Prefer the host range when it is a readable committed span; fall back to the
 /// page-table read only when the VA is not directly readable. A zero-length or
 /// unreadable range returns `None` without a dereference.
@@ -26551,7 +26758,7 @@ fn resolve_tint_descriptor(this: *mut ListObject, native: &crate::hle::native_bi
 }
 
 /// `RIPTIDE_SCENE_RESOLVE=<vs dxil length>`: once per run, dump the first draw
-/// of that VS Ã¢â‚¬â€ its transform root CBV, the heap cell and CBV it indexes, the
+/// of that VS ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â its transform root CBV, the heap cell and CBV it indexes, the
 /// IA vertex/index data, and the PSO/blend state. Read-only, off by default.
 fn maybe_scene_probe(
     this: *mut ListObject,

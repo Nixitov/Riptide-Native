@@ -685,3 +685,30 @@ Index: [1] — inside WARP's 802,816 slots, so a binding/contents mismatch
 now reachable because draws happen. No frame report, so draws_frame was not
 printed; the process dies before the STREAM line. Descriptor pair not run.
 
+
+### id=939 (SRV in heap read as CBV at index 733046): three hypotheses falsified (2026-12-11)
+
+Bench: pack-warp-3, WARP, GBV on (`RIPTIDE_D3D12_DEBUG=1 RIPTIDE_D3D12_GBV=1`).
+The index maps exactly to heap byte offset 0x165EEC0 (733046 * 32), a four-cell
+table bound at `offset=0x165eec0` (`DESC-TABLE-MIRROR`). The cell is never
+translated: a `RIPTIDE_DESC_PLAN=1` probe (`DESC-PLAN`) logs cells at
+0x165ef00/0x165ef40 (kind=Cbv, declared=None, plan=null, console floats) but
+never cell 0. So the failing slot keeps a descriptor from an earlier bind.
+
+Candidate fixes tried and each measured against the GBV run; id=939 survived all
+three at frame 3, same index:
+1. a Null plan writes a null of the *declared* kind (`null_plan_requested`,
+   18 null descriptors written) - not the slot.
+2. `known_host_skip`: never skip on host-cell bytes when the pack declares a
+   kind - the range is skipped before any cell is considered.
+3. range cache keyed by the declared kinds (`kinds_hash`) - the failing bind's
+   range still reuses the remembered cell.
+
+What remains: the slot is written by a path that is not `translate_mirrored_cell`
+and not `write_tail_cell` (the probe covers both). Next instrument: log in
+`CopyDescriptors(Simple)` and in the direct cell writes (`note_console_descriptor`
+/ `copy_view_to_shadow`) for this offset, plus the bind's table offset and
+`buffer_kinds` at draw index 1. Do not try a fourth fix before that log.
+
+State: the three changes above are in the tree as candidate decisions with tests;
+none is accepted, and this note is the reason they are not relied on.
