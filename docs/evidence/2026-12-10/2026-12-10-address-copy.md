@@ -989,3 +989,28 @@ title's 241-cell x 128 RTV walk no longer faults. The run still ends early with 
 No STOP 600, no GBV, no pair this round. Next: cdb the shadow-control600 dump at the
 new exception (`r10=0x20` looks like a size/stride operand again) and name the module
 and RVA before changing anything else.
+
+### shadow-control600: title read at [rdi + 0x1410000], the placed heap address (2026-12-11)
+
+Dump `shadow-control600`: rip `riptide_image_...` +0x55ac280 (prepared title),
+`mov eax,dword ptr [rdi+r9]` with rdi=0x0ef29c9400, r9=**0x01410000** - the view
+heap's *placed* console address from the same run (`D3D12-DESC cpu_handle n=1 ...
+handle=0x1410000`) - so the faulting address 0x0ef3dd9400 = rdi + heap address, and
+r10=0x20 (32) is the size/stride beside it. The title is resolving its descriptor
+heap through a base pointer with the console address added; that sum is unmapped
+because the placement is reserved (10 MiB committed) and the rest is not backed at
+that VA.
+
+This is the consequence of the placement now being accepted (8a955074) where before
+the title got host memory and never did this arithmetic on WARP. On NVIDIA the same
+handle is host memory, so the class cannot appear there.
+
+Default-path changes made today, all to be re-checked on the real GPU:
+e5e0a733 (console descriptor size to the title), 3caf78b6 (per-type 32/16/128/128),
+8a955074 (placement sized by console stride), e903aa53 (console-stride shadow for
+unplaced heaps), 92f667b4 (increment from the heap's own device), f7c86c68
+(host_offset scaling). None has had a real-GPU run.
+
+Next: decide whether a placed descriptor heap must be *mapped* (all pages backed) or
+whether the title's base arithmetic means it should keep host memory; one measurement
+on the dump's rdi's origin decides it.
