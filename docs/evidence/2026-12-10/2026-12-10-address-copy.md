@@ -1058,3 +1058,24 @@ No writer with a host-sized length into a title-visible range remains in the aud
 The fault is a title read/insert, so the guard-page experiment (PAGE_NOACCESS after the
 placement, diagnostic switch, log the writer and continue) is still the way to settle
 whether the 0xffffffff00000000 node comes from an earlier overrun; it was not run.
+
+### Guard not hit: the fault is the title's region table, not an overrun (2026-12-11)
+
+Run `guard-control600` at aaae9b4b with `RIPTIDE_GUARD_PLACEMENT=1`:
+`DESC-GUARD armed address=0x26760000 placement=0x24160000 size=39845888 ok=true`, and
+the fault is not there: `INSERT-FAULT node=0xffffffff00000000 ... foreign=true
+target=0x20 region=0x24160000`, `EXCEPTION fault r10=0x20 ... info1=0x1101735400`.
+No writer of ours touches the page after the placement, so the host-sized-overrun
+hypothesis is dropped (and `copy_view_to_shadow` was the host-sized writer, now console
+sized).
+
+The title inserts an entry keyed by the *placement base* (0x24160000) into its own
+memory-region table and walks a node of 0xffffffff00000000. That table is the title's
+bookkeeping of regions; the entry was never initialised on this path. Since 8a955074
+the heap is placed at its own address, so the title takes the "region already mine"
+path where before (host CPU base) it did not.
+
+Next: find the insert hook (the string is only a doc comment at d3d12_xs.rs:45945; the
+code is in the kernel/resource_watch hooks) and the title call that registers the
+region (an XMemAlloc / AllocatePhysical or a region-register API we answer without
+creating the title-side entry). One fix there, red test, then control 600 -> GBV -> pair.
