@@ -30434,6 +30434,7 @@ extern "system" fn list_draw(
         return S_OK as u32 as u64;
     }
     log_draw_id(native, "draw", vertices);
+    dump_draw_shaders(native);
     if skip_draw_now() {
         return S_OK as u32 as u64;
     }
@@ -30822,6 +30823,7 @@ extern "system" fn list_draw_indexed(
         return S_OK as u32 as u64;
     }
     log_draw_id(native, "indexed", indices);
+    dump_draw_shaders(native);
     if skip_draw_now() {
         return S_OK as u32 as u64;
     }
@@ -30875,6 +30877,40 @@ extern "system" fn list_draw_indexed(
         );
     }
     S_OK as u32 as u64
+}
+
+/// `RIPTIDE_SHADER_DUMP=<dir>`: write each distinct stage DXIL a draw binds,
+/// named by stage and length, for offline validation (the WARP JIT bisect).
+fn dump_draw_shaders(native: &crate::hle::native_bind::ListNative) {
+    let Some(dir) = std::env::var_os("RIPTIDE_SHADER_DUMP") else {
+        return;
+    };
+    static SEEN: OnceLock<Mutex<HashSet<(usize, usize)>>> = OnceLock::new();
+    let pipeline = &native.binding.pipeline;
+    let write = |stage: &str, dxil: &[u8]| {
+        let key = (stage.len(), dxil.len());
+        let mut seen = SEEN
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !seen.insert(key) {
+            return;
+        }
+        let path = std::path::Path::new(&dir).join(format!("{stage}-{}.dxil", dxil.len()));
+        let _ = std::fs::write(&path, dxil);
+        eprintln!(
+            "SHADER-DUMP {stage} len={} path={}",
+            dxil.len(),
+            path.display()
+        );
+    };
+    if let Some(vs) = pipeline.vs.as_ref() {
+        write("vs", &vs.dxil);
+    }
+    if let Some(ms) = pipeline.ms.as_ref() {
+        write("ms", &ms.dxil);
+    }
+    write("ps", &pipeline.host.dxil);
 }
 
 /// DIAGNOSTIC: `RIPTIDE_DRAW_LOG_FROM=<frame>` names every draw from that frame
