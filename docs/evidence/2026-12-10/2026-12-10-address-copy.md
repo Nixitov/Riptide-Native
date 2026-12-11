@@ -877,3 +877,18 @@ Next (one measurement, no fix): log the title's CreateDescriptorHeap argument (i
 requested increment) next to our `stride`. If the title asks 32, `stride` must be
 32 and the mirror's stepping is the bug; if it asks 64, the shader's unit is the
 thing to change and the loader cannot fix it alone.
+
+### The title is told the console size; id=939 is gone, a title breakpoint stops frame 8 (2026-12-11)
+
+`get_descriptor_handle_increment_size` forwarded the host's value, so on WARP the
+title stepped its console heap by 64 and HeapRecord.stride became 64 while the
+shaders and GPU-based validation index in 32s. `reported_increment` now returns 32
+for every kind; the host heap keeps its own increment for sizing and null fill, and
+HeapRecord.stride is DESCRIPTOR_CONSOLE_STRIDE (32) so host_offset scales a console
+index into host bytes. Run `console-size-gbv150` at e5e0a733: **no id=939** (and no
+GBV id at all beyond the known 646/1016), but the title hits a BREAKPOINT (int3) at
+frame 8 and writes its own dump; it is not a device removal and the run does not
+reach STOP 150.
+
+Next: resolve the frame-8 breakpoint from the dump/backtrace (title address
+0x580437e is in the stack), one fix, then the GBV/control/pair sequence.
