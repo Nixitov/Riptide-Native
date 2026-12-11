@@ -11793,7 +11793,27 @@ fn translate_console_cell(
     kind_hint: CellKind,
     buffer_kind: Option<riptide_shader::emit::BufferKind>,
 ) -> HostCellPlan {
-    translate_console_cell_inner(console, kind_hint, buffer_kind, true)
+    null_if_gpu_va_zero(translate_console_cell_inner(
+        console,
+        kind_hint,
+        buffer_kind,
+        true,
+    ))
+}
+
+/// A descriptor naming GPU VA 0 with a non-zero size is not a view: a shader
+/// that reads it dereferences 0 (dred-frame4: a WARP JIT worker's null read).
+/// The cell must become a genuine null descriptor of its kind instead.
+fn null_if_gpu_va_zero(plan: HostCellPlan) -> HostCellPlan {
+    let zero = match plan {
+        HostCellPlan::Buffer(buffer, _) => buffer.base == 0,
+        HostCellPlan::Rebuild(view, _) => view.base == 0,
+        HostCellPlan::Constant { address, .. } => address == 0,
+        HostCellPlan::Image(image, _) => image.base == 0,
+        HostCellPlan::Copy(_) | HostCellPlan::HostBytes(_) | HostCellPlan::SrvRecord(_) => false,
+        HostCellPlan::Null => false,
+    };
+    if zero { HostCellPlan::Null } else { plan }
 }
 
 /// `note` is false for the composite probe: its report must not inflate the
@@ -12792,6 +12812,91 @@ mod desc_translate_tests {
             super::cbv_upload_location(0x56d00000000, 0, 0x20000, 0x10000),
             None
         );
+    }
+
+    #[test]
+    fn a_descriptor_naming_gpu_va_zero_is_a_null_not_a_view() {
+        // dred-frame4: the frame-4 WARP JIT AV reads address 0. The tail cell
+        // holds a recorded view whose base is 0 (host words [0,0,0,0x10]); a
+        // CBV/SRV over GPU VA 0 with a non-zero size is an invalid view, and
+        // the shader dereferences 0. It must become a null descriptor.
+        let view = super::BufferView {
+            base: 0,
+            count: 0x10,
+            element: 4,
+            stride: 0,
+            format: 41,
+            raw: false,
+        };
+        assert!(matches!(
+            super::null_if_gpu_va_zero(super::HostCellPlan::Rebuild(
+                view,
+                riptide_shader::emit::BufferKind::Cbv
+            )),
+            super::HostCellPlan::Null
+        ));
+        let buffer = crate::hle::rdna_desc::BufferDesc {
+            base: 0,
+            stride: 0,
+            num_records: 0x10,
+            format: 39,
+        };
+        assert!(matches!(
+            super::null_if_gpu_va_zero(super::HostCellPlan::Buffer(buffer, None)),
+            super::HostCellPlan::Null
+        ));
+        // A real base is unchanged.
+        let real = super::BufferView {
+            base: 0x56d00000000,
+            ..view
+        };
+        assert!(matches!(
+            super::null_if_gpu_va_zero(super::HostCellPlan::Rebuild(
+                real,
+                riptide_shader::emit::BufferKind::Cbv
+            )),
+            super::HostCellPlan::Rebuild(..)
+        ));
+    }
+
+    #[test]
+    fn a_host_cell_recording_a_zero_base_view_rebuilds_to_null() {
+        let _guard = setup();
+        let words = [
+            0x1234_5678u32,
+            2,
+            0x10,
+            0x0000_0001,
+            0x1234_5678,
+            2,
+            0x1f,
+            0,
+        ];
+        let view = super::BufferView {
+            base: 0,
+            count: 0x10,
+            element: 4,
+            stride: 0,
+            format: 41,
+            raw: false,
+        };
+        super::note_host_cell(
+            words,
+            super::SrvRecord {
+                host: 0,
+                title: 0,
+                desc: ResourceDesc::default(),
+                view: Some(view),
+            },
+        );
+        assert!(matches!(
+            super::translate_console_cell(
+                &words,
+                CellKind::Cbv,
+                Some(riptide_shader::emit::BufferKind::Cbv)
+            ),
+            super::HostCellPlan::Null
+        ));
     }
 
     #[test]
