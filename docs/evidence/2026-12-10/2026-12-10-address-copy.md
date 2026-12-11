@@ -1150,3 +1150,24 @@ handle as the placement and a host VA as the GPU handle, yet only WARP faults, s
 handle values alone do not explain the difference - the path that reaches this RVA
 (rather than rdi or the pair) differs. No fix follows from the measurement; a real-GPU
 inline probe at this RVA (user present) is needed to see rdi's origin there.
+
+### The faulting RVA is the CRT heap allocator: title heap metadata is corrupted (2026-12-11)
+
+Capstone over the prepared image (RVA 0x55ac240, `.text` at 0x1000):
+`push rsi/rdi/rbx; mov rax,[rip+..]; mov r9,[rip+..]; mov r10,[rax+0x30];
+mov edx,[rip+..]; mov edi,edx; cmp rdi,-1; imul rdi,r10; mov rbx,rdx; and rbx,rsi;
+mov eax,[rdi+r9]; or rbx,rax; lock cmpxchg [rip+..],rbx; ...` - a lock-free
+free-list pop with a 64-bit tagged pointer: r9 is the heap base, r10 the element
+stride, rdi the index times stride, and `mov eax,[rdi+r9]` reads the next-pointer /
+tag word of a freed block. rsi = 0xffffffff00000000 is the tag mask.
+
+So the title is inside its C runtime heap allocator, reading metadata at
+base + index*stride; the index/tag is garbage, i.e. the title's own heap metadata has
+been overwritten. That is consistent with the INSERT-FAULT signature
+(0xffffffff00000000) and explains why the placement guard was untouched: the
+corruption is in a CRT allocation, not past the descriptor heap.
+
+Next: find host-side writes into title-allocated buffers by length (our HLE copying
+host-sized data into title memory, or a title API whose out-size we mis-state), rather
+than any further descriptor-address theory. No fix yet; this is the first evidence that
+identifies the faulting subsystem (title CRT heap, not GPU memory).
