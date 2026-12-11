@@ -17055,7 +17055,7 @@ fn create_view_impl(
                     raw: view.raw,
                 },
             );
-        } else if title != 0 && host_count >= 9 {
+        } else if title != 0 && host_count >= 6 {
             // A texture view (slice 3b): the host D3D12 description carries no
             // resource, so it is recreated against whatever resource lives at
             // the console VA when a list binds it.
