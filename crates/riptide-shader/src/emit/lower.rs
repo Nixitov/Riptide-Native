@@ -12736,7 +12736,9 @@ impl<'a> Lower<'a> {
             // float format (the console converts by the view's format).
             // One channel goes into a view the program also counts in.
             let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
+            // A store of no channel writes nothing, but the console still
+            // names the instruction: not lowered here.
+            if *dmask == 0 {
                 return Err("an image store of some channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
@@ -12775,16 +12777,28 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            // The console writes the channels `dmask` names and leaves the
+            // others as the texel has them; a host store writes all four, so
+            // where the mask names one, the texel is read back through the
+            // same view (`TYPED_UAV_LOADS`, our declarations' four channels)
+            // and its channel is stored there.
+            let readback = *dmask != 0xF;
             let mut vals = Vec::new();
             for k in 0..4u8 {
-                // d16: two f16 channels per VGPR, low half first.
-                let r = if *d16 { k / 2 } else { k };
-                let v = inst
-                    .read(Reg::V(reg + u16::from(r)))
-                    .ok_or("image store data")?;
+                if readback && *dmask >> k & 1 == 0 {
+                    // The texel's own channel, read below.
+                    vals.push(iu);
+                    continue;
+                }
+                // d16: two f16 channels per VGPR, low half first. The data
+                // registers hold the channels the mask names, in mask order:
+                // the channel's place among them, not its number.
+                let rank = (*dmask & ((1u8 << k) - 1)).count_ones() as u16;
+                let r = if *d16 { rank / 2 } else { rank };
+                let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
+                    if rank % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
@@ -12797,6 +12811,26 @@ impl<'a> Lower<'a> {
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
+            if readback {
+                self.s.flags |= flags::TYPED_UAV_LOADS;
+                let mip = iu;
+                let mut read = vec![h, mip];
+                read.extend(&cs);
+                read.extend([iu, iu, iu]);
+                let r = self.s.op(
+                    self.cur,
+                    "textureLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    66,
+                    &read,
+                );
+                for (k, slot) in vals.iter_mut().enumerate() {
+                    if *dmask >> k & 1 == 0 {
+                        *slot = self.s.m.extract(self.cur, r, k as u32);
+                    }
+                }
+            }
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
@@ -15268,6 +15302,74 @@ mod tests {
             S_ENDPGM,
         ];
         lower_ps(&words, false).unwrap_or_else(|e| panic!("s_wqm_b64 exec, exec: {e}"));
+    }
+
+    /// A 2D UAV texture's descriptor loaded from the table at s[4:5] into
+    /// s[8:15], then one `image_store` of the channels `dmask` names at the
+    /// texel v1,v2 with v0 as its data (a one-thread group).
+    fn image_store_words(dmask: u8) -> [u32; 7] {
+        [
+            0xBE85_0380,                                  // s_mov_b32 s5, 0
+            0xF40C_0202,                                  // s_load_dwordx8 s[8:15], s[4:5], null
+            0xFA00_0000,                                  //
+            0xBF8C_C07F,                                  // s_waitcnt lgkmcnt(0)
+            0xF020_0000 | u32::from(dmask) << 8 | 1 << 3, // image_store, dmask, dim:2D
+            0x0002_0101,                                  // vdata v0, vaddr v1, rsrc s[8:15]
+            S_ENDPGM,
+        ]
+    }
+
+    /// The `dx.op` calls of a lowered container whose name starts with `prefix`.
+    fn op_calls(container: &[u8], prefix: &str) -> usize {
+        let c = crate::dxbc::Container::parse(container).expect("container");
+        let part = c.part(crate::dxbc::FourCC::DXIL).expect("DXIL");
+        // The DXIL part's 24-byte header comes before the bitcode.
+        let m = riptide_dxil::Module::parse(&part.data[24..]).expect("bitcode");
+        let mut n = 0;
+        for function in &m.functions {
+            let Some(body) = &function.body else {
+                continue;
+            };
+            for inst in &body.insts {
+                let riptide_dxil::Op::Call { callee, .. } = &inst.op else {
+                    continue;
+                };
+                if let riptide_dxil::module::ValueKind::Function(i) =
+                    m.values[callee.id as usize].kind
+                    && m.functions[i as usize].name.starts_with(prefix)
+                {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn an_image_store_of_some_channels_keeps_the_channels_it_leaves() {
+        // The console writes only the channels `dmask` names and leaves the
+        // others as the texel has them; a host `textureStore` writes all
+        // four, so the lowering reads the texel back through the same view
+        // and stores its channels where the mask names none.
+        let masked = lower_group(&image_store_words(1), [1, 1, 1], false)
+            .expect("a store of one channel lowers");
+        assert_eq!(op_calls(&masked.dxil, "dx.op.textureLoad"), 1, "read back");
+        assert_eq!(op_calls(&masked.dxil, "dx.op.textureStore"), 1, "the store");
+        // A store of every channel is not changed: no read, one store.
+        let full = lower_group(&image_store_words(0xF), [1, 1, 1], false)
+            .expect("a store of every channel lowers");
+        assert_eq!(op_calls(&full.dxil, "dx.op.textureLoad"), 0, "no read back");
+        assert_eq!(op_calls(&full.dxil, "dx.op.textureStore"), 1, "the store");
+    }
+
+    #[test]
+    fn a_store_of_one_late_channel_takes_the_first_data_register() {
+        // dmask 8 (alpha alone): the data registers hold the named channels
+        // in mask order, so v0 is alpha though its channel is the fourth.
+        let alpha = lower_group(&image_store_words(0x8), [1, 1, 1], false)
+            .expect("a store of the last channel lowers");
+        assert_eq!(op_calls(&alpha.dxil, "dx.op.textureLoad"), 1, "read back");
+        assert_eq!(op_calls(&alpha.dxil, "dx.op.textureStore"), 1, "the store");
     }
 
     #[test]

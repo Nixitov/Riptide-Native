@@ -1,0 +1,89 @@
+# A store of some image channels reads the texel back
+
+## Where the failing containers are
+
+One pass over `pack-new-16-merge.log` (the NVIDIA merge, `VICTORY_VIEW_HEAP_LIMIT=999999`)
+gives the reasons below, by distinct container (each failing container is logged twice,
+once per code line, so the message count is twice the container count):
+
+| Distinct containers | Reason |
+|---:|---|
+| 1012 | a descriptor changed after loading |
+| 249 | an image store of some channels |
+| 241 | a descriptor outside the heaps |
+| 135 | a structured buffer of unknown stride |
+| 61 | a lane mask exchanged where not every lane runs |
+| 58 | a typed buffer store of some channels or at an offset |
+| 57 | a lane mask whose lanes depend on its own value |
+| 49 | the thread-group info SGPR |
+| 48 | a descriptor's address or format read as data |
+| 35 | a first-lane read where not every lane runs |
+| 25 | a lane mask holding lanes elsewhere read as data |
+| 20 | an LDS address |
+
+Command (one process, no per-file spawns): `tools/analyze-merge.ps1`-style flatten
+of the log, `NATIVE-PACK manifest translate (\S+\.bin) line \d+: GFX10 code at .*: (reason)`.
+The counts reproduce exactly with `survey` below (2102 of 10704 containers of
+`capture-parity-1300-shaders` fail, per reason as in the table).
+
+## LARP
+
+LARP refuses "a descriptor changed after loading" (`crates/larp-shader/src/resource.rs`),
+"an image store of some channels", "a typed buffer store of some channels or at an
+offset", "a structured buffer of unknown stride" (all indexed structured operations) and
+"a descriptor outside the heaps" (its `heap_index`/`fetched_index` take only
+`Table`/`ResourceHeap`/`SamplerHeap`). Its wave32-another-wave lowering differs enough
+that the lane-mask reasons are not comparable line for line.
+
+## Change
+
+`lower::image` refused `image_store` with a `dmask` other than `0xF` (unless the view is
+the program's counter). The console writes the channels the mask names and leaves the
+others as the texel has them; DXIL's `textureStore` writes all four. The lowering now:
+
+- reads the named channels from the data registers in mask order (the channel's place
+  among the named ones, not its number: `dmask 0x8` has its value in the first data
+  register), widening d16 halves as before;
+- where the mask names a channel, reads the texel with `textureLoad` through the same
+  view (`flags::TYPED_UAV_LOADS`, our declarations' four channels) inside the same
+  guard, and stores all four;
+- keeps `dmask == 0` refused, and the counter view's one-channel store unchanged.
+
+## Red-green
+
+`an_image_store_of_some_channels_keeps_the_channels_it_leaves` (dmask 1) and
+`a_store_of_one_late_channel_takes_the_first_data_register` (dmask 8) in
+`crates/riptide-shader/src/emit/lower.rs`. Before the change the first failed with
+`Unsupported { offset: 16, what: "an image store of some channels" }`. With the store
+implemented but the data register indexed by channel number, the second failed with
+"image store data"; indexing by place among the named channels passed it.
+
+## Counts
+
+```text
+survey reasons-nv16/02-249-... --list            before   translated=0   failed=249
+survey reasons-nv16/02-249-... --list            after    translated=200 failed=49
+survey capture-parity-1300-shaders               before   translated=8602 failed=2102
+survey capture-parity-1300-shaders               after    translated=8808 failed=1896
+```
+
+The 49 still failing were blocked behind the image store and now name their own next
+reason (11 "a whole-wave section step", 8 `v_ldexp_f32`, 6 "a descriptor's address or
+format read as data", ...).
+
+## Gates
+
+`cargo fmt`, `cargo clippy -p riptide-shader --all-targets -- -D warnings`,
+`cargo test -p riptide-shader` (232 passed, 11 ignored).
+
+## Pack rebuild
+
+The translator's source hash changes, so `pack-new-17` (and the WARP pack) must be
+rebuilt with `native_pack --merge-manifest` before anything measures this; no pack was
+rebuilt here.
+
+## Tools added
+
+`riptide-shader-survey` (directory or list of containers in, reason table out,
+`--detail` per container) and `riptide-shader-why` (one container: the error, the
+program, and the IR and console instruction at the failing offset).
