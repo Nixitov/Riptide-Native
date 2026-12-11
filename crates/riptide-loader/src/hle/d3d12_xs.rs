@@ -7971,6 +7971,12 @@ fn mirror_bound_table(
         return;
     };
     let offset = *offset;
+    if std::env::var_os("RIPTIDE_BIND_OFFSETS").is_some() {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+            eprintln!("BIND-MIRROR {label} slot={slot} offset={offset:#x}");
+        }
+    }
     // SAFETY: the caller checked the list is non-null and live.
     let record = unsafe { (*this).heap_record };
     // SAFETY: the list's device outlives it.
@@ -9809,6 +9815,19 @@ fn recorded_cell_kind(words: [u32; 8]) -> Option<CellKind> {
         Some(1) => Some(CellKind::Srv),
         Some(2) => Some(CellKind::Other),
         _ => None,
+    }
+}
+
+/// The kind of view a plan creates, when the plan itself proves the cell's type.
+/// Copies (`Copy`, `HostBytes`) carry the source's type and prove nothing; a view
+/// built from a description is created as the bound `kind`.
+fn plan_creates_kind(plan: HostCellPlan, kind: CellKind) -> Option<CellKind> {
+    match plan {
+        HostCellPlan::Image(..) | HostCellPlan::SrvRecord(_) => Some(CellKind::Srv),
+        HostCellPlan::Buffer(..) | HostCellPlan::Rebuild(..) | HostCellPlan::Constant { .. } => {
+            Some(kind)
+        }
+        HostCellPlan::Copy(_) | HostCellPlan::HostBytes(_) | HostCellPlan::Null => None,
     }
 }
 
@@ -11757,7 +11776,12 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
     if wrote && desc_host_readable(dst as usize, 32) {
         // SAFETY: the destination cell was checked readable for 32 bytes.
         let words = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
-        note_cell_kind(words, kind);
+        // Only a plan that *creates* a view of `kind` proves the cell's type. A
+        // verbatim copy (a record's bytes, copied host bytes) carries whatever type
+        // the source had, so the cell's kind stays unknown and is re-evaluated.
+        if let Some(created) = plan_creates_kind(plan, kind) {
+            note_cell_kind(words, created);
+        }
     }
     if !wrote {
         match plan {

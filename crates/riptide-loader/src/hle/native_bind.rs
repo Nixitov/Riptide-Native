@@ -596,6 +596,14 @@ impl BindingState {
                 "title table at root {slot} handle {handle:#x} is before the heap start {start:#x}"
             )
         })?;
+        if std::env::var_os("RIPTIDE_BIND_OFFSETS").is_some() {
+            static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                eprintln!(
+                    "BIND-TABLE slot={slot} handle={handle:#x} heap_start={start:#x} offset={offset:#x}"
+                );
+            }
+        }
         *self.slot(slot) = Some(TitleRoot::Table { offset });
         Ok(())
     }

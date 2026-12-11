@@ -787,3 +787,25 @@ is 0x40 high relative to the table base.
 Next measurement (no fix yet): print `b0` (the title handle, heap start and the stored
 offset) and the mirror's first cell for the same bind, at draw 1. That decides which
 side is off by one cell; a one-line probe on the bind path answers it.
+
+### The b0 offset and the mirror agree; id=939 survives the kind-note fix (2026-12-11)
+
+Same-run probe `RIPTIDE_BIND_OFFSETS=1` (`offsets-gbv`): `BIND-TABLE slot=0
+handle=0x20dcf24eec0 heap_start=0x20dcdbf0000 offset=0x165eec0` and
+`BIND-MIRROR ... offset=0x165eec0` - the byte offset handed to the shader (b0) and
+the mirror's range start are the same value, and 0x165eec0 / 32 = 733046 is GBV's
+index exactly. The earlier 0x40 gap was a comparison across two runs, not a real
+offset; the descriptor increment question is therefore not implicated by that gap
+(the increment was not yet logged).
+
+One real defect found on the way: `apply_console_plan` recorded the *bound* kind for
+every successful write, including verbatim copies, so a copied SRV could be recorded
+as a CBV and then approved by `known_host_skip` forever. It now records a kind only
+when the plan *creates* a view of that kind (`plan_creates_kind`); copies and
+HostBytes leave the cell's kind unknown so the next bind re-evaluates.
+
+Run `kindnote-gbv` (GBV, STOP 30) with that fix: id=939 still at frame 3, same
+index, device removed at fence watch. This is the fifth candidate that leaves the id
+unchanged. Next measurement, in one run: whether `translate_mirrored_cell` is called
+for cell 0 at all (log inside the loop before the `known_host` branch, with the
+branch's inputs), plus GetDescriptorHandleIncrementSize once at device creation.
