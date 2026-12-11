@@ -72,7 +72,82 @@ const CONSTANT_LARGE: u32 = 1 << 14;
 /// The size field has 15 bits.
 const CONSTANT_SIZE_LIMIT: u32 = 1 << 15;
 
-/// What a record's payload words name.
+/// The description a view-record entry holds. Slice 3a: buffer views created
+/// through `CreateShaderResourceView` (the console VA plus the V# shape).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ViewDesc {
+    Buffer {
+        /// The console VA the view names (the resource's title address plus the
+        /// first element's byte offset).
+        base: u64,
+        count: u32,
+        element: u32,
+        stride: u32,
+        format: u32,
+        raw: bool,
+    },
+}
+
+/// The view-record table: the description the title gave, plus the generation
+/// that names this creation of it. Re-creating the same description bumps its
+/// generation, so records of the old view resolve to null (a released view),
+/// never to the new one.
+#[derive(Default)]
+pub(crate) struct ViewTable {
+    entries: Vec<(ViewDesc, u32)>,
+    by_desc: std::collections::HashMap<ViewDesc, u32>,
+}
+
+impl ViewTable {
+    /// Record one view creation: its entry index and current generation. A
+    /// description seen before keeps its index and takes the next generation
+    /// (1 at the wrap, as LARP does).
+    pub(crate) fn entry(&mut self, desc: ViewDesc) -> Option<(u32, u32)> {
+        if let Some(&index) = self.by_desc.get(&desc) {
+            let slot = &mut self.entries[index as usize];
+            slot.1 = if slot.1 >= GENERATIONS { 1 } else { slot.1 + 1 };
+            return Some((index, slot.1));
+        }
+        let index = u32::try_from(self.entries.len()).ok()?;
+        self.entries.push((desc, 1));
+        self.by_desc.insert(desc, index);
+        Some((index, 1))
+    }
+
+    /// The description a record names, only when its generation is current. A
+    /// stale record is a released view; a forged index never resolves.
+    pub(crate) fn lookup(&self, record: Record) -> Option<ViewDesc> {
+        if record.kind != RecordKind::Entry {
+            return None;
+        }
+        let (desc, generation) = self.entries.get(record.index as usize)?;
+        (*generation == record.generation).then_some(*desc)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// View-table entry writes (a record put into a title cell).
+pub(crate) static ENTRY_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Entry records resolved against the table (a lookup miss is stale).
+pub(crate) static ENTRY_RESOLVES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Entry records whose generation no longer matches (a released view).
+pub(crate) static ENTRY_STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn entry_counters() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        ENTRY_WRITES.load(Ordering::Relaxed),
+        ENTRY_RESOLVES.load(Ordering::Relaxed),
+        ENTRY_STALE.load(Ordering::Relaxed),
+    )
+}
+
+/// The record a view creation writes: entry `index` at `generation`.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecordKind {
     /// `index`/`generation` name an entry of the view-record table.
@@ -488,9 +563,52 @@ pub(crate) fn counters() -> Counters {
 mod tests {
     use super::{
         CellForm, CellKey, CellRewrite, GENERATIONS, Placements, Record, RecordKind, SAMPLER_WORDS,
-        TAG, VIEW_WORDS, cell_address, classify, rewrite,
+        TAG, VIEW_WORDS, ViewDesc, ViewTable, cell_address, classify, rewrite,
     };
     use crate::hle::rdna_desc::{decode_buffer, decode_image, decode_xbox_image};
+
+    fn buffer_desc(base: u64) -> ViewDesc {
+        ViewDesc::Buffer {
+            base,
+            count: 4,
+            element: 4,
+            stride: 0,
+            format: 41,
+            raw: false,
+        }
+    }
+
+    #[test]
+    fn a_re_created_view_bumps_its_generation_and_stales_old_records() {
+        let mut table = ViewTable::default();
+        let desc = buffer_desc(0x1000);
+        let (index, generation) = table.entry(desc).expect("first entry");
+        let old = Record::entry(index, generation).expect("a record");
+        assert_eq!(table.lookup(old), Some(desc));
+        let (again, next) = table.entry(desc).expect("re-created entry");
+        assert_eq!(again, index);
+        assert!(next > generation);
+        assert_eq!(table.lookup(old), None, "the old view is released");
+        let new = Record::entry(again, next).expect("the new record");
+        assert_eq!(table.lookup(new), Some(desc));
+    }
+
+    #[test]
+    fn distinct_view_descriptions_get_distinct_entries() {
+        let mut table = ViewTable::default();
+        let (ia, _) = table.entry(buffer_desc(0x1000)).expect("a");
+        let (ib, _) = table.entry(buffer_desc(0x2000)).expect("b");
+        assert_ne!(ia, ib);
+        assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn a_record_of_another_kind_never_resolves_through_the_table() {
+        let mut table = ViewTable::default();
+        table.entry(buffer_desc(0x1000)).expect("entry");
+        let constant = Record::constant(0x1000, 256).expect("constant");
+        assert_eq!(table.lookup(constant), None);
+    }
 
     fn entry(index: u32, generation: u32) -> Record {
         Record::entry(index, generation).expect("a valid entry record")

@@ -1435,6 +1435,13 @@ fn report_at(frame: u64, due: bool) {
         eprintln!(
             "DESC-RECORD writes={writes} inline={inline} no_shadow={no_shadow} refused={refused} refuse_encode={refused_encode} refuse_stride={refused_stride} refuse_unreadable={refused_unreadable} resolves={resolves} cache_hits={cache_hits} rebuilds={rebuilds} stale={stale} window={windows} ns={ns}"
         );
+        if let Some((writes, resolves, stale, entries)) =
+            crate::hle::d3d12_xs::desc_entry_counters()
+        {
+            eprintln!(
+                "DESC-RECORD-ENTRY writes={writes} resolves={resolves} stale={stale} entries={entries}"
+            );
+        }
     }
     let (eligible, count) = crate::hle::d3d12_xs::gpu_only_counters();
     let (

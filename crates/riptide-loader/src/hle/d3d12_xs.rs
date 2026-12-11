@@ -6599,9 +6599,68 @@ fn record_host(address: u64) -> Option<usize> {
     Some(host)
 }
 
+/// The view-record table behind `RIPTIDE_DESC_RECORDS`: API-created views keep
+/// their description here; the cell holds only the entry record.
+static VIEW_RECORDS: OnceLock<Mutex<descriptor_record::ViewTable>> = OnceLock::new();
+
+fn view_records() -> &'static Mutex<descriptor_record::ViewTable> {
+    VIEW_RECORDS.get_or_init(|| Mutex::new(descriptor_record::ViewTable::default()))
+}
+
+/// The host view an entry record names: the description comes from the table and
+/// the resource from the console VA *now*, so a re-placement is found without
+/// touching the cell.
+fn entry_plan(
+    record: &descriptor_record::Record,
+    buffer_kind: Option<riptide_shader::emit::BufferKind>,
+) -> HostCellPlan {
+    let view = view_records()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .lookup(*record);
+    let Some(descriptor_record::ViewDesc::Buffer {
+        base,
+        count,
+        stride,
+        format,
+        raw,
+        ..
+    }) = view
+    else {
+        descriptor_record::ENTRY_STALE.fetch_add(1, Ordering::Relaxed);
+        descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
+        return HostCellPlan::Null;
+    };
+    let Some((pointer, offset, _gpu, _size)) = resource_for_console_gpu(base) else {
+        descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
+        return HostCellPlan::Null;
+    };
+    // SAFETY: the registry holds live resource wrappers.
+    let host_gpu = unsafe { (*pointer).gpu_address };
+    if host_gpu == 0 {
+        descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
+        return HostCellPlan::Null;
+    }
+    descriptor_record::ENTRY_RESOLVES.fetch_add(1, Ordering::Relaxed);
+    let declared = buffer_kind.or(if raw {
+        Some(riptide_shader::emit::BufferKind::Raw)
+    } else {
+        None
+    });
+    HostCellPlan::Buffer(
+        crate::hle::rdna_desc::BufferDesc {
+            base: host_gpu.saturating_add(offset),
+            stride,
+            num_records: count,
+            format,
+        },
+        declared,
+    )
+}
+
 /// The host view a record names: a constant buffer view is named whole, so its
-/// address and size are the whole plan. Table entries and placed views have no
-/// writer yet (slice 3).
+/// address and size are the whole plan; an entry record resolves through the
+/// view-record table (slice 3a: API-created buffer views).
 fn record_plan(
     record: &descriptor_record::Record,
     _kind: CellKind,
@@ -6619,6 +6678,7 @@ fn record_plan(
                 buffer_kind,
             }
         }
+        (descriptor_record::RecordKind::Entry, _, _) => entry_plan(record, buffer_kind),
         _ => {
             descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
             HostCellPlan::Null
@@ -11196,6 +11256,66 @@ fn write_constant_record(record: HeapRecord, handle: u64, address: u64, size: u3
     } else {
         RecordWrite::Written
     }
+}
+
+/// Replace the title's 32-byte host descriptor with our entry record of this
+/// API-created view. The table keeps the description; the cell keeps only the
+/// entry, so a re-place resolves at bind.
+fn write_view_record(
+    record: HeapRecord,
+    handle: u64,
+    view: descriptor_record::ViewDesc,
+) -> RecordWrite {
+    let entry = view_records()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(view);
+    let Some((index, generation)) = entry else {
+        descriptor_record::REFUSED_ENCODE.fetch_add(1, Ordering::Relaxed);
+        return RecordWrite::Refused;
+    };
+    let Some(encoded) = descriptor_record::Record::entry(index, generation) else {
+        descriptor_record::REFUSED_ENCODE.fetch_add(1, Ordering::Relaxed);
+        return RecordWrite::Refused;
+    };
+    let in_place = record.start == record.host_start;
+    if in_place && record.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0 {
+        descriptor_record::NO_SHADOW.fetch_add(1, Ordering::Relaxed);
+        return RecordWrite::NoShadow;
+    }
+    if record.stride < 32 {
+        descriptor_record::REFUSED_STRIDE.fetch_add(1, Ordering::Relaxed);
+        return RecordWrite::Refused;
+    }
+    if !desc_readable(handle as usize, 32) {
+        descriptor_record::REFUSED_UNREADABLE.fetch_add(1, Ordering::Relaxed);
+        return RecordWrite::Refused;
+    }
+    // SAFETY: the title cell is the handle the title passed, committed for its
+    // stride; a record is one whole cell.
+    unsafe { std::ptr::write_unaligned(handle as *mut [u32; 8], encoded.encode()) };
+    descriptor_record::ENTRY_WRITES.fetch_add(1, Ordering::Relaxed);
+    if in_place {
+        descriptor_record::INLINE.fetch_add(1, Ordering::Relaxed);
+        RecordWrite::Inline
+    } else {
+        descriptor_record::WRITES.fetch_add(1, Ordering::Relaxed);
+        RecordWrite::Written
+    }
+}
+
+/// `DESC-RECORD-ENTRY` counters: entry writes, resolutions, stale records and
+/// the live table size. `None` when the switch is off.
+pub(crate) fn desc_entry_counters() -> Option<(u64, u64, u64, u64)> {
+    if !desc_records_enabled() {
+        return None;
+    }
+    let (writes, resolves, stale) = descriptor_record::entry_counters();
+    let entries = view_records()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .len() as u64;
+    Some((writes, resolves, stale, entries))
 }
 
 /// One line for the first refusal: the fields that decide it.
@@ -16827,6 +16947,30 @@ fn create_view_impl(
         );
     }
     // An SRV/UAV in a cell replaces whatever CBV named it before.
+    if desc_records_enabled() && label == "Device.CreateShaderResourceView" && !resource.is_null() {
+        // SAFETY: `host_view_resource` accepted the wrapper above.
+        let title = unsafe { (*resource).title_address };
+        if title != 0
+            && host_count >= 9
+            && let Some(view) = buffer_view_from_words(&host_words[..host_count], 0)
+        {
+            // The title cell keeps only the entry record; the table keeps the
+            // view description and the resolver finds the resource current at
+            // `base` when a list binds the cell (slice 3a).
+            write_view_record(
+                record,
+                handle,
+                descriptor_record::ViewDesc::Buffer {
+                    base: title.saturating_add(view.base),
+                    count: view.count,
+                    element: view.element,
+                    stride: view.stride,
+                    format: view.format,
+                    raw: view.raw,
+                },
+            );
+        }
+    }
     forget_upload_cell(host_handle);
     if label == "Device.CreateShaderResourceView" {
         register_srv_descriptor_view(resource, host_resource, host_handle, record_view);
