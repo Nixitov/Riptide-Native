@@ -1226,3 +1226,23 @@ Run `cellstride-control600`: still faults, same class -
 r9=0x3b510000, r10=0x20, rdx=0xb2e5e8a0, rdi=0xb2e5e8a0*0x20 - so another write still
 puts a host-descriptor-shaped dword into a free cell. The cell log (`first=` and `k=`)
 is the instrument: rerun with it and match the new link, or use the data breakpoint.
+
+### HeapRecord stride: one runtime construction, and it uses console_stride (2026-12-11)
+
+Audit of `DescriptorHeapObject` (HeapRecord) constructions in d3d12_xs.rs: one runtime
+site at :34420 with `stride: console_stride(requested.kind)` (views 32, samplers 16,
+RTV/DSV 128), one test fixture at :51899 with 32, and the struct itself at :33531. No
+second registry or alternate creation path exists, so the `stride=64` printed by the
+cell log in `celllog100` is inconsistent with this source: either that run's loader
+image was a stale cached one (the runner reuses an image keyed by its hash), or the
+record came from a path not visible here.
+
+Next measurement: rerun the WARP bench at the current HEAD with
+RIPTIDE_TITLE_CELL_LOG=1 and print the loader image hash next to the log line; if the
+stride is still 64, the image is stale and the console-stride change never reached
+that run (which would also explain why the fault class persisted after 857b1706). If it
+is 32 and the class persists, the second writer is a different path and the cell log's
+`first=` value names it.
+
+No code change this round: the audit found nothing to fix yet, and the run is the
+discriminator.
