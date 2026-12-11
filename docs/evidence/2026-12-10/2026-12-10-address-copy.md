@@ -1246,3 +1246,16 @@ is 32 and the class persists, the second writer is a different path and the cell
 
 No code change this round: the audit found nothing to fix yet, and the run is the
 discriminator.
+
+### After the shadow/host-stride fixes the boot passes and the composite class is back (2026-12-11)
+
+GBV run at 68446522 (`gbv-after-shadow`, STOP 10): no allocator fault, the title reaches
+the composite draw, and GBV names the *known* cell:
+`id=939 ... Descriptor Heap Index: [372600], Descriptor Type in Heap: SRV, Register
+Type: CBV, Shader Stage: PIXEL, Draw Index: [1]` - 372600 is the composite's table cell
+from the morning's evidence (the V# the title built and reads as a CBV), not the
+descriptor-allocator fault and not the 733046 index (which was the 2x scaling).
+
+So the descriptor addressing chain is now consistent with the real-GPU failure: the
+remaining item is the composite cell class (BufferKind::Cbv / Rebuild path, 48930fa2),
+which is what slice 2/3 targets.
