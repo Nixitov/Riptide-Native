@@ -1188,3 +1188,24 @@ Not done in this turn (budget): the hardware data-breakpoint probe on the heap w
 (r9 + index*stride) and the rest of the out-param audit (GetCopyableFootprints out
 arrays, CheckFeatureSupport forwarding, adapter desc copies, string copies). Those
 remain the next measurements; no fix, no bench, no pair this round.
+
+### Free-list interpretation confirmed; no host-scaled title writer found (2026-12-11)
+
+r9 = 0x1410000 is the placed view heap's CPU address, r10 = 0x20 is the increment we
+report, so the pop reads `[r9 + index*32]` inside the title's own descriptor free
+list; the bad index is a free cell's overwritten next-link. NVIDIA (32) survives,
+WARP (64) does not, so a host-scaled write into a title cell is the class.
+
+Audit of every write that can reach a title cell:
+- `copy_view_to_shadow` (d3d12_xs.rs:15823) copies `record.stride` - console stride
+  (32/16/128) - at the title handle. Correct.
+- `write_constant_record` (:11086) writes 32 bytes at the title handle, CBV heaps only.
+- retirement nulling writes `[0;8]` at recorded title cells (32 bytes, in-bounds).
+- `copy_record_cells` copies 32 title bytes between title handles.
+- every `host_offset` use (:6335, :6420, :7108, :7686, :7723) is added to
+  `record.host_start` (host cells), never to `record.start`.
+
+So no writer in this audit scales a *title* address by the host increment. The
+overwriting writer is not in this set; the next measurement is the title-write check
+log (`address != start + 32*k`) or the hardware data breakpoint on the free cell's
+link. No fix, no bench, no pair this round.
