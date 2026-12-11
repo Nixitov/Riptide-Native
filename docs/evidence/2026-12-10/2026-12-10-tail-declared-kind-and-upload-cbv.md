@@ -149,3 +149,34 @@ sweep is a console-side probe only, not proof of a null resource.
 Control 600 remains blocked at frame 4 (WARP device removal); GBV 150 and the
 600-frame records pair cannot run until it is understood.
 
+## Bisect with RIPTIDE_SKIP_WORK: not one command
+
+`282a283f` adds `WORK-ID seq frame kind detail vs ps` (`RIPTIDE_WORK_LOG_FROM`)
+and `RIPTIDE_SKIP_WORK from-to[,...]` for draws, dispatches and (with
+`4082e32e`) render-target clears; binds and barriers stay recorded.
+
+Work ids: frame 3 = clear 8, draws 9/10/11 (vs3035/ps1983, vs2619/ps2949,
+vs4577/ps3321); frame 4 = clear 12, draws 13/14/15.
+
+| skip | result |
+|---|---|
+| 8-10 (frame-4 draws) | removal frame 4, fence-watch |
+| 5-7 (frame-3 draws) | removal frame 4, fence-watch |
+| 8-15 (frames 3-4 draws + clears) | removal frame 4, fence-watch |
+| + `RIPTIDE_SKIP_PRESENT_COPY=1` | removal frame 4 |
+| + `RIPTIDE_MAP_UPLOAD=0` | removal frame 4 |
+| 1-15 (all work frames 0-4) | **frame 5 reached**; removal at frame 6 as soon as work resumes |
+
+So the fault is not one draw/dispatch/copy/clear: it needs a *second frame of
+executed GPU work*. That points at resource/descriptor lifetime across frames,
+not at one command. `RIPTIDE_RELEASE_PROBE=1` shows no
+`D3D12-RELEASE-VIOLATION`; the one release-probe line has `refs=2`. DRED stays
+empty on WARP. The removal debug string is raised in `try_upload_root_srv`
+(loader PDB: `run+0x1143b7`) called from `list_draw` — the first API call after
+the async removal, not the trigger.
+
+Diagnostics `27085` (TINT-RESOLVE), `27554` (COMPOSITE-STATE) and `27744`
+(COMPOSITE-VA) now read host cells with `host_offset` (host increment), not the
+console stride.
+
+
