@@ -12589,32 +12589,44 @@ fn translated_cell(key: DescKey) -> Option<HostDescriptor> {
 /// serializes ours, and the host's copy API is the only source we use.
 static DESC_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+thread_local! {
+    /// How many `with_descriptor_write` frames this thread holds; a value above
+    /// one is the re-entry the mutex cannot survive.
+    static DESC_WRITE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn with_descriptor_write<T>(work: impl FnOnce() -> T) -> T {
     // Rank 20, after the title-map guard (rank 10). Nothing inside may take a
     // rank below this one; see `hle::lock_order`.
     // The mutex is not reentrant: a nested `with_descriptor_write` on one thread
     // is a self-deadlock, and it stalled the 2026-12-13 boot (the tail path
-    // entered it, then a gated plan write entered it again). The depth check is
-    // always on, not debug-only, because a hang has no dump to explain it.
+    // entered it, then a gated plan write entered it again). The check is on in
+    // every debug and test build, because a hang has no dump to explain it; a
+    // release build takes it from `RIPTIDE_DESC_LOCK_CHECK=1`.
     let _order = crate::hle::lock_order::enter(crate::hle::lock_order::DESC_WRITE);
-    static DEPTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let depth = DEPTH.fetch_add(1, Ordering::Relaxed) + 1;
-    if depth > 1 {
-        DEPTH.fetch_sub(1, Ordering::Relaxed);
-        // Opt-in: unit tests legitimately nest through their helpers, so the
-        // check runs where it matters — a WARP/real run with the switch on.
-        static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *CHECK.get_or_init(|| std::env::var_os("RIPTIDE_DESC_LOCK_CHECK").is_some()) {
-            panic!("with_descriptor_write re-entered on one thread (self-deadlock)");
+    let depth = DESC_WRITE_DEPTH.with(|depth| depth.get()) + 1;
+    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let check = *CHECK.get_or_init(|| {
+        cfg!(any(debug_assertions, test)) || std::env::var_os("RIPTIDE_DESC_LOCK_CHECK").is_some()
+    });
+    assert!(
+        depth == 1 || !check,
+        "with_descriptor_write re-entered on one thread (self-deadlock)"
+    );
+    DESC_WRITE_DEPTH.with(|held| held.set(depth));
+    // The count unwinds with the frame, including through `work`'s panic, so a
+    // caught re-entry does not make every later write on this thread look nested.
+    struct Depth;
+    impl Drop for Depth {
+        fn drop(&mut self) {
+            DESC_WRITE_DEPTH.with(|depth| depth.set(depth.get() - 1));
         }
-        DEPTH.fetch_add(1, Ordering::Relaxed);
     }
+    let _depth = Depth;
     let _guard = DESC_WRITE_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let result = work();
-    DEPTH.fetch_sub(1, Ordering::Relaxed);
-    result
+    work()
 }
 
 /// Write one host descriptor cell. The host heap is CPU-visible, so the bytes
@@ -55970,6 +55982,21 @@ mod descriptor_race_tests {
             .collect();
         values.sort_unstable();
         assert_eq!(values, (0..THREADS * PER_THREAD).collect::<Vec<u64>>());
+    }
+
+    /// The mutex is not reentrant: a nested `with_descriptor_write` on one
+    /// thread is a self-deadlock, and it stalled the 2026-12-13 boot (the tail
+    /// submit path re-entered the lock). The check is part of the build, not an
+    /// environment variable, so a test proves it without setting one.
+    #[test]
+    fn re_entering_the_descriptor_write_lock_panics() {
+        let nested = std::panic::catch_unwind(|| {
+            with_descriptor_write(|| with_descriptor_write(|| ()));
+        });
+        assert!(nested.is_err(), "re-entry must panic, not deadlock");
+        // The panic poisons the mutex and unwinds the depth; the next write on
+        // this thread must still be admitted.
+        with_descriptor_write(|| ());
     }
 
     /// A released host resource's pointer can be reused by a new resource; the
