@@ -104,6 +104,16 @@ pub(crate) enum ViewDesc {
     },
 }
 
+impl ViewDesc {
+    /// The console VA the view names. A re-placement there changes which resource
+    /// the view resolves to, so it is what the placement epoch must be told about.
+    pub(crate) fn base(&self) -> u64 {
+        match self {
+            ViewDesc::Buffer { base, .. } | ViewDesc::View { base, .. } => *base,
+        }
+    }
+}
+
 /// The view-record table: the description the title gave, plus the generation
 /// that names this creation of it. Re-creating the same description bumps its
 /// generation, so records of the old view resolve to null (a released view),

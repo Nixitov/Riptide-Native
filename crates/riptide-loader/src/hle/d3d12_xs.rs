@@ -7279,6 +7279,12 @@ fn record_window_signature(
     let title_runs = readable_runs(title_start, range.saturating_mul(stride));
     let mut hasher = blake3::Hasher::new();
     hasher.update(&range.to_le_bytes());
+    // What a cell will hold depends on more than its title words: a re-placement
+    // changes which host resource a record resolves to, and a descriptor-map bump
+    // (translate/retirement state) changes a title cell's translation. Neither
+    // touches the title bytes, so both are hashed (review F4).
+    hasher.update(&PLACEMENT_EPOCH.load(Ordering::Relaxed).to_le_bytes());
+    hasher.update(&DESC_GENERATION.load(Ordering::Relaxed).to_le_bytes());
     for cell in 0..range {
         let cell_offset = cell_offset_of(cell);
         let from = record.start.saturating_add(cell_offset);
@@ -7306,6 +7312,18 @@ fn record_window_signature(
             .map(|(_, kind)| *kind);
         let kind = cell_kind_for(record.kind, cell, srv_cells, uav_cells, buffer_kind);
         hasher.update(&[record_kind_byte(kind)]);
+        // The declared buffer kind decides which host view the bytes describe
+        // (a CBV, a raw or a structured SRV); `kind` alone maps Raw, Structured
+        // and Typed to the same cell kind (review F4).
+        let (kind_tag, raw_stride) = match buffer_kind {
+            None => (0u8, 0u32),
+            Some(riptide_shader::emit::BufferKind::Raw) => (1, 0),
+            Some(riptide_shader::emit::BufferKind::Structured(stride)) => (2, stride),
+            Some(riptide_shader::emit::BufferKind::Typed) => (3, 0),
+            Some(riptide_shader::emit::BufferKind::Cbv) => (4, 0),
+        };
+        hasher.update(&[kind_tag]);
+        hasher.update(&raw_stride.to_le_bytes());
         let Some(words) = words else {
             continue;
         };
@@ -9749,6 +9767,81 @@ mod descriptor_record_tests {
                 "nothing is written between two window cells"
             );
         });
+    }
+
+    /// A window is named by the bytes it will hold (review F4). A placement that
+    /// moves a record's resource, or a bump of the descriptor map (translate and
+    /// retirement state), changes those bytes without touching the title cell, so
+    /// it must change the signature too — and so must the declared buffer kind,
+    /// which decides which host view a cell's bytes describe.
+    #[test]
+    fn a_window_signature_changes_when_a_placement_or_the_declared_kind_does() {
+        let _guard = setup();
+        const ADDRESS: u64 = 0x3_0000_1000;
+        let title: &'static mut [u32] = Box::leak(vec![0u32; 8].into_boxed_slice());
+        let record = Record::constant(ADDRESS, 0x100).expect("a constant record");
+        title[..8].copy_from_slice(&record.encode());
+        let mut rec = heap(title.as_ptr() as u64);
+        rec.host_start = 0x1000;
+        let before = record_window_signature(rec, 0, 1, None, None, &[]);
+        // The resource at the record's address is re-placed.
+        note_placement(ADDRESS, 0x1000, 0x2000usize as *mut std::ffi::c_void);
+        let placed = record_window_signature(rec, 0, 1, None, None, &[]);
+        assert_ne!(
+            before, placed,
+            "a placement invalidates the window holding this cell"
+        );
+        // The bound pipeline reads the same cell as a raw buffer.
+        let raw = record_window_signature(
+            rec,
+            0,
+            1,
+            None,
+            None,
+            &[(0, riptide_shader::emit::BufferKind::Raw)],
+        );
+        assert_ne!(placed, raw, "the declared buffer kind is part of the bytes");
+        // A translate/retirement change: the descriptor map moved.
+        bump_desc_generation();
+        let bumped = record_window_signature(rec, 0, 1, None, None, &[]);
+        assert_ne!(raw, bumped, "a descriptor-map bump is part of the bytes");
+    }
+
+    /// An entry record's bytes name a view, not a resource: its base must be
+    /// named to the placement epoch when the view is created, or a re-placement
+    /// of that resource never invalidates the cell and its window (review F4).
+    #[test]
+    fn an_entry_view_names_its_base_for_the_placement_epoch() {
+        let _guard = setup();
+        const BASE: u64 = 0x3_4000_1000;
+        let cell: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        let mut rec = heap(cell as u64);
+        rec.host_start = 0x1000;
+        write_view_record(
+            rec,
+            cell as u64,
+            descriptor_record::ViewDesc::Buffer {
+                base: BASE,
+                count: 4,
+                element: 4,
+                stride: 0,
+                format: 0,
+                raw: true,
+            },
+        );
+        assert!(
+            placements()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .names_in(BASE, BASE + 1),
+            "the view's base must be named so a placement there invalidates"
+        );
+        let before = PLACEMENT_EPOCH.load(Ordering::Relaxed);
+        note_placement(BASE, 0x1000, 0x3000usize as *mut std::ffi::c_void);
+        assert!(
+            PLACEMENT_EPOCH.load(Ordering::Relaxed) > before,
+            "a placement on an entry view's base bumps the epoch"
+        );
     }
 
     #[test]
@@ -12305,6 +12398,14 @@ fn write_view_record(
     handle: u64,
     view: descriptor_record::ViewDesc,
 ) -> RecordWrite {
+    // The view names a console address, not a host resource: name it here so a
+    // re-placement there bumps the placement epoch and every cell (and window)
+    // holding this record is seen as stale (review F4). Without this, an entry
+    // record's `host` stays 0 and nothing ever invalidates it.
+    placements()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .name(view.base());
     let entry = view_records()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
