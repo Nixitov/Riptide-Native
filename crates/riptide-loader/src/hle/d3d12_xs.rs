@@ -6982,8 +6982,49 @@ fn resolve_record_cell(
     list: usize,
     permit: &crate::hle::host_cells::Permit,
 ) -> RecordCell {
-    let _ = list;
-    resolve_record_cell_unlisted(host_cell, title_words, kind, buffer_kind, permit)
+    resolve_record_cell_unlisted(host_cell, title_words, kind, buffer_kind, list, permit)
+}
+
+thread_local! {
+    /// Refused record writes whose cell still holds bytes that may name a host,
+    /// with the list that reads them. Drained by [`pin_deferred_record_hosts`]
+    /// once the caller has dropped the title-map guard: the scheduler mutex may
+    /// not be taken under it (`hle::lock_order`, the 2026-12-13 stall).
+    static DEFERRED_PINS: std::cell::RefCell<Vec<(usize, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The host the bytes in `host_cell` name, if any. A refused write leaves those
+/// bytes under a list that reads them, so retirement must not free that host
+/// until the list fences (review F3).
+fn stale_host_named_by(host_cell: u64) -> Option<usize> {
+    if !desc_readable(host_cell as usize, 32) {
+        return None;
+    }
+    // SAFETY: the cell was checked readable for 32 bytes.
+    let words = unsafe { std::ptr::read_unaligned(host_cell as *const [u32; 8]) };
+    srv_descriptors()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&words)
+        .map(|record| record.host)
+        .filter(|&host| host != 0)
+}
+
+/// Name every host a refused record write left in its cell against the list that
+/// reads it, so retirement cannot free it before that list's fence. Must run
+/// **without the title-map guard**: it takes the scheduler mutex (rank below it).
+fn pin_deferred_record_hosts() {
+    let pins: Vec<(usize, u64)> =
+        DEFERRED_PINS.with(|pins| std::mem::take(&mut *pins.borrow_mut()));
+    for (list, cell) in pins {
+        let Some(host) = stale_host_named_by(cell) else {
+            continue;
+        };
+        if list != 0 {
+            crate::hle::release_scheduler::note_reference(list, host);
+        }
+    }
 }
 
 fn resolve_record_cell_unlisted(
@@ -6991,6 +7032,7 @@ fn resolve_record_cell_unlisted(
     title_words: [u32; 8],
     kind: CellKind,
     buffer_kind: Option<riptide_shader::emit::BufferKind>,
+    list: usize,
     permit: &crate::hle::host_cells::Permit,
 ) -> RecordCell {
     if !desc_records_enabled() {
@@ -7054,10 +7096,11 @@ fn resolve_record_cell_unlisted(
         note_record_cell(host_cell, next);
     }
     if !permit.writable() {
-        // The old bytes stay (the list reading them keeps them). F3's "keep the old
-        // host alive" is NOT done here: `pin` would take the scheduler mutex while
-        // the caller holds the title-map read guard, which is the 2026-12-13 ABBA.
-        // Counted now; the host pin is a follow-up with a lock order of its own.
+        // The old bytes stay (the list reading them keeps them). The host they
+        // name must outlive that list, so the cell is queued and named to the
+        // scheduler by `pin_deferred_record_hosts`, after the title-map guard
+        // (review F3): taking the scheduler mutex here is the 2026-12-13 ABBA.
+        DEFERRED_PINS.with(|pins| pins.borrow_mut().push((list, host_cell)));
         descriptor_record::DEFERRED_STALE_HOST.fetch_add(1, Ordering::Relaxed);
         descriptor_record::DEFERRED.fetch_add(1, Ordering::Relaxed);
     }
@@ -7933,6 +7976,10 @@ fn mirror_table_range_typed(
             record.kind,
         );
     }
+    // A refused record write left bytes naming a host under a list that reads
+    // them: name that host now, with the title-map guard gone (review F3).
+    drop(_title_map);
+    pin_deferred_record_hosts();
     (mirrored, skipped)
 }
 
@@ -9841,6 +9888,73 @@ mod descriptor_record_tests {
         assert!(
             PLACEMENT_EPOCH.load(Ordering::Relaxed) > before,
             "a placement on an entry view's base bumps the epoch"
+        );
+    }
+
+    /// A refused record write leaves the cell's old bytes in place, and those
+    /// bytes may name a host resource. Retirement must not free it while the list
+    /// that reads the cell can still reach the GPU (review F3), so the refusal
+    /// names it against that list.
+    #[test]
+    fn a_refused_record_write_keeps_the_host_its_cell_names_alive() {
+        let _guard = setup();
+        const STALE: usize = 0x5eed_0be1;
+        const PAGE: u64 = 0x5eed_0be2;
+        let cell: *mut [u32; 8] = Box::leak(Box::new([0x00ab_cdefu32; 8]));
+        let words = unsafe { *cell };
+        // The cell holds one of our host descriptors, as a refused rewrite finds it.
+        srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                words,
+                SrvRecord {
+                    host: STALE,
+                    title: 0,
+                    desc: ResourceDesc::default(),
+                    view: None,
+                },
+            );
+        assert!(
+            crate::hle::release_scheduler::unread(STALE as u64),
+            "nothing names the stale host yet"
+        );
+        // A host cell on a page a submitted list reads: its write is refused.
+        let list = PAGE as usize;
+        let queue = 0x5eed_0be4usize;
+        let page = crate::hle::host_cells::page_of(cell as u64);
+        crate::hle::release_scheduler::note_cell_pages(list, &[(page, 1)]);
+        crate::hle::release_scheduler::note_submitted(queue, 1, &[list], &[]);
+        let permit = crate::hle::host_cells::permit(
+            list,
+            cell as u64,
+            1,
+            32,
+            crate::hle::host_cells::Writer::Mirror,
+        );
+        assert!(!permit.writable(), "a submission reads the page");
+        let record = Record::entry(0x11, 3).expect("an entry record");
+        resolve_record_cell(
+            cell as u64,
+            record.encode(),
+            CellKind::Srv,
+            None,
+            list,
+            &permit,
+        );
+        // The bind holds the title-map guard, so the scheduler mutex is taken
+        // after it, by `pin_deferred_record_hosts`.
+        pin_deferred_record_hosts();
+        assert!(
+            !crate::hle::release_scheduler::unread(STALE as u64),
+            "the refused cell's host is named against the list that reads it"
+        );
+        // The next frame's submit carries that name to its fence.
+        crate::hle::release_scheduler::note_submitted(queue, 2, &[list], &[]);
+        crate::hle::release_scheduler::note_completed(queue, 2);
+        assert!(
+            crate::hle::release_scheduler::unread(STALE as u64),
+            "and it is free once that list's fence completes"
         );
     }
 

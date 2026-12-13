@@ -57,9 +57,6 @@ pub(crate) struct Scheduler {
     submissions: u64,
     /// Hosts whose title Release was deferred until their fences complete.
     deferred: HashSet<u64>,
-    /// Hosts that must not be freed while a cell still names them and its write
-    /// was refused (a page a live list reads). Fail closed: the host stays.
-    pinned: HashSet<u64>,
 
     /// Every descriptor-cell page any open list or pending submission names,
     /// with the number of references to it. A page at 0 is read by nothing that
@@ -214,11 +211,6 @@ impl Scheduler {
     /// No list names `host` and every submission that named it has completed.
     pub(crate) fn releasable(&self, host: u64) -> bool {
         if host == 0 {
-            return false;
-        }
-        if self.pinned.contains(&host) {
-            // A cell still names it and its rewrite was refused: the bytes a live
-            // list reads name this host, so it must outlive them.
             return false;
         }
         if !self.observed {
@@ -391,10 +383,10 @@ pub(crate) fn unread(id: u64) -> bool {
 /// A host a refused write still names must not be freed: the deferred-write
 /// path pins it (F3), once it has a lock order that does not take this mutex
 /// under the title-map guard (the 2026-12-13 stall).
-pub(crate) fn _pin_note() {}
-
-/// A title Release: true when the host may be freed now, false when it is
-/// deferred (`take_released_hosts` returns it after its fences complete).
+/// A host a refused write still names must not be freed: the deferred-write path
+/// names it against the list that reads the cell (`note_reference`), from
+/// `hle::d3d12_xs::pin_deferred_record_hosts`, which runs **without** the
+/// title-map guard — this mutex may not be taken under it (the 2026-12-13 stall).
 pub(crate) fn release_or_defer(host: usize) -> bool {
     scheduler()
         .lock()
