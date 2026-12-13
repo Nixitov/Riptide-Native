@@ -910,6 +910,23 @@ fn drain_info_queue(device: *mut c_void, label: &'static str) {
 mod view_cell_tests {
     use super::*;
 
+    #[test]
+    fn a_null_buffer_uav_is_the_reference_raw_null_not_a_zeroed_description() {
+        // D3D12Core removes the device on a null UAV whose format is UNKNOWN
+        // (CCreateUnorderedAccessViewValidator::Validate -> RemoveDevice); the
+        // reference writes R32_TYPELESS, one raw element.
+        let desc = null_uav_buffer_desc();
+        assert_eq!(desc, [39, 1, 0, 0, 1, 0, 0, 0, 1, 0]);
+        assert_ne!(
+            desc[0], 0,
+            "format UNKNOWN is the shape that removes the device"
+        );
+        assert_eq!(desc[1], 1, "a buffer view");
+        assert_eq!(desc[4], 1, "one element");
+        assert_eq!(desc[5], 0, "no structure stride");
+        assert_eq!(desc[8], 1, "raw");
+    }
+
     fn record(kind: u32, host_count: u32) -> HeapRecord {
         HeapRecord {
             start: 0x1000_0000,
@@ -8350,20 +8367,36 @@ fn write_null_srv(device: *mut c_void, dst: u64) {
     crate::hle::cpu_profile::note_tail_null();
 }
 
-/// Write a null buffer UAV: dimension BUFFER, no elements, format 0. Used when a
-/// UAV-range cell decodes to something the host cannot serve as a UAV.
+/// The host null buffer UAV, in the reference's shape (`larp
+/// descriptor/host.rs:null_uav_buffer_desc`): R32_TYPELESS, a buffer view of one
+/// raw element. A zeroed description (format UNKNOWN, no elements) fails
+/// `CCreateUnorderedAccessViewValidator::Validate`, and D3D12Core then removes
+/// the device with DXGI_ERROR_INVALID_CALL: the tail path wrote one during the
+/// title's ExecuteCommandLists at frame 319 with the records switch on and lost
+/// the device (`write_null_uav` -> CDevice::CreateUnorderedAccessView ->
+/// RemoveDeviceOnBadViewCreate).
+fn null_uav_buffer_desc() -> [u32; 10] {
+    let mut desc = [0u32; 10];
+    desc[0] = 39; // DXGI_FORMAT_R32_TYPELESS
+    desc[1] = 1; // D3D12_UAV_DIMENSION_BUFFER
+    // FirstElement is a u64 at [2..4]; NumElements is [4], the stride [5].
+    desc[4] = 1; // Buffer.NumElements
+    desc[8] = 1; // D3D12_BUFFER_UAV_FLAG_RAW
+    desc
+}
+
+/// Write a null buffer UAV: the reference's raw null. Used when a UAV-range cell
+/// decodes to something the host cannot serve as a UAV.
 fn write_null_uav(device: *mut c_void, dst: u64) {
     if tail_null_skip(tail_cell_state(dst), TailCell::NullUav) {
         crate::hle::cpu_profile::note_tail_null_skipped();
         return;
     }
-    // D3D12_UNORDERED_ACCESS_VIEW_DESC: Format, ViewDimension=BUFFER, Buffer{}.
-    let mut desc = [0u32; 10];
-    desc[1] = 1; // D3D12_UAV_DIMENSION_BUFFER
+    let desc = null_uav_buffer_desc();
     let create =
         unsafe { host_method::<HostCreateUav>(device, pc::device::CREATE_UNORDERED_ACCESS_VIEW) };
     // VIEW-CREATE-ALLOWED: null descriptor
-    // SAFETY: a live device, a null resource and counter, the zeroed buffer
+    // SAFETY: a live device, a null resource and counter, the raw null buffer
     // description and a host descriptor cell.
     unsafe {
         create(
