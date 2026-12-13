@@ -110,6 +110,24 @@ impl Scheduler {
             .retain(|submission| submission.queue != queue || submission.fence > done);
     }
 
+    /// Nothing that could still reach the GPU names `id`: no open list, no
+    /// pending submission. Unlike [`releasable`](Self::releasable) an unobserved
+    /// fence does not block: nothing named it, so nothing can read it. This is
+    /// the question a shared shader-visible buffer asks before it is rewritten
+    /// (`descriptor_record::cell_unread`), not the question a free asks.
+    pub(crate) fn unread(&self, id: u64) -> bool {
+        if id == 0 {
+            return false;
+        }
+        if self.open.values().any(|list| list.hosts.contains(&id)) {
+            return false;
+        }
+        !self
+            .pending
+            .iter()
+            .any(|submission| submission.hosts.contains(&id))
+    }
+
     /// No list names `host` and every submission that named it has completed.
     pub(crate) fn releasable(&self, host: u64) -> bool {
         if host == 0 {
@@ -207,6 +225,15 @@ pub(crate) fn releasable(host: usize) -> bool {
         .releasable(host as u64)
 }
 
+/// Whether no list and no pending submission names `id`: nothing that could read
+/// it can still reach the GPU.
+pub(crate) fn unread(id: u64) -> bool {
+    scheduler()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .unread(id)
+}
+
 /// A title Release: true when the host may be freed now, false when it is
 /// deferred (`take_released_hosts` returns it after its fences complete).
 pub(crate) fn release_or_defer(host: usize) -> bool {
@@ -277,6 +304,40 @@ mod tests {
         let scheduler = Scheduler::default();
         assert!(!scheduler.releasable(HOST), "no fence read yet");
         assert!(!scheduler.releasable(0));
+    }
+
+    #[test]
+    fn an_id_nothing_named_is_unread_even_before_a_fence_is_observed() {
+        // A cell no list ever bound can be rewritten at any time: no fence is
+        // needed to prove that nothing reads it.
+        let scheduler = Scheduler::default();
+        assert!(scheduler.unread(HOST));
+        assert!(!scheduler.unread(0));
+    }
+
+    #[test]
+    fn an_id_an_open_list_named_is_read_until_its_submission_completes() {
+        let mut scheduler = Scheduler::default();
+        scheduler.note_reference(0x51, HOST);
+        assert!(!scheduler.unread(HOST), "a list recorded it");
+        scheduler.note_submitted(1, 4, &[0x51], &[]);
+        assert!(!scheduler.unread(HOST), "submitted, fence not completed");
+        scheduler.note_completed(1, 3);
+        assert!(!scheduler.unread(HOST), "its own fence is 4");
+        scheduler.note_completed(1, 4);
+        assert!(scheduler.unread(HOST), "the fence proves it is retired");
+    }
+
+    #[test]
+    fn a_reset_list_still_makes_its_ids_read() {
+        // A reset list may be submitted later, and that submit may read the cell.
+        let mut scheduler = Scheduler::default();
+        scheduler.note_reference(0x31, HOST);
+        scheduler.note_reset(0x31);
+        assert!(!scheduler.unread(HOST));
+        scheduler.note_submitted(1, 3, &[0x31], &[]);
+        scheduler.note_completed(1, 3);
+        assert!(scheduler.unread(HOST));
     }
 
     #[test]

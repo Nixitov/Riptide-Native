@@ -1416,24 +1416,32 @@ fn report_at(frame: u64, due: bool) {
     eprintln!(
         "ADDRESS-COPY reused={reused} retired={addr_retired} retired_bytes={addr_bytes} newest_redirects={redirects} revived_in_list={in_list}"
     );
-    if let Some((
-        writes,
-        inline,
-        no_shadow,
-        refused,
-        refused_encode,
-        refused_stride,
-        refused_unreadable,
-        resolves,
-        cache_hits,
-        rebuilds,
-        stale,
-        windows,
-        ns,
-    )) = crate::hle::d3d12_xs::desc_record_counters()
-    {
+    if let Some(counts) = crate::hle::d3d12_xs::desc_record_counters() {
         eprintln!(
-            "DESC-RECORD writes={writes} inline={inline} no_shadow={no_shadow} refused={refused} refuse_encode={refused_encode} refuse_stride={refused_stride} refuse_unreadable={refused_unreadable} resolves={resolves} cache_hits={cache_hits} rebuilds={rebuilds} stale={stale} window={windows} ns={ns}"
+            "DESC-RECORD writes={} inline={} no_shadow={} refused={} refuse_encode={} refuse_stride={} refuse_unreadable={} resolves={} cache_hits={} rebuilds={} stale={} window={} deferred={} inplace_inflight={} ns={}",
+            counts.writes,
+            counts.inline,
+            counts.no_shadow,
+            counts.refused,
+            counts.refuse_encode,
+            counts.refuse_stride,
+            counts.refuse_unreadable,
+            counts.resolves,
+            counts.cache_hits,
+            counts.rebuilds,
+            counts.stale,
+            counts.windows,
+            counts.deferred,
+            counts.inplace_inflight,
+            counts.ns
+        );
+        eprintln!(
+            "DESC-WINDOW binds={} reused={} filled={} freed={} exhausted={}",
+            counts.window_binds,
+            counts.window_reused,
+            counts.window_filled,
+            counts.window_freed,
+            counts.window_exhausted
         );
         if let Some((writes, resolves, stale, entries)) =
             crate::hle::d3d12_xs::desc_entry_counters()

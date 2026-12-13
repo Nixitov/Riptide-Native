@@ -1068,6 +1068,7 @@ mod tail_sync_tests {
             offset,
             count: 4,
             declared: 1,
+            list: 0x51,
             srv_cells: None,
             uav_cells: None,
         }
@@ -6900,15 +6901,90 @@ enum RecordCell {
     Rewritten,
 }
 
+/// The key a record cell resolves to now: the record, how the shader reads it,
+/// the host resource its console address names *now*, and the placement epoch.
+fn record_cell_next(
+    record: &descriptor_record::Record,
+    kind: CellKind,
+) -> descriptor_record::CellKey {
+    let address = record.constant_address();
+    let host = address.and_then(record_host).unwrap_or(0);
+    if let Some(address) = address {
+        placements()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .name(address);
+    }
+    descriptor_record::CellKey {
+        record: record.key(),
+        kind: record_kind_byte(kind),
+        host,
+        epoch: PLACEMENT_EPOCH.load(Ordering::Relaxed),
+    }
+}
+
+/// Write a record's host descriptor into `host_cell`. Refused, and counted, when
+/// the scheduler cannot prove that no list that bound the cell can still read it:
+/// an in-place rewrite there is exactly the hazard that hung the GPU on
+/// 2026-12-13 (`docs/design/descriptor-records.md` §5). Returns whether bytes
+/// were written.
+fn write_record_cell(host_cell: u64, plan: HostCellPlan, kind: CellKind) -> bool {
+    if !descriptor_record::cell_unread(host_cell) {
+        // `inplace_inflight=` is the canary and must stay 0: a bind that would
+        // change a cell a live list reads is diverted to a window before it gets
+        // here (`record_window_bind`). A submit-time tail page cannot be diverted
+        // and lands in `deferred=`, with the bytes left alone so the list reading
+        // them never sees a change.
+        descriptor_record::DEFERRED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    debug_assert!(
+        descriptor_record::cell_unread(host_cell),
+        "in-place rewrite of a descriptor cell a live list may read"
+    );
+    let wrote = with_descriptor_write(|| apply_console_plan(host_cell, plan, kind));
+    if wrote && !descriptor_record::cell_unread(host_cell) {
+        // Unreachable by construction; the counter names the race if a future
+        // caller ever commits without asking, or a bind names the cell between
+        // the check and the write.
+        descriptor_record::INPLACE_INFLIGHT.fetch_add(1, Ordering::Relaxed);
+    }
+    wrote
+}
+
 /// Resolve a title cell that holds one of our records into its host cell. Returns
 /// [`RecordCell::NotOurs`] when the cell is anything else. The fast path is one
 /// key probe plus one epoch compare; a re-placement (epoch moved) costs a
 /// placement probe, and only a different host resource rebuilds the view.
+///
+/// `list` is the command list recording the bind. The cell is named against it
+/// *after* the write decision: this list's own bind must not make the cell look
+/// read to itself, and a bind that must change the bytes is served from a window
+/// instead (`record_window_bind`).
 fn resolve_record_cell(
     host_cell: u64,
     title_words: [u32; 8],
     kind: CellKind,
     buffer_kind: Option<riptide_shader::emit::BufferKind>,
+    list: usize,
+) -> RecordCell {
+    let outcome = resolve_record_cell_unlisted(host_cell, title_words, kind, buffer_kind, list);
+    if outcome != RecordCell::NotOurs {
+        // Whatever this bind reads stays put until its fence completes.
+        crate::hle::release_scheduler::note_reference(
+            list,
+            descriptor_record::cell_guard(host_cell) as usize,
+        );
+    }
+    outcome
+}
+
+fn resolve_record_cell_unlisted(
+    host_cell: u64,
+    title_words: [u32; 8],
+    kind: CellKind,
+    buffer_kind: Option<riptide_shader::emit::BufferKind>,
+    list: usize,
 ) -> RecordCell {
     if !desc_records_enabled() {
         return RecordCell::NotOurs;
@@ -6918,13 +6994,15 @@ fn resolve_record_cell(
     };
     let started = Instant::now();
     descriptor_record::RESOLVES.fetch_add(1, Ordering::Relaxed);
-    let epoch = PLACEMENT_EPOCH.load(Ordering::Relaxed);
     let kind_byte = record_kind_byte(kind);
     let previous = record_cell_keys()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&host_cell)
         .copied();
+    // The steady-state fast path: the same record, read the same way, in the
+    // epoch it was resolved in. No placement probe, no host lookup.
+    let epoch = PLACEMENT_EPOCH.load(Ordering::Relaxed);
     if let Some(previous) = previous
         && previous.record == record.key()
         && previous.kind == kind_byte
@@ -6937,21 +7015,8 @@ fn resolve_record_cell(
         );
         return RecordCell::Unchanged;
     }
-    let address = record.constant_address();
-    let host = address.and_then(record_host).unwrap_or(0);
-    if let Some(address) = address {
-        placements()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .name(address);
-    }
-    let next = descriptor_record::CellKey {
-        record: record.key(),
-        kind: kind_byte,
-        host,
-        epoch,
-    };
-    let recording = CURRENT_LIST.with(|cell| cell.get()) != 0;
+    let next = record_cell_next(&record, kind);
+    let recording = list != 0;
     match descriptor_record::rewrite(previous, next, recording) {
         descriptor_record::CellRewrite::Unchanged => {
             // The same view of the same resource: only the epoch moved.
@@ -6964,18 +7029,22 @@ fn resolve_record_cell(
             return RecordCell::Unchanged;
         }
         descriptor_record::CellRewrite::NeedsWindow => {
-            // Slice 2 writes in place and counts it: a list that is recording may
-            // still read this cell at execution (evidence: address-copy.md
-            // ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§"Nulling unrebuilt views"). Slice 4 gives it a per-list window.
+            // Two lists want different bytes of one cell. The bind path serves
+            // such a range from a window (`record_window_bind`); a bind that
+            // cannot (a submit-time tail page) reaches `write_record_cell`, which
+            // refuses it. This counter names how often that is needed.
             descriptor_record::WINDOWS.fetch_add(1, Ordering::Relaxed);
         }
         descriptor_record::CellRewrite::InPlace => {}
     }
+    let unread = descriptor_record::cell_unread(host_cell);
     let plan = record_plan(&record, kind, buffer_kind);
-    let wrote = with_descriptor_write(|| apply_console_plan(host_cell, plan, kind));
-    if wrote || matches!(plan, HostCellPlan::Null) {
+    let wrote = write_record_cell(host_cell, plan, kind);
+    if wrote || (matches!(plan, HostCellPlan::Null) && unread) {
         // A view the device could not make is retried on the next bind (the title
-        // page may still be uncommitted); a null answer is final for this epoch.
+        // page may still be uncommitted); a null answer is final for this epoch. A
+        // write the guard refused records no key either, so the next bind retries
+        // it rather than believing the cell shows the new view.
         note_record_cell(host_cell, next);
     }
     if wrote {
@@ -6996,6 +7065,245 @@ fn note_record_cell(host_cell: u64, key: descriptor_record::CellKey) {
         keys.clear();
     }
     keys.insert(host_cell, key);
+}
+
+/// The per-list record windows (`docs/design/descriptor-records.md` §5.2): a bind
+/// whose range must change the bytes of a cell a live list reads is served from a
+/// window of the host heap's reserved tail ring instead of the console-index
+/// cells. `RIPTIDE_DESC_RECORDS=1` implies them; there is no switch that leaves
+/// the in-place hazard on.
+#[derive(Default)]
+struct RecordPools {
+    /// One pool per (heap kind, host cell count, ring start); a heap re-created
+    /// with another size or address starts a fresh ring.
+    pools: Vec<((u32, u32, u64), descriptor_record::WindowPool)>,
+}
+
+static RECORD_POOLS: OnceLock<Mutex<RecordPools>> = OnceLock::new();
+
+fn record_pools() -> &'static Mutex<RecordPools> {
+    RECORD_POOLS.get_or_init(|| Mutex::new(RecordPools::default()))
+}
+
+/// A bind served from a window: the window's byte offset in the host heap, and
+/// whether the caller must still fill it (a reused window already holds the
+/// bytes the bind needs).
+#[derive(Clone, Copy, Debug)]
+struct WindowBind {
+    offset: u64,
+    fresh: bool,
+    cells: u64,
+}
+
+/// The window that must serve this bind, if a window is needed at all:
+/// `signature` is the hash of the bytes the bind needs, and the pool hands back
+/// the window already holding them, or a fresh one for the caller to fill.
+fn record_window_bind(list: usize, record: HeapRecord, signature: u64) -> Option<WindowBind> {
+    if list == 0 {
+        // A bind with no list cannot name its window against a fence, so it could
+        // not be reused safely; the caller keeps the in-place path, whose writes
+        // the guard still refuses.
+        return None;
+    }
+    let start = table_window_reserved_start(record)?;
+    let reserved = table_window_reserved_cells(u64::from(record.host_count));
+    let count = reserved / TABLE_WINDOW_CELLS;
+    if count == 0 {
+        return None;
+    }
+    let stride = u64::from(record.stride.max(1));
+    let mut pools = record_pools()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let freed: u64 = pools
+        .pools
+        .iter_mut()
+        .map(|(_, pool)| pool.release(descriptor_record::cell_unread))
+        .sum();
+    if freed != 0 {
+        descriptor_record::WINDOW_FREED.fetch_add(freed, Ordering::Relaxed);
+    }
+    let key = (record.kind, record.host_count, start);
+    let position = match pools.pools.iter().position(|(held, _)| *held == key) {
+        Some(position) => position,
+        None => {
+            let pool = descriptor_record::WindowPool::new(start, TABLE_WINDOW_CELLS, count);
+            pools.pools.push((key, pool));
+            pools.pools.len() - 1
+        }
+    };
+    let pool = &mut pools.pools[position].1;
+    match pool.acquire(signature) {
+        descriptor_record::Window::Reused(index) => {
+            crate::hle::release_scheduler::note_reference(
+                list,
+                descriptor_record::window_guard(index) as usize,
+            );
+            descriptor_record::WINDOW_REUSED.fetch_add(1, Ordering::Relaxed);
+            descriptor_record::WINDOW_BINDS.fetch_add(1, Ordering::Relaxed);
+            Some(WindowBind {
+                offset: pool.cell(index).saturating_mul(stride),
+                fresh: false,
+                cells: pool.cells(),
+            })
+        }
+        descriptor_record::Window::Fresh(index) => {
+            crate::hle::release_scheduler::note_reference(
+                list,
+                descriptor_record::window_guard(index) as usize,
+            );
+            descriptor_record::WINDOW_FILLED.fetch_add(1, Ordering::Relaxed);
+            descriptor_record::WINDOW_BINDS.fetch_add(1, Ordering::Relaxed);
+            Some(WindowBind {
+                offset: pool.cell(index).saturating_mul(stride),
+                fresh: true,
+                cells: pool.cells(),
+            })
+        }
+        descriptor_record::Window::Exhausted => {
+            // Every window is still read by a list whose fence has not
+            // completed. Failing closed is the in-place path plus refused writes:
+            // wrong pixels for this bind, never a changed byte under a reader.
+            let n = descriptor_record::WINDOW_EXHAUSTED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_multiple_of(1024) {
+                eprintln!(
+                    "DESC-WINDOW exhausted n={n} kind={} host_slots={} windows={} (no free window)",
+                    record.kind,
+                    record.host_count,
+                    pool.len()
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Whether serving this range in place would change the bytes of a record cell a
+/// live list may still read. Cheap on the steady path: a cell whose record, kind
+/// and placement epoch are unchanged is provably untouched, so the expensive
+/// resolution only runs for a cell whose key actually moved.
+fn record_range_needs_window(
+    record: HeapRecord,
+    offset: u64,
+    range: u64,
+    srv_cells: Option<&[u16]>,
+    uav_cells: Option<&[u16]>,
+    buffer_kinds: &[(u32, riptide_shader::emit::BufferKind)],
+) -> bool {
+    if record.start == 0 || record.host_start == 0 || record.stride == 0 || range == 0 {
+        return false;
+    }
+    let stride = u64::from(record.stride);
+    let epoch = PLACEMENT_EPOCH.load(Ordering::Relaxed);
+    let _title_map = crate::hle::title_map::title_map().read();
+    // One probe per range, not per cell: `desc_readable` is a `VirtualQuery`.
+    let title_start = record.start.saturating_add(offset);
+    let title_runs = readable_runs(title_start, range.saturating_mul(stride));
+    for cell in 0..range {
+        let cell_offset = offset.saturating_add(cell.saturating_mul(stride));
+        let from = record.start.saturating_add(cell_offset);
+        if !runs_cover(&title_runs, from, from + 32) {
+            continue;
+        }
+        // SAFETY: the title cell is within a probed readable run.
+        let words = unsafe { std::ptr::read_unaligned(from as *const [u32; 8]) };
+        let Some(cell_record) = descriptor_record::Record::decode(&words) else {
+            continue;
+        };
+        let buffer_kind = buffer_kinds
+            .iter()
+            .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
+            .map(|(_, kind)| *kind);
+        let kind = cell_kind_for(record.kind, cell, srv_cells, uav_cells, buffer_kind);
+        let kind_byte = record_kind_byte(kind);
+        let to = record
+            .host_start
+            .saturating_add(host_offset(record, cell_offset));
+        let previous = record_cell_keys()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&to)
+            .copied();
+        if let Some(previous) = previous
+            && previous.record == cell_record.key()
+            && previous.kind == kind_byte
+            && previous.epoch == epoch
+        {
+            continue;
+        }
+        let next = record_cell_next(&cell_record, kind);
+        if previous != Some(next) && !descriptor_record::cell_unread(to) {
+            // The bytes would change and a list that bound the cell has not
+            // fenced: serving this in place is the 2026-12-13 hazard.
+            return true;
+        }
+    }
+    false
+}
+
+/// The signature of the bytes a bind of this range needs. Only computed when
+/// [`record_range_needs_window`] says a window is required: the hash is a hash of
+/// the inputs the host cells are made from (the title words, each cell's declared
+/// kind, and a record cell's resolved key), so two binds with the same signature
+/// need the same bytes and may share one window.
+fn record_window_signature(
+    record: HeapRecord,
+    offset: u64,
+    range: u64,
+    srv_cells: Option<&[u16]>,
+    uav_cells: Option<&[u16]>,
+    buffer_kinds: &[(u32, riptide_shader::emit::BufferKind)],
+) -> u64 {
+    let stride = u64::from(record.stride.max(1));
+    let cell_offset_of = |cell: u64| offset.saturating_add(cell.saturating_mul(stride));
+    let _title_map = crate::hle::title_map::title_map().read();
+    let title_start = record.start.saturating_add(offset);
+    let title_runs = readable_runs(title_start, range.saturating_mul(stride));
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&range.to_le_bytes());
+    for cell in 0..range {
+        let cell_offset = cell_offset_of(cell);
+        let from = record.start.saturating_add(cell_offset);
+        let words = if runs_cover(&title_runs, from, from + 32) {
+            // SAFETY: the title cell is within a probed readable run.
+            Some(unsafe { std::ptr::read_unaligned(from as *const [u32; 8]) })
+        } else {
+            // An unreadable title cell is served as a null of the cell's kind; the
+            // kind is in the signature below.
+            None
+        };
+        match words {
+            Some(words) => {
+                for word in words {
+                    hasher.update(&word.to_le_bytes());
+                }
+            }
+            None => {
+                hasher.update(b"unreadable");
+            }
+        }
+        let buffer_kind = buffer_kinds
+            .iter()
+            .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
+            .map(|(_, kind)| *kind);
+        let kind = cell_kind_for(record.kind, cell, srv_cells, uav_cells, buffer_kind);
+        hasher.update(&[record_kind_byte(kind)]);
+        let Some(words) = words else {
+            continue;
+        };
+        let Some(cell_record) = descriptor_record::Record::decode(&words) else {
+            continue;
+        };
+        let next = record_cell_next(&cell_record, kind);
+        hasher.update(&next.record.to_le_bytes());
+        hasher.update(&next.kind.to_le_bytes());
+        hasher.update(&(next.host as u64).to_le_bytes());
+    }
+    u64::from_le_bytes(
+        hasher.finalize().as_bytes()[..8]
+            .try_into()
+            .expect("eight bytes"),
+    )
 }
 
 /// Serve a bound table whose range lies outside the host heap from the reserved
@@ -7098,7 +7406,7 @@ fn mirror_table_range(
     count: u64,
     declared: u64,
 ) -> (u64, Vec<u64>) {
-    mirror_table_range_typed(record, offset, count, declared, None, None, &[])
+    mirror_table_range_typed(record, offset, count, declared, None, None, &[], None, 0)
 }
 
 /// The readable sub-runs of `[address, address+len)`: one probe per region (a
@@ -7286,6 +7594,12 @@ fn mirror_range_remember(
 /// [`mirror_table_range`], with the table's SRV cells: a V# in a cell that is
 /// not an SRV is read as a constant buffer by the shader, so it becomes a host
 /// CBV instead of an SRV. `None` keeps the old buffer-as-SRV behavior.
+///
+/// `window` is `Some(byte offset)` when the bind is served from a record window:
+/// every cell is then written at `host_start + window + cell * stride`, and the
+/// console-index host cells are left exactly as the lists that read them left
+/// them. `list` is the recording list, named against each cell it reads.
+#[allow(clippy::too_many_arguments)]
 fn mirror_table_range_typed(
     record: HeapRecord,
     offset: u64,
@@ -7294,6 +7608,8 @@ fn mirror_table_range_typed(
     srv_cells: Option<&[u16]>,
     uav_cells: Option<&[u16]>,
     buffer_kinds: &[(u32, riptide_shader::emit::BufferKind)],
+    window: Option<u64>,
+    list: usize,
 ) -> (u64, Vec<u64>) {
     // The check (desc_readable) and the copies below must see the same page
     // state; a title free on another thread waits for this guard.
@@ -7316,7 +7632,10 @@ fn mirror_table_range_typed(
     // uncommitted tail cell is refused by name rather than dereferenced.
     let reserved = table_window_reserved_start(record);
     let title_start = record.start.saturating_add(offset);
-    let host_start = record.host_start.saturating_add(offset);
+    // A window bind writes into the reserved ring, so the probe and every `to`
+    // below use the window's base instead of the console offset.
+    let write_base = window.unwrap_or(offset);
+    let host_start = record.host_start.saturating_add(write_base);
     let range_len = count.saturating_mul(stride);
     let probe_start = Instant::now();
     let title_runs = readable_runs(title_start, range_len);
@@ -7335,18 +7654,20 @@ fn mirror_table_range_typed(
     let srv_hash = srv_cells_hash(srv_cells);
     let kinds_hash = buffer_kinds_hash(buffer_kinds);
     let generation = DESC_GENERATION.load(Ordering::Relaxed);
-    if mirror_range_unchanged(
-        offset,
-        count,
-        declared,
-        srv_hash,
-        kinds_hash,
-        title_hash,
-        generation,
-        record.host_start,
-        record.host_count,
-        record.kind,
-    ) {
+    if window.is_none()
+        && mirror_range_unchanged(
+            offset,
+            count,
+            declared,
+            srv_hash,
+            kinds_hash,
+            title_hash,
+            generation,
+            record.host_start,
+            record.host_count,
+            record.kind,
+        )
+    {
         crate::hle::cpu_profile::note_tail_skip_cache();
         return (0, skipped);
     }
@@ -7354,7 +7675,7 @@ fn mirror_table_range_typed(
         let cell_offset = offset.saturating_add(cell.saturating_mul(stride));
         // The reserved tail window is the host's, not a mirror target: a
         // title cell there would overwrite the window's copied cells.
-        if reserved.is_some_and(|reserved| cell_offset / stride >= reserved) {
+        if window.is_none() && reserved.is_some_and(|reserved| cell_offset / stride >= reserved) {
             static RESERVED_HIT: AtomicU64 = AtomicU64::new(0);
             if RESERVED_HIT.fetch_add(1, Ordering::Relaxed) < 4 {
                 eprintln!(
@@ -7366,9 +7687,16 @@ fn mirror_table_range_typed(
             continue;
         }
         let from = record.start.saturating_add(cell_offset);
-        let to = record
-            .host_start
-            .saturating_add(host_offset(record, cell_offset));
+        let to = if window.is_some() {
+            record
+                .host_start
+                .saturating_add(write_base)
+                .saturating_add(cell.saturating_mul(stride))
+        } else {
+            record
+                .host_start
+                .saturating_add(host_offset(record, cell_offset))
+        };
         if cell_offset.saturating_add(stride) > span
             || !runs_cover(&title_runs, from, from + stride)
             || !runs_cover(&host_runs, to, to + stride)
@@ -7395,7 +7723,9 @@ fn mirror_table_range_typed(
             } else {
                 [0u32; 8]
             };
-            if resolve_record_cell(to, title_words, cell_kind, buffer_kind) != RecordCell::NotOurs {
+            if resolve_record_cell(to, title_words, cell_kind, buffer_kind, list)
+                != RecordCell::NotOurs
+            {
                 mirrored += 1;
                 continue;
             }
@@ -7532,18 +7862,22 @@ fn mirror_table_range_typed(
         );
     }
     adopt_mirrored_cells(&mirrored_cells);
-    mirror_range_remember(
-        offset,
-        count,
-        declared,
-        srv_hash,
-        kinds_hash,
-        title_hash,
-        generation,
-        record.host_start,
-        record.host_count,
-        record.kind,
-    );
+    if window.is_none() {
+        // A window bind's bytes belong to that window's signature, not to this
+        // console range: the range cache must not claim they are up to date.
+        mirror_range_remember(
+            offset,
+            count,
+            declared,
+            srv_hash,
+            kinds_hash,
+            title_hash,
+            generation,
+            record.host_start,
+            record.host_count,
+            record.kind,
+        );
+    }
     (mirrored, skipped)
 }
 
@@ -7740,6 +8074,9 @@ struct TailBind {
     offset: u64,
     count: u64,
     declared: u64,
+    /// The list that bound the table: a cell rewritten for it is named against
+    /// this list, so a re-placement before the fence waits for it.
+    list: usize,
     /// The table's SRV cells (None: the root signature was not read). A cell
     /// not listed is a CBV/UAV cell and a V# there becomes a host CBV.
     srv_cells: Option<Vec<u16>>,
@@ -7888,6 +8225,8 @@ fn sync_tail_binds() {
             bind.srv_cells.as_deref(),
             bind.uav_cells.as_deref(),
             &[],
+            None,
+            bind.list,
         );
         crate::hle::cpu_profile::note_tail_mirror(micros(mirror_start.elapsed()));
         cells += mirrored;
@@ -7903,6 +8242,7 @@ fn sync_tail_binds() {
                 bind.count,
                 bind.srv_cells.as_deref(),
                 bind.uav_cells.as_deref(),
+                bind.list,
             );
         }
         let span_cells = u64::from(record.logical_count);
@@ -7967,6 +8307,7 @@ fn sync_tail_page(
     count: u64,
     srv_cells: Option<&[u16]>,
     uav_cells: Option<&[u16]>,
+    list: usize,
 ) {
     let stride = u64::from(record.stride.max(1));
     if stride != 32 {
@@ -8069,7 +8410,7 @@ fn sync_tail_page(
         if desc_records_enabled() {
             // A record resolves before the byte compare: its bytes do not change
             // when the console resource is re-placed, only its answer does.
-            if resolve_record_cell(host_cell, words, kind, declared) != RecordCell::NotOurs {
+            if resolve_record_cell(host_cell, words, kind, declared, list) != RecordCell::NotOurs {
                 translated += 1;
                 continue;
             }
@@ -8411,6 +8752,31 @@ fn write_null_uav(device: *mut c_void, dst: u64) {
     crate::hle::cpu_profile::note_tail_null();
 }
 
+/// A fresh window is borrowed from a slot some earlier bind used: zero its cells
+/// and forget their resolution keys, so the fill below writes every cell and no
+/// stale key can make the resolver skip one.
+fn reset_record_window(record: HeapRecord, window: WindowBind) {
+    let stride = u64::from(record.stride.max(1));
+    let mut cleared = Vec::new();
+    for cell in 0..window.cells {
+        let to = record
+            .host_start
+            .saturating_add(window.offset)
+            .saturating_add(cell.saturating_mul(stride));
+        cleared.push(to);
+        if desc_readable(to as usize, 32) {
+            // SAFETY: desc_readable checked the 32-byte window cell.
+            unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
+        }
+    }
+    let mut keys = record_cell_keys()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for cell in cleared {
+        keys.remove(&cell);
+    }
+}
+
 fn mirror_bound_table(
     this: *mut ListObject,
     native: &mut crate::hle::native_bind::ListNative,
@@ -8494,19 +8860,6 @@ fn mirror_bound_table(
         uav_cells.as_deref(),
         &buffer_kinds,
     );
-    if tail_bind_in_place(record, offset, range) {
-        tail_binds()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .note(TailBind {
-                record,
-                offset,
-                count: range,
-                declared,
-                srv_cells: srv_cells.clone(),
-                uav_cells: uav_cells.clone(),
-            });
-    }
     {
         let stride = u64::from(record.stride.max(1));
         crate::hle::cpu_profile::note_heap_index_max(bound_table_last_index(offset, range, stride));
@@ -8574,6 +8927,49 @@ fn mirror_bound_table(
             }
         }
         return;
+    }
+    // A record bind that must change the bytes of a cell a live list reads is
+    // served from a window of the same reserved ring, rebased the same way
+    // (`docs/design/descriptor-records.md` §5.2). The console-index cells are
+    // left alone: the list that reads them keeps the bytes it recorded.
+    let record_window = if desc_records_enabled()
+        && record_range_needs_window(
+            record,
+            offset,
+            range,
+            srv_cells.as_deref(),
+            uav_cells.as_deref(),
+            &buffer_kinds,
+        ) {
+        let signature = record_window_signature(
+            record,
+            offset,
+            range,
+            srv_cells.as_deref(),
+            uav_cells.as_deref(),
+            &buffer_kinds,
+        );
+        record_window_bind(this as usize, record, signature)
+    } else {
+        None
+    };
+    if let Some(window) = record_window {
+        native.binding.set_table_offset(slot as u8, window.offset);
+    } else if tail_bind_in_place(record, offset, range) {
+        // A window-served bind is not re-synced at submit: its cells belong to the
+        // window, and the pre-submit pass can only reach console-index cells.
+        tail_binds()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .note(TailBind {
+                record,
+                offset,
+                count: range,
+                declared,
+                list: this as usize,
+                srv_cells: srv_cells.clone(),
+                uav_cells: uav_cells.clone(),
+            });
     }
     {
         let stride = u64::from(record.stride.max(1));
@@ -8659,7 +9055,18 @@ fn mirror_bound_table(
     {
         TWIN_VIEW_ZERO_LIST.fetch_add(1, Ordering::Relaxed);
     }
-    let cached = mirrored_this_frame(record, offset, range);
+    let mut window_reused = false;
+    let cached = match record_window {
+        // A fresh window must be filled even when the console range was mirrored
+        // this frame (its cells are the window's, not the range's); a reused
+        // window already holds the bytes the bind needs and is never rewritten.
+        Some(window) if !window.fresh => {
+            window_reused = true;
+            true
+        }
+        Some(_) => false,
+        None => mirrored_this_frame(record, offset, range),
+    };
     log_watched_table_plan(
         record,
         offset,
@@ -8669,7 +9076,20 @@ fn mirror_bound_table(
         &buffer_kinds,
     );
     note_null_descriptors(record, offset, range, label);
-    let (mirrored, skipped) = if cached {
+    let (mirrored, skipped) = if let Some(window) = record_window.filter(|window| window.fresh) {
+        reset_record_window(record, window);
+        mirror_table_range_typed(
+            record,
+            offset,
+            range,
+            declared,
+            srv_cells.as_deref(),
+            uav_cells.as_deref(),
+            &buffer_kinds,
+            Some(window.offset),
+            this as usize,
+        )
+    } else if cached {
         (0, Vec::new())
     } else {
         mirror_table_range_typed(
@@ -8680,6 +9100,8 @@ fn mirror_bound_table(
             srv_cells.as_deref(),
             uav_cells.as_deref(),
             &buffer_kinds,
+            None,
+            this as usize,
         )
     };
     static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -8696,14 +9118,17 @@ fn mirror_bound_table(
             record.host_start.saturating_add(offset)
         );
     }
-    if mirrored == 0 {
+    if mirrored == 0 && !window_reused {
         eprintln!(
             "DESC-TABLE-MIRROR {label} slot={slot} offset={offset:#x} skipped start={:#x} host_start={:#x} stride={} logical={}",
             record.start, record.host_start, record.stride, record.logical_count
         );
     } else {
+        // A window bind's bytes are at the window, not at the console offset: the
+        // upload/dump must read what the shader will read.
+        let bound = record_window.map(|window| window.offset).unwrap_or(offset);
         for cell in 0..range {
-            let cell_offset = offset.saturating_add(cell * 32);
+            let cell_offset = bound.saturating_add(cell * 32);
             dump_bound_table_srv(label, record, cell_offset);
             upload_bound_table_srv(this, label, record, cell_offset);
         }
@@ -9054,6 +9479,64 @@ mod descriptor_record_tests {
     }
 
     #[test]
+    fn a_record_cell_a_live_list_reads_is_not_rewritten_in_place() {
+        // The wiring half of the 2026-12-13 incident, against the real resolver:
+        // list A binds cell k and is submitted; a re-placement moves the cell's
+        // key while A's fence is open. The resolver must leave k's bytes alone and
+        // count the refusal, and write them once the fence completes.
+        let _guard = setup();
+        let host: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        let record = Record::entry(0x10, 3).expect("an entry record");
+        let words = record.encode();
+        let list = 0x5eed_0001usize;
+        // A unique queue id keeps this test out of every other test's fence.
+        let queue = 0x5eed_0a0ausize;
+        let cell = host as u64;
+        resolve_record_cell(cell, words, CellKind::Srv, None, list);
+        let before = unsafe { *host };
+        // A's submission is on the GPU and its fence has not completed.
+        crate::hle::release_scheduler::note_submitted(queue, 7, &[list], &[]);
+        assert!(!descriptor_record::cell_unread(cell), "A reads the cell");
+        // A re-placement invalidates every resolved cell.
+        PLACEMENT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        let deferred = descriptor_record::DEFERRED.load(Ordering::Relaxed);
+        let rebuilds = descriptor_record::REBUILDS.load(Ordering::Relaxed);
+        // The next bind (no list of its own: the tail path's shape) must not
+        // change k while A reads it.
+        resolve_record_cell(cell, words, CellKind::Srv, None, 0);
+        assert_eq!(
+            unsafe { *host },
+            before,
+            "the bytes list A reads were rewritten under it"
+        );
+        assert!(
+            descriptor_record::DEFERRED.load(Ordering::Relaxed) > deferred,
+            "the refusal is counted"
+        );
+        assert_eq!(
+            descriptor_record::REBUILDS.load(Ordering::Relaxed),
+            rebuilds,
+            "the cell was not rebuilt"
+        );
+        assert_eq!(
+            descriptor_record::INPLACE_INFLIGHT.load(Ordering::Relaxed),
+            0,
+            "no in-place rewrite while a list may read the cell"
+        );
+        // A's fence completes: the cell may be rewritten again.
+        crate::hle::release_scheduler::note_completed(queue, 7);
+        assert!(descriptor_record::cell_unread(cell));
+        let refused = descriptor_record::DEFERRED.load(Ordering::Relaxed);
+        resolve_record_cell(cell, words, CellKind::Srv, None, 0);
+        assert_eq!(
+            descriptor_record::DEFERRED.load(Ordering::Relaxed),
+            refused,
+            "the write is no longer refused once the fence proves A is retired"
+        );
+        RECORDS_TEST_ON.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
     fn a_record_cell_resolves_once_and_then_hits_its_key() {
         let _guard = setup();
         let host: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
@@ -9062,16 +9545,16 @@ mod descriptor_record_tests {
         // An entry record has no writer yet: it resolves to null, and the key is
         // kept so the next bind does not resolve it again.
         assert_eq!(
-            resolve_record_cell(host as u64, words, CellKind::Srv, None),
+            resolve_record_cell(host as u64, words, CellKind::Srv, None, 0),
             RecordCell::Rewritten
         );
         assert_eq!(
-            resolve_record_cell(host as u64, words, CellKind::Srv, None),
+            resolve_record_cell(host as u64, words, CellKind::Srv, None, 0),
             RecordCell::Unchanged
         );
         RECORDS_TEST_ON.store(false, Ordering::Relaxed);
         assert_eq!(
-            resolve_record_cell(host as u64, words, CellKind::Srv, None),
+            resolve_record_cell(host as u64, words, CellKind::Srv, None, 0),
             RecordCell::NotOurs,
             "the switch is off"
         );
@@ -9418,7 +9901,7 @@ mod descriptor_record_tests {
             0,
         ];
         assert_eq!(
-            resolve_record_cell(host as u64, composite, CellKind::Srv, None),
+            resolve_record_cell(host as u64, composite, CellKind::Srv, None, 0),
             RecordCell::NotOurs
         );
     }
@@ -21488,6 +21971,13 @@ fn wait_for_submit(
     // fence and the value this wait is about to block on, and the ring holds it
     // before the wait can time out. Off unless `RIPTIDE_GPU_MARKER` is set.
     record_submit_marker(this, submitted, fence, value);
+    // Record the submission *before* the wait: the work is on the GPU now, and
+    // a cell or a window this submission named must not be rewritten while it
+    // runs. Recording the completion below is what frees it. (Recording both
+    // after the wait claimed a proof the fence had already given anyway, and
+    // left every consumer of `unread` blind to the GPU's live window.)
+    let lists: Vec<usize> = submitted.iter().map(|&list| list as usize).collect();
+    crate::hle::release_scheduler::note_submitted(this as usize, value, &lists, &[]);
     let get =
         unsafe { host_method::<HostGetCompletedValue>(fence, pc::fence::GET_COMPLETED_VALUE) };
     let _wait_cost = WaitCost(Instant::now());
@@ -21533,11 +22023,10 @@ fn wait_for_submit(
     if seen < 8 {
         eprintln!("D3D12-QUEUE submit wait value={value} completed={completed}");
     }
-    // The real fence value proves this submission finished. Record the lists it
-    // executed (with the hosts they named) and the completion, so the release
-    // scheduler can decide from fence values, never from a submit count.
-    let lists: Vec<usize> = submitted.iter().map(|&list| list as usize).collect();
-    crate::hle::release_scheduler::note_submitted(this as usize, value, &lists, &[]);
+    // The real fence value proves this submission finished. The lists it
+    // executed were recorded before the wait (`note_submitted` above); only the
+    // completion is left to record, and that is what makes their cells, windows
+    // and hosts recyclable.
     crate::hle::release_scheduler::note_completed(this as usize, value);
     // The submission is provably finished: free the title's releases that
     // waited for it.
@@ -39777,27 +40266,12 @@ pub(crate) fn host_backing_counters() -> (u64, u64, u64, u64) {
     )
 }
 
-/// The record path's counters, when `RIPTIDE_DESC_RECORDS=1`; `None` otherwise so
-/// the report stays quiet for a run that does not use records.
 /// The record path's counters, when `RIPTIDE_DESC_RECORDS=1`: records written, of
 /// those into an in-place heap, refused for an in-place visible heap, refused for
 /// another reason, resolves, cache hits, rebuilds, stale records, window rewrites,
-/// and nanoseconds spent resolving. `None` when the switch is off.
-pub(crate) type DescRecordCounters = (
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-);
+/// windows refused in place, the in-place canary, window lifecycle, and
+/// nanoseconds spent resolving. `None` when the switch is off.
+pub(crate) type DescRecordCounters = descriptor_record::Counters;
 
 pub(crate) fn desc_record_counters() -> Option<DescRecordCounters> {
     desc_records_enabled().then(descriptor_record::counters)

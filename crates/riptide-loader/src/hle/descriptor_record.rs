@@ -533,53 +533,207 @@ pub(crate) static CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub(crate) static REBUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Resolutions whose content change was refused in place and served by nothing
+/// (the submit-time tail path, which has no bind to rebase): the cell keeps the
+/// bytes the in-flight list expects.
+pub(crate) static DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Canary, must stay 0: an in-place rewrite was committed into a host cell the
+/// scheduler could not prove unread. The write is refused even in release builds.
+pub(crate) static INPLACE_INFLIGHT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Binds served from a per-list record window.
+pub(crate) static WINDOW_BINDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WINDOW_REUSED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WINDOW_FILLED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WINDOW_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WINDOW_EXHAUSTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 pub(crate) static RESOLVE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The record path's counters, reset by the read: records written, of those into an
-/// in-place heap, refused for an in-place shader-visible heap, refused in total and
-/// by reason (no encodable address/size, a stride that is not a view's, an
-/// unreadable cell), resolves, cache hits, rebuilds, stale records, rewrites a
-/// window would own, and nanoseconds spent resolving.
-pub(crate) type Counters = (
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-);
+/// The record path's counters, reset by the read. Named fields rather than a
+/// tuple: the line has grown past what a tuple position can carry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Counters {
+    /// Records written into a title cell.
+    pub(crate) writes: u64,
+    /// Of those, into a heap whose cells are the host descriptors
+    /// (`start == host_start`).
+    pub(crate) inline: u64,
+    /// Records refused because the heap has no console shadow.
+    pub(crate) no_shadow: u64,
+    /// Records refused, and why.
+    pub(crate) refused: u64,
+    pub(crate) refuse_encode: u64,
+    pub(crate) refuse_stride: u64,
+    pub(crate) refuse_unreadable: u64,
+    /// Resolutions, cache hits, rebuilds, stale records.
+    pub(crate) resolves: u64,
+    pub(crate) cache_hits: u64,
+    pub(crate) rebuilds: u64,
+    pub(crate) stale: u64,
+    /// Resolutions that needed a window, and those refused in place with no bind
+    /// to rebase.
+    pub(crate) windows: u64,
+    pub(crate) deferred: u64,
+    /// Must stay 0 (`DESC-RECORD inplace_inflight=`).
+    pub(crate) inplace_inflight: u64,
+    /// Per-list record windows: binds served, reused, filled, freed, and binds
+    /// that found no free window.
+    pub(crate) window_binds: u64,
+    pub(crate) window_reused: u64,
+    pub(crate) window_filled: u64,
+    pub(crate) window_freed: u64,
+    pub(crate) window_exhausted: u64,
+    pub(crate) ns: u64,
+}
 
 pub(crate) fn counters() -> Counters {
     use std::sync::atomic::Ordering::Relaxed;
-    (
-        WRITES.swap(0, Relaxed),
-        INLINE.swap(0, Relaxed),
-        NO_SHADOW.swap(0, Relaxed),
-        REFUSED.swap(0, Relaxed),
-        REFUSED_ENCODE.swap(0, Relaxed),
-        REFUSED_STRIDE.swap(0, Relaxed),
-        REFUSED_UNREADABLE.swap(0, Relaxed),
-        RESOLVES.swap(0, Relaxed),
-        CACHE_HITS.swap(0, Relaxed),
-        REBUILDS.swap(0, Relaxed),
-        STALE.swap(0, Relaxed),
-        WINDOWS.swap(0, Relaxed),
-        RESOLVE_NS.swap(0, Relaxed),
-    )
+    Counters {
+        writes: WRITES.swap(0, Relaxed),
+        inline: INLINE.swap(0, Relaxed),
+        no_shadow: NO_SHADOW.swap(0, Relaxed),
+        refused: REFUSED.swap(0, Relaxed),
+        refuse_encode: REFUSED_ENCODE.swap(0, Relaxed),
+        refuse_stride: REFUSED_STRIDE.swap(0, Relaxed),
+        refuse_unreadable: REFUSED_UNREADABLE.swap(0, Relaxed),
+        resolves: RESOLVES.swap(0, Relaxed),
+        cache_hits: CACHE_HITS.swap(0, Relaxed),
+        rebuilds: REBUILDS.swap(0, Relaxed),
+        stale: STALE.swap(0, Relaxed),
+        windows: WINDOWS.swap(0, Relaxed),
+        deferred: DEFERRED.swap(0, Relaxed),
+        inplace_inflight: INPLACE_INFLIGHT.swap(0, Relaxed),
+        window_binds: WINDOW_BINDS.swap(0, Relaxed),
+        window_reused: WINDOW_REUSED.swap(0, Relaxed),
+        window_filled: WINDOW_FILLED.swap(0, Relaxed),
+        window_freed: WINDOW_FREED.swap(0, Relaxed),
+        window_exhausted: WINDOW_EXHAUSTED.swap(0, Relaxed),
+        ns: RESOLVE_NS.swap(0, Relaxed),
+    }
+}
+
+/// The tag that keeps a descriptor cell's scheduler id out of the resource
+/// hosts' id space (host addresses stay below 2^48).
+const CELL_GUARD_TAG: u64 = 1 << 62;
+/// The same for a window range.
+const WINDOW_GUARD_TAG: u64 = 1 << 61 | 1 << 62;
+
+/// The scheduler id that stands for host cell `cell`.
+pub(crate) fn cell_guard(cell: u64) -> u64 {
+    CELL_GUARD_TAG | (cell & (CELL_GUARD_TAG - 1))
+}
+
+/// The scheduler id that stands for window `index`.
+pub(crate) fn window_guard(index: u64) -> u64 {
+    WINDOW_GUARD_TAG | index
+}
+
+/// Whether a host cell may be rewritten in place: no list that bound it, and no
+/// submission that named it, can still read it. This is slice 4's whole safety
+/// rule — the fence, not a recording flag, decides.
+pub(crate) fn cell_unread(cell: u64) -> bool {
+    crate::hle::release_scheduler::unread(cell_guard(cell))
+}
+
+/// What [`WindowPool::acquire`] produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Window {
+    /// A window that already holds this signature's bytes. Safe while any list
+    /// reads it: they are the bytes it needs.
+    Reused(u64),
+    /// A window whose cells no list names; the caller fills it before binding.
+    Fresh(u64),
+    /// Every window is still named by a list whose fence has not completed.
+    Exhausted,
+}
+
+/// A ring of cell ranges a bind may be served from instead of the console-index
+/// host cells, which every list reading the same console address shares
+/// (`docs/design/descriptor-records.md` §5). A slot is named after the bytes it
+/// holds, not after the list that wanted them: two lists that need the same
+/// bytes share a window, and two lists that need different bytes never do.
+pub(crate) struct WindowPool {
+    base: u64,
+    cells: u64,
+    slots: Vec<Option<u64>>,
+}
+
+impl WindowPool {
+    /// `count` windows of `cells` cells each, the first at host cell `base`.
+    pub(crate) fn new(base: u64, cells: u64, count: u64) -> WindowPool {
+        WindowPool {
+            base,
+            cells,
+            slots: vec![None; usize::try_from(count).unwrap_or(0)],
+        }
+    }
+
+    /// The first host cell of window `index`.
+    pub(crate) fn cell(&self, index: u64) -> u64 {
+        self.base.saturating_add(index.saturating_mul(self.cells))
+    }
+
+    pub(crate) fn cells(&self) -> u64 {
+        self.cells
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// A window for `signature`: reused when one already holds those bytes (a
+    /// live list reading identical bytes is not disturbed), else a slot no list
+    /// can still read, else [`Window::Exhausted`]. A reused window is never
+    /// rewritten, so a list in flight over it cannot see a change.
+    pub(crate) fn acquire(&mut self, signature: u64) -> Window {
+        if let Some(index) = self.slot_holding(signature) {
+            return Window::Reused(index);
+        }
+        match self.free_slot() {
+            Some(index) => {
+                self.slots[index as usize] = Some(signature);
+                Window::Fresh(index)
+            }
+            None => Window::Exhausted,
+        }
+    }
+
+    fn slot_holding(&self, signature: u64) -> Option<u64> {
+        self.slots
+            .iter()
+            .position(|slot| *slot == Some(signature))
+            .and_then(|index| u64::try_from(index).ok())
+    }
+
+    fn free_slot(&self) -> Option<u64> {
+        self.slots
+            .iter()
+            .position(|slot| slot.is_none())
+            .and_then(|index| u64::try_from(index).ok())
+    }
+
+    /// Free the windows nothing can still read; returns how many were freed.
+    pub(crate) fn release(&mut self, unread: impl Fn(u64) -> bool) -> u64 {
+        let mut freed = 0;
+        for index in 0..self.slots.len() {
+            if self.slots[index].is_some() && unread(window_guard(index as u64)) {
+                self.slots[index] = None;
+                freed += 1;
+            }
+        }
+        freed
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         CellForm, CellKey, CellRewrite, GENERATIONS, Placements, Record, RecordKind, SAMPLER_WORDS,
-        TAG, VIEW_WORDS, ViewDesc, ViewRole, ViewTable, cell_address, classify, rewrite,
+        TAG, VIEW_WORDS, ViewDesc, ViewRole, ViewTable, Window, WindowPool, cell_address,
+        cell_guard, classify, rewrite, window_guard,
     };
     use crate::hle::rdna_desc::{decode_buffer, decode_image, decode_xbox_image};
 
@@ -927,6 +1081,80 @@ mod tests {
         let first = cell_key(0x1000_0002, 0xabc0);
         let second = cell_key(0x1000_0002, 0xdef0);
         assert_eq!(rewrite(Some(first), second, false), CellRewrite::InPlace);
+    }
+
+    #[test]
+    fn a_cell_a_submitted_list_reads_is_never_rewritten_in_place() {
+        // The 2026-12-13 incident: list A is submitted naming cell k, a
+        // re-placement lands, list B binds k and needs other bytes. Writing k in
+        // place would change bytes A reads at execution. This test pins the two
+        // halves of slice 4: the cell is not writable while A is in flight, and
+        // B is served from a window instead.
+        use crate::hle::release_scheduler::Scheduler;
+        const LIST_A: u64 = 0xa1;
+        const LIST_B: u64 = 0xb1;
+        const CELL: u64 = 0x2307_6400_0000;
+        let mut scheduler = Scheduler::default();
+        let record = entry(7, 1).key();
+        let before = cell_key(record, 0xabc0);
+        let after = cell_key(record, 0xdef0);
+        // A bound cell k with generation g and was submitted; the fence has not
+        // completed, so A may still read the cell's bytes.
+        scheduler.note_reference(LIST_A, cell_guard(CELL));
+        scheduler.note_submitted(1, 2, &[LIST_A], &[]);
+        assert!(
+            !scheduler.unread(cell_guard(CELL)),
+            "a submitted list still reads the cell"
+        );
+        // The re-placement changes what the cell must hold.
+        assert_eq!(rewrite(Some(before), after, true), CellRewrite::NeedsWindow);
+        // B is served from a window, never from k.
+        let mut pool = WindowPool::new(0x1000_0000, 32, 4);
+        let index = match pool.acquire(0x51) {
+            Window::Fresh(index) | Window::Reused(index) => index,
+            Window::Exhausted => panic!("a free window"),
+        };
+        assert_ne!(pool.cell(index), CELL, "the bind points at the window");
+        assert!(
+            scheduler.unread(cell_guard(pool.cell(index))),
+            "the window is fresh: nothing named it"
+        );
+        scheduler.note_reference(LIST_B, window_guard(index));
+        // B's own re-recording needs the same bytes: the window is shared, and
+        // sharing identical bytes disturbs no list.
+        assert_eq!(pool.acquire(0x51), Window::Reused(index));
+        // A's fence completes: k may be rewritten in place again.
+        scheduler.note_completed(1, 2);
+        assert!(scheduler.unread(cell_guard(CELL)));
+        // The window is not recycled while B still names it.
+        assert_eq!(pool.release(|id| scheduler.unread(id)), 0);
+        scheduler.note_submitted(1, 3, &[LIST_B], &[]);
+        assert_eq!(
+            pool.release(|id| scheduler.unread(id)),
+            0,
+            "B is submitted, its fence is not complete"
+        );
+        scheduler.note_completed(1, 3);
+        assert_eq!(pool.release(|id| scheduler.unread(id)), 1);
+    }
+
+    #[test]
+    fn a_window_a_live_list_reads_is_not_given_other_bytes() {
+        use crate::hle::release_scheduler::Scheduler;
+        let mut scheduler = Scheduler::default();
+        let mut pool = WindowPool::new(0x1000_0000, 32, 1);
+        let index = match pool.acquire(0x51) {
+            Window::Fresh(index) => index,
+            other => panic!("expected a fresh window, got {other:?}"),
+        };
+        scheduler.note_reference(0xc1, window_guard(index));
+        // Different bytes, and the only window is read by a live list.
+        assert_eq!(pool.acquire(0x52), Window::Exhausted);
+        // Once the list's fence completes the window is recyclable.
+        scheduler.note_submitted(1, 5, &[0xc1], &[]);
+        scheduler.note_completed(1, 5);
+        assert_eq!(pool.release(|id| scheduler.unread(id)), 1);
+        assert_eq!(pool.acquire(0x52), Window::Fresh(index));
     }
 
     #[test]
