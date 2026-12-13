@@ -152,6 +152,10 @@ pub(crate) static ENTRY_RESOLVES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 /// Entry records whose generation no longer matches (a released view).
 pub(crate) static ENTRY_STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Deferred writes whose cell still named a host resource: the host is pinned
+/// so retirement cannot free the bytes a live list reads.
+pub(crate) static DEFERRED_STALE_HOST: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn entry_counters() -> (u64, u64, u64) {
     use std::sync::atomic::Ordering;
@@ -577,6 +581,8 @@ pub(crate) struct Counters {
     /// to rebase.
     pub(crate) windows: u64,
     pub(crate) deferred: u64,
+    /// Deferred writes whose cell named a host resource, which is now pinned.
+    pub(crate) deferred_stale_host: u64,
     /// Must stay 0 (`DESC-RECORD inplace_inflight=`).
     pub(crate) inplace_inflight: u64,
     /// Per-list record windows: binds served, reused, filled, freed, and binds
@@ -605,6 +611,7 @@ pub(crate) fn counters() -> Counters {
         stale: STALE.swap(0, Relaxed),
         windows: WINDOWS.swap(0, Relaxed),
         deferred: DEFERRED.swap(0, Relaxed),
+        deferred_stale_host: DEFERRED_STALE_HOST.swap(0, Relaxed),
         inplace_inflight: INPLACE_INFLIGHT.swap(0, Relaxed),
         window_binds: WINDOW_BINDS.swap(0, Relaxed),
         window_reused: WINDOW_REUSED.swap(0, Relaxed),

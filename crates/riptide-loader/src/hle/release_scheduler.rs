@@ -27,10 +27,11 @@ use std::sync::{Mutex, OnceLock};
 /// One list that can still reach the GPU.
 #[derive(Default)]
 struct OpenList {
-    /// `Reset` was called and no submission has consumed it since. It still
-    /// names its hosts: the next `ExecuteCommandLists` may submit it.
-    _reset_pending: bool,
     hosts: HashSet<u64>,
+    /// Host descriptor pages this list bound, and how many cells of each. A
+    /// bind names every page its range touches, so a writer can ask whether
+    /// anything that may still read the page is in flight (`descriptor cells`).
+    cells: HashMap<u64, u32>,
 }
 
 /// One `ExecuteCommandLists` (or one of our internal copies): the hosts it can
@@ -39,6 +40,8 @@ struct Submission {
     queue: u64,
     fence: u64,
     hosts: HashSet<u64>,
+    /// Descriptor-cell pages the executed lists bound.
+    cells: HashMap<u64, u32>,
 }
 
 #[derive(Default)]
@@ -54,6 +57,14 @@ pub(crate) struct Scheduler {
     submissions: u64,
     /// Hosts whose title Release was deferred until their fences complete.
     deferred: HashSet<u64>,
+    /// Hosts that must not be freed while a cell still names them and its write
+    /// was refused (a page a live list reads). Fail closed: the host stays.
+    pinned: HashSet<u64>,
+
+    /// Every descriptor-cell page any open list or pending submission names,
+    /// with the number of references to it. A page at 0 is read by nothing that
+    /// can still reach the GPU, so its cells may be rewritten in place.
+    cell_reads: HashMap<u64, u32>,
 }
 
 impl Scheduler {
@@ -65,11 +76,63 @@ impl Scheduler {
         self.open.entry(list).or_default().hosts.insert(host);
     }
 
-    /// `list` was reset. Its references stay named until a submission consumes
-    /// it; a reset list that is never submitted blocks its hosts forever.
+    /// `list` bound descriptor cells on each of `pages` (`count` cells of the
+    /// page). The page counts, not the cells: a bind is one range, and a page
+    /// is the granularity at which the GPU reads a heap.
+    pub(crate) fn note_cell_pages(&mut self, list: u64, pages: &[(u64, u32)]) {
+        if list == 0 || pages.is_empty() {
+            return;
+        }
+        let open = self.open.entry(list).or_default();
+        for &(page, count) in pages {
+            if count == 0 {
+                continue;
+            }
+            *open.cells.entry(page).or_insert(0) += count;
+            *self.cell_reads.entry(page).or_insert(0) += count;
+        }
+    }
+
+    /// Nothing that can still reach the GPU names `page`: every cell of it may
+    /// be rewritten in place.
+    pub(crate) fn cell_unread(&self, page: u64) -> bool {
+        self.cell_reads.get(&page).copied().unwrap_or(0) == 0
+    }
+
+    /// The same, ignoring `list`'s own open references: a list that is about to
+    /// be submitted has not reached the GPU yet, so its own names cannot read
+    /// the cell it is about to write. Pending submissions still count.
+    pub(crate) fn cell_unread_except(&self, list: u64, page: u64) -> bool {
+        let mine = self
+            .open
+            .get(&list)
+            .and_then(|open| open.cells.get(&page).copied())
+            .unwrap_or(0);
+        let total = self.cell_reads.get(&page).copied().unwrap_or(0);
+        total.saturating_sub(mine) == 0
+    }
+
+    /// A submission on the GPU names `page` (not merely an open list).
+    pub(crate) fn cell_named_by_submission(&self, page: u64) -> bool {
+        self.pending
+            .iter()
+            .any(|submission| submission.cells.contains_key(&page))
+    }
+
+    /// `list` was reset. Its recording is destroyed, so nothing it named can be
+    /// executed any more: the names are dropped. A *submitted* recording is
+    /// already in `pending` and is untouched, which is what keeps a reset list's
+    /// earlier work alive.
     pub(crate) fn note_reset(&mut self, list: u64) {
-        if let Some(open) = self.open.get_mut(&list) {
-            open._reset_pending = true;
+        let Some(open) = self.open.remove(&list) else {
+            return;
+        };
+        for (page, count) in open.cells {
+            let entry = self.cell_reads.entry(page).or_insert(0);
+            *entry = entry.saturating_sub(count);
+            if *entry == 0 {
+                self.cell_reads.remove(&page);
+            }
         }
     }
 
@@ -78,13 +141,17 @@ impl Scheduler {
     /// copy/readback/present work).
     pub(crate) fn note_submitted(&mut self, queue: u64, fence: u64, lists: &[u64], hosts: &[u64]) {
         let mut named = HashSet::new();
+        let mut cells = HashMap::new();
         for &list in lists {
             if let Some(open) = self.open.remove(&list) {
                 named.extend(open.hosts);
+                for (page, count) in open.cells {
+                    *cells.entry(page).or_insert(0) += count;
+                }
             }
         }
         named.extend(hosts.iter().copied().filter(|&host| host != 0));
-        if named.is_empty() || fence == 0 {
+        if (named.is_empty() && cells.is_empty()) || fence == 0 {
             return;
         }
         self.submissions += 1;
@@ -92,6 +159,7 @@ impl Scheduler {
             queue,
             fence,
             hosts: named,
+            cells,
         });
     }
 
@@ -106,8 +174,23 @@ impl Scheduler {
             *entry = value;
         }
         let done = *entry;
-        self.pending
-            .retain(|submission| submission.queue != queue || submission.fence > done);
+        let mut dropped = Vec::new();
+        self.pending.retain_mut(|submission| {
+            let keep = submission.queue != queue || submission.fence > done;
+            if !keep {
+                dropped.push(std::mem::take(&mut submission.cells));
+            }
+            keep
+        });
+        for cells in dropped {
+            for (page, count) in cells {
+                let entry = self.cell_reads.entry(page).or_insert(0);
+                *entry = entry.saturating_sub(count);
+                if *entry == 0 {
+                    self.cell_reads.remove(&page);
+                }
+            }
+        }
     }
 
     /// Nothing that could still reach the GPU names `id`: no open list, no
@@ -128,9 +211,21 @@ impl Scheduler {
             .any(|submission| submission.hosts.contains(&id))
     }
 
+    /// `host` is named by a cell whose write was refused: it must not be freed.
+    pub(crate) fn pin(&mut self, host: u64) {
+        if host != 0 {
+            self.pinned.insert(host);
+        }
+    }
+
     /// No list names `host` and every submission that named it has completed.
     pub(crate) fn releasable(&self, host: u64) -> bool {
         if host == 0 {
+            return false;
+        }
+        if self.pinned.contains(&host) {
+            // A cell still names it and its rewrite was refused: the bytes a live
+            // list reads name this host, so it must outlive them.
             return false;
         }
         if !self.observed {
@@ -192,6 +287,39 @@ pub(crate) fn note_reference(list: usize, host: usize) {
         .note_reference(list as u64, host as u64);
 }
 
+/// `list` bound descriptor cells on each of `pages`; `count` is the cells of
+/// that page the range covers.
+pub(crate) fn note_cell_pages(list: usize, pages: &[(u64, u32)]) {
+    scheduler()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .note_cell_pages(list as u64, pages);
+}
+
+/// Nothing that can still reach the GPU reads `page`: its cells may be rewritten.
+pub(crate) fn cell_unread(page: u64) -> bool {
+    scheduler()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .cell_unread(page)
+}
+
+/// The same, ignoring `list`'s own not-yet-submitted recording.
+pub(crate) fn cell_unread_except(list: usize, page: u64) -> bool {
+    scheduler()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .cell_unread_except(list as u64, page)
+}
+
+/// A submission on the GPU reads `page`.
+pub(crate) fn cell_named_by_submission(page: u64) -> bool {
+    scheduler()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .cell_named_by_submission(page)
+}
+
 pub(crate) fn note_reset(list: usize) {
     scheduler()
         .lock()
@@ -232,6 +360,14 @@ pub(crate) fn unread(id: u64) -> bool {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .unread(id)
+}
+
+/// Keep `host` alive: a cell whose write was refused still names its bytes.
+pub(crate) fn pin(host: usize) {
+    scheduler()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .pin(host as u64);
 }
 
 /// A title Release: true when the host may be freed now, false when it is
@@ -330,14 +466,90 @@ mod tests {
 
     #[test]
     fn a_reset_list_still_makes_its_ids_read() {
-        // A reset list may be submitted later, and that submit may read the cell.
+        // A recording that was submitted before the reset is in `pending`, and
+        // that is what keeps the id named until the fence.
         let mut scheduler = Scheduler::default();
         scheduler.note_reference(0x31, HOST);
+        scheduler.note_submitted(1, 3, &[0x31], &[]);
         scheduler.note_reset(0x31);
         assert!(!scheduler.unread(HOST));
-        scheduler.note_submitted(1, 3, &[0x31], &[]);
         scheduler.note_completed(1, 3);
         assert!(scheduler.unread(HOST));
+    }
+
+    const PAGE: u64 = 0x2307_6400_0000;
+
+    #[test]
+    fn a_reset_list_drops_the_pages_of_the_recording_it_destroyed() {
+        // Reset destroys the recording: it can never be executed, so its pages
+        // are not read. A recording that *was* submitted is in `pending`.
+        let mut scheduler = Scheduler::default();
+        scheduler.note_cell_pages(0x31, &[(PAGE, 4)]);
+        assert!(!scheduler.cell_unread(PAGE));
+        scheduler.note_reset(0x31);
+        assert!(
+            scheduler.cell_unread(PAGE),
+            "the destroyed recording read nothing"
+        );
+    }
+
+    #[test]
+    fn a_bound_page_is_read_until_its_list_is_submitted_and_fenced() {
+        let mut scheduler = Scheduler::default();
+        assert!(scheduler.cell_unread(PAGE), "nothing named it");
+        scheduler.note_cell_pages(0x51, &[(PAGE, 4)]);
+        assert!(!scheduler.cell_unread(PAGE), "an open list bound it");
+        scheduler.note_submitted(9, 4, &[0x51], &[]);
+        assert!(
+            !scheduler.cell_unread(PAGE),
+            "submitted, fence not completed"
+        );
+        assert!(scheduler.cell_named_by_submission(PAGE));
+        scheduler.note_completed(9, 4);
+        assert!(scheduler.cell_unread(PAGE));
+        assert!(!scheduler.cell_named_by_submission(PAGE));
+    }
+
+    #[test]
+    fn cell_unread_except_ignores_only_that_lists_own_recording() {
+        let mut scheduler = Scheduler::default();
+        scheduler.note_cell_pages(0x61, &[(PAGE, 2)]);
+        scheduler.note_cell_pages(0x62, &[(PAGE, 3)]);
+        // Another open list reads the page, so even its own reader is blocked.
+        assert!(!scheduler.cell_unread_except(0x61, PAGE));
+        // Once only 0x61's own recording names the page, it may write over it.
+        scheduler.note_submitted(9, 5, &[0x62], &[]);
+        assert!(
+            !scheduler.cell_unread_except(0x61, PAGE),
+            "0x62's submission is still on the GPU"
+        );
+        scheduler.note_completed(9, 5);
+        assert!(scheduler.cell_unread_except(0x61, PAGE));
+        // A submission on the GPU is never ignored.
+        scheduler.note_submitted(9, 6, &[0x61], &[]);
+        assert!(!scheduler.cell_unread_except(0x64, PAGE));
+        assert!(
+            !scheduler.cell_unread_except(0x61, PAGE),
+            "its own submission"
+        );
+        scheduler.note_completed(9, 6);
+        assert!(scheduler.cell_unread_except(0x61, PAGE));
+    }
+
+    #[test]
+    fn two_lists_reading_one_page_both_have_to_finish() {
+        let mut scheduler = Scheduler::default();
+        scheduler.note_cell_pages(0x71, &[(PAGE, 1)]);
+        scheduler.note_cell_pages(0x72, &[(PAGE, 1)]);
+        scheduler.note_submitted(9, 6, &[0x71], &[]);
+        scheduler.note_submitted(9, 7, &[0x72], &[]);
+        scheduler.note_completed(9, 6);
+        assert!(
+            !scheduler.cell_unread(PAGE),
+            "list 0x72 is still on the GPU"
+        );
+        scheduler.note_completed(9, 7);
+        assert!(scheduler.cell_unread(PAGE));
     }
 
     #[test]
@@ -380,15 +592,18 @@ mod tests {
     }
 
     #[test]
-    fn a_list_reset_without_being_submitted_keeps_naming_its_host() {
+    fn a_list_reset_without_being_submitted_drops_its_names() {
+        // The recording is destroyed, so nothing it named can be executed: the
+        // host is free. (A *submitted* recording is in `pending`, see the test
+        // above.)
         let mut scheduler = ready();
         scheduler.note_reference(0x31, HOST);
         scheduler.note_reset(0x31);
-        assert!(!scheduler.releasable(HOST), "reset-pending list");
-        // The later submit consumes the list and its references.
+        assert!(
+            scheduler.releasable(HOST),
+            "a reset recording cannot reach the GPU"
+        );
         scheduler.note_submitted(1, 3, &[0x31], &[]);
-        assert!(!scheduler.releasable(HOST), "pending submission");
-        scheduler.note_completed(1, 3);
         assert!(scheduler.releasable(HOST));
     }
 

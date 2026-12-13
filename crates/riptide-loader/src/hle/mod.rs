@@ -22,6 +22,9 @@ pub(crate) mod fps;
 pub mod gameinput;
 pub(crate) mod gameinput_live;
 pub mod gpu_only;
+/// The one gate every write into a shader-visible host descriptor cell passes
+/// through (`docs/evidence/2026-12-13/records-slice4-review.md` F1).
+pub(crate) mod host_cells;
 pub mod image_patch;
 pub mod kernel;
 pub(crate) mod lock_order;

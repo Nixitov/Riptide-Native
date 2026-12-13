@@ -6901,6 +6901,31 @@ enum RecordCell {
     Rewritten,
 }
 
+/// The host resource the descriptor bytes of `cell` name, if any. Used when a
+/// write is refused: the bytes that stay in the cell must keep their resource
+/// alive until the list reading them is done.
+fn host_named_by_cell(cell: u64) -> Option<usize> {
+    if !desc_host_readable(cell as usize, 32) {
+        return None;
+    }
+    // SAFETY: the cell was checked readable for 32 bytes.
+    let words = unsafe { std::ptr::read_unaligned(cell as *const [u32; 8]) };
+    if let Some(host) = srv_descriptors()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&words)
+        .map(|record| record.host)
+        .filter(|&host| host != 0)
+    {
+        return Some(host);
+    }
+    let gpu = descriptor_gpu([words[0], words[1], words[2], words[3]])?;
+    let (pointer, _, _, _) = resource_covering_gpu(gpu, 1)?;
+    // SAFETY: the registry holds live wrappers.
+    let host = unsafe { (*pointer).host as usize };
+    (host != 0).then_some(host)
+}
+
 /// The key a record cell resolves to now: the record, how the shader reads it,
 /// the host resource its console address names *now*, and the placement epoch.
 fn record_cell_next(
@@ -6924,30 +6949,25 @@ fn record_cell_next(
 }
 
 /// Write a record's host descriptor into `host_cell`. Refused, and counted, when
-/// the scheduler cannot prove that no list that bound the cell can still read it:
-/// an in-place rewrite there is exactly the hazard that hung the GPU on
-/// 2026-12-13 (`docs/design/descriptor-records.md` §5). Returns whether bytes
-/// were written.
-fn write_record_cell(host_cell: u64, plan: HostCellPlan, kind: CellKind) -> bool {
-    if !descriptor_record::cell_unread(host_cell) {
-        // `inplace_inflight=` is the canary and must stay 0: a bind that would
-        // change a cell a live list reads is diverted to a window before it gets
-        // here (`record_window_bind`). A submit-time tail page cannot be diverted
-        // and lands in `deferred=`, with the bytes left alone so the list reading
-        // them never sees a change.
-        descriptor_record::DEFERRED.fetch_add(1, Ordering::Relaxed);
-        return false;
-    }
+/// the gate's permit was not writable: an in-place rewrite there is exactly the
+/// hazard that hung the GPU on 2026-12-13
+/// (`docs/design/descriptor-records.md` §5). Returns whether bytes were written.
+fn write_record_cell(
+    permit: &crate::hle::host_cells::Permit,
+    host_cell: u64,
+    plan: HostCellPlan,
+    kind: CellKind,
+) -> bool {
     debug_assert!(
-        descriptor_record::cell_unread(host_cell),
-        "in-place rewrite of a descriptor cell a live list may read"
+        !permit.writable()
+            || !crate::hle::release_scheduler::cell_named_by_submission(
+                crate::hle::host_cells::page_of(host_cell)
+            ),
+        "a writable permit names a page a submission on the GPU reads"
     );
-    let wrote = with_descriptor_write(|| apply_console_plan(host_cell, plan, kind));
-    if wrote && !descriptor_record::cell_unread(host_cell) {
-        // Unreachable by construction; the counter names the race if a future
-        // caller ever commits without asking, or a bind names the cell between
-        // the check and the write.
-        descriptor_record::INPLACE_INFLIGHT.fetch_add(1, Ordering::Relaxed);
+    let wrote = apply_plan_to_cell(permit, host_cell, plan, kind);
+    if wrote {
+        descriptor_record::REBUILDS.fetch_add(1, Ordering::Relaxed);
     }
     wrote
 }
@@ -6967,16 +6987,10 @@ fn resolve_record_cell(
     kind: CellKind,
     buffer_kind: Option<riptide_shader::emit::BufferKind>,
     list: usize,
+    permit: &crate::hle::host_cells::Permit,
 ) -> RecordCell {
-    let outcome = resolve_record_cell_unlisted(host_cell, title_words, kind, buffer_kind, list);
-    if outcome != RecordCell::NotOurs {
-        // Whatever this bind reads stays put until its fence completes.
-        crate::hle::release_scheduler::note_reference(
-            list,
-            descriptor_record::cell_guard(host_cell) as usize,
-        );
-    }
-    outcome
+    let _ = list;
+    resolve_record_cell_unlisted(host_cell, title_words, kind, buffer_kind, permit)
 }
 
 fn resolve_record_cell_unlisted(
@@ -6984,7 +6998,7 @@ fn resolve_record_cell_unlisted(
     title_words: [u32; 8],
     kind: CellKind,
     buffer_kind: Option<riptide_shader::emit::BufferKind>,
-    list: usize,
+    permit: &crate::hle::host_cells::Permit,
 ) -> RecordCell {
     if !desc_records_enabled() {
         return RecordCell::NotOurs;
@@ -7016,7 +7030,7 @@ fn resolve_record_cell_unlisted(
         return RecordCell::Unchanged;
     }
     let next = record_cell_next(&record, kind);
-    let recording = list != 0;
+    let recording = !permit.writable();
     match descriptor_record::rewrite(previous, next, recording) {
         descriptor_record::CellRewrite::Unchanged => {
             // The same view of the same resource: only the epoch moved.
@@ -7029,7 +7043,7 @@ fn resolve_record_cell_unlisted(
             return RecordCell::Unchanged;
         }
         descriptor_record::CellRewrite::NeedsWindow => {
-            // Two lists want different bytes of one cell. The bind path serves
+            // Two readers want different bytes of one cell. The bind path serves
             // such a range from a window (`record_window_bind`); a bind that
             // cannot (a submit-time tail page) reaches `write_record_cell`, which
             // refuses it. This counter names how often that is needed.
@@ -7037,19 +7051,29 @@ fn resolve_record_cell_unlisted(
         }
         descriptor_record::CellRewrite::InPlace => {}
     }
-    let unread = descriptor_record::cell_unread(host_cell);
     let plan = record_plan(&record, kind, buffer_kind);
-    let wrote = write_record_cell(host_cell, plan, kind);
-    if wrote || (matches!(plan, HostCellPlan::Null) && unread) {
+    let wrote = write_record_cell(permit, host_cell, plan, kind);
+    if wrote || (matches!(plan, HostCellPlan::Null) && permit.writable()) {
         // A view the device could not make is retried on the next bind (the title
         // page may still be uncommitted); a null answer is final for this epoch. A
-        // write the guard refused records no key either, so the next bind retries
+        // write the gate refused records no key either, so the next bind retries
         // it rather than believing the cell shows the new view.
         note_record_cell(host_cell, next);
     }
-    if wrote {
-        descriptor_record::REBUILDS.fetch_add(1, Ordering::Relaxed);
+    if !permit.writable() {
+        // The old bytes stay, and they name a host: it must outlive the list that
+        // is about to read them. Pin it so retirement cannot free it, and count
+        // the block per writer.
+        if let Some(host) = host_named_by_cell(host_cell) {
+            crate::hle::release_scheduler::pin(host);
+            descriptor_record::DEFERRED_STALE_HOST.fetch_add(1, Ordering::Relaxed);
+        }
+        descriptor_record::DEFERRED.fetch_add(1, Ordering::Relaxed);
     }
+    descriptor_record::RESOLVE_NS.fetch_add(
+        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     descriptor_record::RESOLVE_NS.fetch_add(
         u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         Ordering::Relaxed,
@@ -7352,14 +7376,12 @@ fn table_window_offset(record: HeapRecord, slot: usize, offset: u64, range: u64)
         }
         if desc_readable(from as usize, stride as usize) {
             // SAFETY: both cells were checked committed; the title cell is kept.
-            unsafe {
-                std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, stride as usize)
-            };
+            // The ring is written before the bind that reads it (see host_cells).
+            crate::hle::host_cells::ring_write_bytes(to, from as *const u8, stride as usize);
         } else {
             // A title cell we cannot read is served as a null descriptor: the
             // table must never keep a title offset past the bound host heap.
-            // SAFETY: the window cell was checked committed above.
-            unsafe { std::ptr::write_bytes(to as *mut u8, 0, stride as usize) };
+            crate::hle::host_cells::ring_zero(to, stride as usize);
             let nulls = NULL_CELLS.fetch_add(1, Ordering::Relaxed) + 1;
             if nulls <= 4 || nulls.is_multiple_of(4096) {
                 eprintln!(
@@ -7637,6 +7659,18 @@ fn mirror_table_range_typed(
     let write_base = window.unwrap_or(offset);
     let host_start = record.host_start.saturating_add(write_base);
     let range_len = count.saturating_mul(stride);
+    // One gate for the whole bind: every cell of the range is named against the
+    // recording list, so a writer can be refused when a list that bound one of
+    // them is still on the GPU. A window bind owns its cells and needs no page.
+    let permit = match window {
+        Some(_) => crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Mirror),
+        None => crate::hle::host_cells::name_range(
+            list,
+            host_start,
+            count,
+            host_increment(record.kind).max(1),
+        ),
+    };
     let probe_start = Instant::now();
     let title_runs = readable_runs(title_start, range_len);
     let host_runs = readable_runs(host_start, range_len);
@@ -7723,7 +7757,7 @@ fn mirror_table_range_typed(
             } else {
                 [0u32; 8]
             };
-            if resolve_record_cell(to, title_words, cell_kind, buffer_kind, list)
+            if resolve_record_cell(to, title_words, cell_kind, buffer_kind, list, &permit)
                 != RecordCell::NotOurs
             {
                 mirrored += 1;
@@ -7731,8 +7765,8 @@ fn mirror_table_range_typed(
             }
         }
         // SAFETY: both ranges were probed readable and distinct; the title
-        // cell is kept.
-        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, stride as usize) };
+        // cell is kept. The gate refuses a cell a live list reads.
+        crate::hle::host_cells::write_bytes(&permit, to, from as *const u8, stride as usize);
         // The title can write a console descriptor into its table itself (a
         // memcpy between heap locations). Replace it with the host descriptor
         // the same console bytes produced at creation. A cell that is already
@@ -7782,8 +7816,8 @@ fn mirror_table_range_typed(
                 // console cell would resolve there; only a range with no live
                 // backing stays null.
                 if let Some(moved) = redirect_retired_words(&host_words) {
-                    // SAFETY: the host cell was checked readable for 32 bytes.
-                    unsafe { std::ptr::write_unaligned(to as *mut [u32; 8], moved) };
+                    // The host cell was checked readable for 32 bytes.
+                    crate::hle::host_cells::write_words(&permit, to, moved);
                     // Record the redirected cell against the newest host, so a
                     // later retirement of that host redirects these bytes too.
                     let moved_va = u64::from(moved[0]) | (u64::from(moved[1]) << 32);
@@ -7797,8 +7831,8 @@ fn mirror_table_range_typed(
                         note_shadow_cell(from, to, host);
                     }
                 } else {
-                    // SAFETY: the host cell was checked readable for 32 bytes.
-                    unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
+                    // The host cell was checked readable for 32 bytes.
+                    crate::hle::host_cells::zero(&permit, to, 32);
                 }
             } else if !known_host {
                 let mut console = [0u32; DESC_KEY_BYTES / 4];
@@ -7818,14 +7852,15 @@ fn mirror_table_range_typed(
                         cell_kind,
                         cell_offset,
                         buffer_kind,
+                        &permit,
                     )
                     && record.kind == 0
                     && cell >= declared
                 {
-                    // SAFETY: the host cell was checked readable for 32
-                    // bytes; a widened cell that is not a descriptor must
-                    // not keep console bytes the GPU would misread.
-                    unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
+                    // The host cell was checked readable for 32 bytes; a widened
+                    // cell that is not a descriptor must not keep console bytes
+                    // the GPU would misread.
+                    crate::hle::host_cells::zero(&permit, to, 32);
                 }
             } else {
                 crate::hle::cpu_profile::note_tail_skip_known();
@@ -8260,9 +8295,18 @@ fn sync_tail_binds() {
                 bind.offset.saturating_add(cell.saturating_mul(stride)),
             ));
             if desc_readable(at as usize, 32) {
-                // SAFETY: the host cell was checked readable; a zero cell is
-                // the null descriptor.
-                with_descriptor_write(|| unsafe { std::ptr::write_bytes(at as *mut u8, 0, 32) });
+                // A zero cell is the null descriptor; the gate holds the write
+                // permission for the skip path's cells too.
+                let permit = crate::hle::host_cells::permit(
+                    bind.list,
+                    at,
+                    1,
+                    host_increment(record.kind).max(1),
+                    crate::hle::host_cells::Writer::Tail,
+                );
+                with_descriptor_write(|| {
+                    crate::hle::host_cells::zero(&permit, at, 32);
+                });
             }
         }
     }
@@ -8407,10 +8451,26 @@ fn sync_tail_page(
         let host_cell = record
             .host_start
             .saturating_add(host_offset(record, page - record.start + cell * stride));
+        // The pre-submit sync writes the page the binder already named: its own
+        // recording has not reached the GPU, so it is ignored; every other reader
+        // still blocks the write (the bytes the in-flight list reads must not move).
+        let permit = crate::hle::host_cells::permit(
+            list,
+            host_cell,
+            1,
+            host_increment(record.kind).max(1),
+            crate::hle::host_cells::Writer::Tail,
+        );
+        if !permit.writable() {
+            crate::hle::cpu_profile::note_tail_skip_unreadable();
+            continue;
+        }
         if desc_records_enabled() {
             // A record resolves before the byte compare: its bytes do not change
             // when the console resource is re-placed, only its answer does.
-            if resolve_record_cell(host_cell, words, kind, declared, list) != RecordCell::NotOurs {
+            if resolve_record_cell(host_cell, words, kind, declared, list, &permit)
+                != RecordCell::NotOurs
+            {
                 translated += 1;
                 continue;
             }
@@ -8426,7 +8486,7 @@ fn sync_tail_page(
             continue;
         }
         crate::hle::cpu_profile::note_tail_cell_changed();
-        let plan = write_tail_cell(host_cell, words, kind, declared, in_table);
+        let plan = write_tail_cell(host_cell, words, kind, declared, in_table, &permit);
         if watched_cell {
             let mut written = [0u32; 8];
             if desc_host_readable(host_cell as usize, 32) {
@@ -8471,6 +8531,7 @@ fn write_tail_cell(
     kind: CellKind,
     declared: Option<riptide_shader::emit::BufferKind>,
     in_table: bool,
+    permit: &crate::hle::host_cells::Permit,
 ) -> HostCellPlan {
     // The plan takes the content-map and SRV-record locks (rank 50), above
     // DESC_WRITE_LOCK's rank, so it runs before the lock.
@@ -8479,6 +8540,13 @@ fn write_tail_cell(
     log_plan_probe(&words, host_cell, kind, host_cell, declared, plan);
     note_tail_plan(plan);
     crate::hle::cpu_profile::note_tail_decode(micros(decode_start.elapsed()));
+    if !permit.writable() {
+        // The page belongs to a list that is still on the GPU: the bytes it reads
+        // must not move, and the host they name must stay alive (the caller's
+        // `deferred_stale_host` reference).
+        apply_plan_to_cell(permit, host_cell, plan, kind);
+        return plan;
+    }
     // Commit and check the cell before taking DESC_WRITE_LOCK: the commit may
     // take the title-map read guard, and the lock order is title-map (10)
     // before DESC (20). Nothing under DESC may queue behind a title-map writer.
@@ -8489,7 +8557,7 @@ fn write_tail_cell(
     let lock_start = Instant::now();
     with_descriptor_write(|| {
         crate::hle::cpu_profile::note_tail_lock_wait(micros(lock_start.elapsed()));
-        write_tail_cell_locked(host_cell, plan, kind, in_table);
+        write_tail_cell_locked(host_cell, plan, kind, in_table, permit);
     });
     plan
 }
@@ -8513,7 +8581,13 @@ fn note_tail_plan(plan: HostCellPlan) {
     }
 }
 
-fn write_tail_cell_locked(host_cell: u64, plan: HostCellPlan, kind: CellKind, in_table: bool) {
+fn write_tail_cell_locked(
+    host_cell: u64,
+    plan: HostCellPlan,
+    kind: CellKind,
+    in_table: bool,
+    permit: &crate::hle::host_cells::Permit,
+) {
     let device = desc_host_device() as *mut c_void;
     // `write_tail_cell` committed and checked the cell before the lock; the
     // locked section must not take the title-map guard.
@@ -8526,7 +8600,7 @@ fn write_tail_cell_locked(host_cell: u64, plan: HostCellPlan, kind: CellKind, in
         return;
     }
     let create_start = Instant::now();
-    let wrote = apply_console_plan(host_cell, plan, kind);
+    let wrote = apply_plan_to_cell(permit, host_cell, plan, kind);
     crate::hle::cpu_profile::note_tail_create(micros(create_start.elapsed()));
     // A changed cell outside every recorded table that is not a descriptor is
     // neighbour data on the page, not a table entry: leave the host cell alone
@@ -8765,8 +8839,8 @@ fn reset_record_window(record: HeapRecord, window: WindowBind) {
             .saturating_add(cell.saturating_mul(stride));
         cleared.push(to);
         if desc_readable(to as usize, 32) {
-            // SAFETY: desc_readable checked the 32-byte window cell.
-            unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
+            // The ring cell is zeroed before the bind that reads it.
+            crate::hle::host_cells::ring_zero(to, 32);
         }
     }
     let mut keys = record_cell_keys()
@@ -9492,18 +9566,23 @@ mod descriptor_record_tests {
         // A unique queue id keeps this test out of every other test's fence.
         let queue = 0x5eed_0a0ausize;
         let cell = host as u64;
-        resolve_record_cell(cell, words, CellKind::Srv, None, list);
+        // The bind path names the pages of the range; `name_range` is that gate.
+        let first = crate::hle::host_cells::name_range(list, cell, 1, 32);
+        assert!(first.writable(), "the bind's own recording cannot read yet");
+        resolve_record_cell(cell, words, CellKind::Srv, None, list, &first);
         let before = unsafe { *host };
         // A's submission is on the GPU and its fence has not completed.
         crate::hle::release_scheduler::note_submitted(queue, 7, &[list], &[]);
-        assert!(!descriptor_record::cell_unread(cell), "A reads the cell");
+        let named =
+            crate::hle::host_cells::permit(0, cell, 1, 32, crate::hle::host_cells::Writer::Record);
+        assert!(!named.writable(), "A reads the cell's page");
         // A re-placement invalidates every resolved cell.
         PLACEMENT_EPOCH.fetch_add(1, Ordering::Relaxed);
         let deferred = descriptor_record::DEFERRED.load(Ordering::Relaxed);
         let rebuilds = descriptor_record::REBUILDS.load(Ordering::Relaxed);
         // The next bind (no list of its own: the tail path's shape) must not
         // change k while A reads it.
-        resolve_record_cell(cell, words, CellKind::Srv, None, 0);
+        resolve_record_cell(cell, words, CellKind::Srv, None, 0, &named);
         assert_eq!(
             unsafe { *host },
             before,
@@ -9525,15 +9604,24 @@ mod descriptor_record_tests {
         );
         // A's fence completes: the cell may be rewritten again.
         crate::hle::release_scheduler::note_completed(queue, 7);
-        assert!(descriptor_record::cell_unread(cell));
+        assert!(
+            crate::hle::host_cells::permit(0, cell, 1, 32, crate::hle::host_cells::Writer::Record)
+                .writable()
+        );
         let refused = descriptor_record::DEFERRED.load(Ordering::Relaxed);
-        resolve_record_cell(cell, words, CellKind::Srv, None, 0);
+        let after =
+            crate::hle::host_cells::permit(0, cell, 1, 32, crate::hle::host_cells::Writer::Record);
+        resolve_record_cell(cell, words, CellKind::Srv, None, 0, &after);
         assert_eq!(
             descriptor_record::DEFERRED.load(Ordering::Relaxed),
             refused,
             "the write is no longer refused once the fence proves A is retired"
         );
         RECORDS_TEST_ON.store(false, Ordering::Relaxed);
+    }
+
+    fn open_permit() -> crate::hle::host_cells::Permit {
+        crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Record)
     }
 
     #[test]
@@ -9545,16 +9633,16 @@ mod descriptor_record_tests {
         // An entry record has no writer yet: it resolves to null, and the key is
         // kept so the next bind does not resolve it again.
         assert_eq!(
-            resolve_record_cell(host as u64, words, CellKind::Srv, None, 0),
+            resolve_record_cell(host as u64, words, CellKind::Srv, None, 0, &open_permit()),
             RecordCell::Rewritten
         );
         assert_eq!(
-            resolve_record_cell(host as u64, words, CellKind::Srv, None, 0),
+            resolve_record_cell(host as u64, words, CellKind::Srv, None, 0, &open_permit()),
             RecordCell::Unchanged
         );
         RECORDS_TEST_ON.store(false, Ordering::Relaxed);
         assert_eq!(
-            resolve_record_cell(host as u64, words, CellKind::Srv, None, 0),
+            resolve_record_cell(host as u64, words, CellKind::Srv, None, 0, &open_permit()),
             RecordCell::NotOurs,
             "the switch is off"
         );
@@ -9669,7 +9757,8 @@ mod descriptor_record_tests {
             dst as u64,
             CellKind::Cbv,
             0x165ef00,
-            None
+            None,
+            &crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Mirror)
         ));
         assert_eq!(
             NULL_PLAN_CELLS.load(Ordering::Relaxed),
@@ -9901,7 +9990,14 @@ mod descriptor_record_tests {
             0,
         ];
         assert_eq!(
-            resolve_record_cell(host as u64, composite, CellKind::Srv, None, 0),
+            resolve_record_cell(
+                host as u64,
+                composite,
+                CellKind::Srv,
+                None,
+                0,
+                &open_permit()
+            ),
             RecordCell::NotOurs
         );
     }
@@ -10763,11 +10859,22 @@ fn null_cells_naming_with(host: usize, write_cells: bool) -> u64 {
             let Some(null) = null_cell_words(current, named.words) else {
                 continue;
             };
-            // SAFETY: the same 32-byte cell, now the null descriptor.
-            with_descriptor_write(|| unsafe {
-                std::ptr::write_unaligned(cell as *mut [u32; 8], null)
-            });
-            nulled += 1;
+            // A cell a live list reads may not be nulled under it; the host then
+            // stays pinned (the caller defers the free, see `retire_title_backing`).
+            let permit = crate::hle::host_cells::permit(
+                CURRENT_LIST.with(|cell| cell.get()),
+                cell,
+                1,
+                1,
+                crate::hle::host_cells::Writer::Retirement,
+            );
+            let wrote =
+                with_descriptor_write(|| crate::hle::host_cells::write_words(&permit, cell, null));
+            if wrote {
+                nulled += 1;
+            } else {
+                crate::hle::release_scheduler::pin(host);
+            }
         }
     }
     if nulled > 0 {
@@ -12182,13 +12289,25 @@ fn resolve_copied_records(
         descriptor_record::RESOLVES.fetch_add(1, Ordering::Relaxed);
         let kind = CellKind::Cbv;
         let plan = record_plan(&record, kind, None);
-        let wrote = with_descriptor_write(|| apply_console_plan(to, plan, kind));
+        // One gate for the whole destination range: a copy into a page a live
+        // list reads is deferred, never written under it.
+        let permit = crate::hle::host_cells::permit(
+            CURRENT_LIST.with(|cell| cell.get()),
+            dst_host,
+            count,
+            dst_stride,
+            crate::hle::host_cells::Writer::Copy,
+        );
+        if !permit.writable() {
+            crate::hle::host_cells::note_blocked(permit.writer());
+            return;
+        }
+        let wrote = apply_plan_to_cell(&permit, to, plan, kind);
         if wrote {
             descriptor_record::REBUILDS.fetch_add(1, Ordering::Relaxed);
         } else {
             // Never leave a record where the GPU reads a descriptor.
-            // SAFETY: the destination cell was checked readable for 32 bytes.
-            unsafe { std::ptr::write_bytes(to as *mut u8, 0, 32) };
+            crate::hle::host_cells::zero(&permit, to, 32);
             descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -12215,12 +12334,14 @@ fn copy_record_cells(
     let dst_stride = u64::from(dst_record.stride);
     for index in 0..count {
         let from = src.saturating_add(index.saturating_mul(src_stride));
-        let to = dst.saturating_add(index.saturating_mul(dst_stride));
-        if !desc_readable(from as usize, 32) || !desc_readable(to as usize, 32) {
+        // The destination is the title's own cell (the console heap), never a
+        // shader-visible host cell: this copy is what the console API does.
+        let title_to = dst.saturating_add(index.saturating_mul(dst_stride));
+        if !desc_readable(from as usize, 32) || !desc_readable(title_to as usize, 32) {
             continue;
         }
         // SAFETY: both cells were checked readable for 32 bytes.
-        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, 32) };
+        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, title_to as *mut u8, 32) };
     }
 }
 
@@ -13013,6 +13134,27 @@ fn copy_host_bytes(dst: u64, words: [u32; 8]) -> bool {
     true
 }
 
+/// Apply a resolved descriptor plan to host cell `cell`. The plan's own create is
+/// the only place a host view is written into a cell; it is reachable only through
+/// this function, which asks the gate first
+/// (`host_cells::the_only_host_cell_writers_are_this_gate`).
+fn apply_plan_to_cell(
+    permit: &crate::hle::host_cells::Permit,
+    cell: u64,
+    plan: HostCellPlan,
+    kind: CellKind,
+) -> bool {
+    if !permit.writable() {
+        crate::hle::host_cells::note_blocked(permit.writer());
+        return false;
+    }
+    let wrote = with_descriptor_write(|| apply_console_plan(cell, plan, kind));
+    if wrote {
+        crate::hle::host_cells::note_written(cell);
+    }
+    wrote
+}
+
 /// Write a plan at `dst`; the caller holds `DESC_WRITE_LOCK`. True when a
 /// non-null view was written.
 fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
@@ -13350,12 +13492,20 @@ fn translate_mirrored_cell(
     kind: CellKind,
     offset: u64,
     buffer_kind: Option<riptide_shader::emit::BufferKind>,
+    permit: &crate::hle::host_cells::Permit,
 ) -> bool {
     let plan = translate_console_cell(console, kind, buffer_kind);
     log_plan_probe(console, dst, kind, offset, buffer_kind, plan);
+    // One gate for every plan: the cell must be provably unread before its bytes
+    // change. A refused plan leaves the old bytes (the submitting list reads them).
+    if !permit.writable() {
+        crate::hle::cpu_profile::note_desc_translate_miss();
+        return false;
+    }
+    let write = |cell: u64| apply_plan_to_cell(permit, cell, plan, kind);
     match plan {
         HostCellPlan::Copy(_) => {
-            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            let wrote = write(dst);
             if wrote {
                 crate::hle::cpu_profile::note_desc_translate_hit();
             } else {
@@ -13364,17 +13514,17 @@ fn translate_mirrored_cell(
             }
             wrote
         }
-        HostCellPlan::HostBytes(_) => with_descriptor_write(|| apply_console_plan(dst, plan, kind)),
+        HostCellPlan::HostBytes(_) => write(dst),
         HostCellPlan::Rebuild(..) => {
             crate::hle::cpu_profile::note_desc_decode_buffer();
-            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            let wrote = write(dst);
             if !wrote {
                 crate::hle::cpu_profile::note_desc_decode_no_resource();
             }
             wrote
         }
-        HostCellPlan::SrvRecord(record) => {
-            let wrote = with_descriptor_write(|| create_srv_record_view(dst, &record));
+        HostCellPlan::SrvRecord(_) => {
+            let wrote = write(dst);
             if wrote {
                 crate::hle::cpu_profile::note_desc_srv_record_hit();
             } else {
@@ -13396,7 +13546,7 @@ fn translate_mirrored_cell(
                 resolved.offset,
                 resolved.size
             ));
-            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            let wrote = write(dst);
             if !wrote {
                 crate::hle::cpu_profile::note_desc_decode_no_resource();
             }
@@ -13408,7 +13558,7 @@ fn translate_mirrored_cell(
                 "kind=entry-srv resource={pointer:#x}",
                 pointer = pointer
             ));
-            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            let wrote = write(dst);
             if !wrote {
                 crate::hle::cpu_profile::note_desc_decode_no_resource();
             }
@@ -13420,7 +13570,7 @@ fn translate_mirrored_cell(
                 "kind=entry-uav resource={pointer:#x}",
                 pointer = pointer
             ));
-            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            let wrote = write(dst);
             if !wrote {
                 crate::hle::cpu_profile::note_desc_decode_no_resource();
             }
@@ -13434,7 +13584,7 @@ fn translate_mirrored_cell(
                 "kind=buffer base={:#x} stride={} records={} fmt={} gpu_resource={located:?}",
                 buffer.base, buffer.stride, buffer.num_records, buffer.format
             ));
-            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            let wrote = write(dst);
             if !wrote {
                 crate::hle::cpu_profile::note_desc_decode_no_resource();
             }
@@ -13449,7 +13599,7 @@ fn translate_mirrored_cell(
             log_decoded_descriptor(format_args!(
                 "kind=constant base={address:#x} size={size} shader={buffer_kind:?}"
             ));
-            let wrote = with_descriptor_write(|| apply_console_plan(dst, plan, kind));
+            let wrote = write(dst);
             if !wrote {
                 crate::hle::cpu_profile::note_desc_decode_no_resource();
             }
@@ -13463,7 +13613,7 @@ fn translate_mirrored_cell(
             // Never leave the previous descriptor in a declared cell: it may be of
             // another type (the GBV 939 class: an SRV left where the shader reads a
             // CBV). A null of the *declared* kind is what the slot must hold.
-            null_plan_requested(dst, kind);
+            null_plan_requested(dst, kind, permit);
             false
         }
     }
@@ -13492,7 +13642,7 @@ fn null_view_kind(kind: CellKind) -> NullView {
 /// Replace whatever the cell held with a null view of `kind`. A cell the title
 /// rewrites to something undecodable must not keep a descriptor of another type:
 /// GPU-based validation names exactly that (id=939, SRV in the heap read as a CBV).
-fn null_plan_requested(dst: u64, kind: CellKind) {
+fn null_plan_requested(dst: u64, kind: CellKind, permit: &crate::hle::host_cells::Permit) {
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
         eprintln!(
@@ -13504,8 +13654,11 @@ fn null_plan_requested(dst: u64, kind: CellKind) {
     if device == 0 {
         return;
     }
-    // The host cell write is a device call into the shared visible heap: same lock
-    // as every other cell write.
+    // The host cell write is a device call into the shared visible heap: same
+    // gate and the same lock as every other cell write.
+    if !permit.writable() {
+        return;
+    }
     with_descriptor_write(|| {
         if !desc_host_readable(dst as usize, 32) {
             return;
@@ -13680,6 +13833,7 @@ mod desc_translate_tests {
             CellKind::Srv,
             0,
             None,
+            &crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Mirror),
         ));
         write_host_cell(dst.as_mut_ptr() as u64, entry);
         assert_eq!(dst, canonical);
@@ -14270,6 +14424,7 @@ mod desc_translate_tests {
             CellKind::Cbv,
             Some(riptide_shader::emit::BufferKind::Cbv),
             true,
+            &crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Tail),
         );
         assert_eq!(
             crate::hle::cpu_profile::TAIL_PLAN_IMAGE.load(std::sync::atomic::Ordering::Relaxed),
@@ -14317,6 +14472,7 @@ mod desc_translate_tests {
             CellKind::Cbv,
             Some(riptide_shader::emit::BufferKind::Cbv),
             true,
+            &crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Tail),
         );
         assert_eq!(
             crate::hle::cpu_profile::TAIL_PLAN_SRV_RECORD
@@ -14473,6 +14629,7 @@ mod desc_translate_tests {
             CellKind::Srv,
             0x100,
             None,
+            &crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Mirror),
         ));
         let after =
             crate::hle::cpu_profile::DESC_TRANSLATE_MISS.load(std::sync::atomic::Ordering::Relaxed);
@@ -19003,18 +19160,32 @@ extern "system" fn copy_descriptors(
             // Host descriptors are copied whole: the host increment, not the
             // console stride the index above is in.
             let bytes = count.saturating_mul(host_stride(src_record));
+            let permit = crate::hle::host_cells::permit(
+                CURRENT_LIST.with(|cell| cell.get()),
+                dst_host[range],
+                count,
+                host_stride(dst_record),
+                crate::hle::host_cells::Writer::Copy,
+            );
+            if !permit.writable() {
+                // The destination belongs to a list that is still on the GPU: the
+                // copy is deferred, never written under it (the destination keeps
+                // the bytes the live list reads).
+                crate::hle::host_cells::note_blocked(permit.writer());
+                continue;
+            }
             if bytes != 0
                 && desc_readable(src_host_range as usize, bytes as usize)
                 && desc_readable(dst_host[range] as usize, bytes as usize)
             {
-                // SAFETY: both descriptor ranges were checked readable.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src_host_range as *const u8,
-                        dst_host[range] as *mut u8,
-                        bytes as usize,
-                    )
-                };
+                // Both descriptor ranges were checked readable; the gate holds
+                // the write permission.
+                crate::hle::host_cells::write_bytes(
+                    &permit,
+                    dst_host[range],
+                    src_host_range as *const u8,
+                    bytes as usize,
+                );
             }
         }
         let total = DESC_CPU_COPY.fetch_add(1, Ordering::Relaxed) + 1;
