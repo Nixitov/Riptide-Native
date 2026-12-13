@@ -1071,6 +1071,7 @@ mod tail_sync_tests {
             list: 0x51,
             srv_cells: None,
             uav_cells: None,
+            permit: crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Tail),
         }
     }
 
@@ -7486,7 +7487,18 @@ fn mirror_table_range(
     count: u64,
     declared: u64,
 ) -> (u64, Vec<u64>) {
-    mirror_table_range_typed(record, offset, count, declared, None, None, &[], None, 0)
+    mirror_table_range_typed(
+        record,
+        offset,
+        count,
+        declared,
+        None,
+        None,
+        &[],
+        None,
+        0,
+        None,
+    )
 }
 
 /// The readable sub-runs of `[address, address+len)`: one probe per region (a
@@ -7690,12 +7702,19 @@ fn mirror_table_range_typed(
     buffer_kinds: &[(u32, riptide_shader::emit::BufferKind)],
     window: Option<u64>,
     list: usize,
+    // The permit the caller already holds for these cells: the pre-submit tail
+    // sync's, inherited from the bind (review F6), and the ring's for a window
+    // bind. `None` means this is a bind: it names the range itself, once.
+    permit: Option<crate::hle::host_cells::Permit>,
 ) -> (u64, Vec<u64>) {
     // Computed before the title-map guard: the scheduler mutex may not be taken
     // while a game lock is held (the 2026-12-13 ABBA).
-    let permit = match window {
-        Some(_) => crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Mirror),
-        None => crate::hle::host_cells::name_range(
+    let permit = match (window, permit) {
+        (Some(_), _) => {
+            crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Mirror)
+        }
+        (None, Some(inherited)) => inherited,
+        (None, None) => crate::hle::host_cells::name_range(
             list,
             record.host_start.saturating_add(offset),
             count,
@@ -7960,9 +7979,11 @@ fn mirror_table_range_typed(
         );
     }
     adopt_mirrored_cells(&mirrored_cells);
-    if window.is_none() {
+    if window.is_none() && permit.writable() {
         // A window bind's bytes belong to that window's signature, not to this
-        // console range: the range cache must not claim they are up to date.
+        // console range: the range cache must not claim they are up to date. A
+        // refused range is not up to date either: remembering it would make every
+        // later bind skip cells that still hold the old bytes (review F6's shape).
         mirror_range_remember(
             offset,
             count,
@@ -8184,6 +8205,11 @@ struct TailBind {
     srv_cells: Option<Vec<u16>>,
     /// The table's UAV cells: written by the shader, never rebuilt as read-only.
     uav_cells: Option<Vec<u16>>,
+    /// The gate's answer at the bind: may this range be written in place? The
+    /// submit-time sync inherits it instead of asking the scheduler (review F6):
+    /// the submit path may not take that mutex (the 2026-12-13 stall), and the
+    /// bind is the only place the question can be asked safely.
+    permit: crate::hle::host_cells::Permit,
 }
 
 const TAIL_BIND_CAP: usize = 64;
@@ -8320,6 +8346,12 @@ fn sync_tail_binds() {
         }
         let stride = u64::from(record.stride.max(1));
         let mirror_start = Instant::now();
+        // The bind's own gate answer, retagged for the tail's blocked counter:
+        // the submit path asks nothing (`without_cell_queries` is gone).
+        let permit = crate::hle::host_cells::Permit::from_writable(
+            bind.permit.writable(),
+            crate::hle::host_cells::Writer::Tail,
+        );
         let (mirrored, skipped) = mirror_table_range_typed(
             record,
             bind.offset,
@@ -8330,6 +8362,7 @@ fn sync_tail_binds() {
             &[],
             None,
             bind.list,
+            Some(permit),
         );
         crate::hle::cpu_profile::note_tail_mirror(micros(mirror_start.elapsed()));
         cells += mirrored;
@@ -8346,6 +8379,7 @@ fn sync_tail_binds() {
                 bind.srv_cells.as_deref(),
                 bind.uav_cells.as_deref(),
                 bind.list,
+                permit,
             );
         }
         let span_cells = u64::from(record.logical_count);
@@ -8364,14 +8398,8 @@ fn sync_tail_binds() {
             ));
             if desc_readable(at as usize, 32) {
                 // A zero cell is the null descriptor; the gate holds the write
-                // permission for the skip path's cells too.
-                let permit = crate::hle::host_cells::permit(
-                    bind.list,
-                    at,
-                    1,
-                    host_increment(record.kind).max(1),
-                    crate::hle::host_cells::Writer::Tail,
-                );
+                // permission for the skip path's cells too, and it is the bind's
+                // (inherited), not a fresh query from the submit path.
                 with_descriptor_write(|| {
                     crate::hle::host_cells::zero(&permit, at, 32);
                 });
@@ -8420,6 +8448,7 @@ fn sync_tail_page(
     srv_cells: Option<&[u16]>,
     uav_cells: Option<&[u16]>,
     list: usize,
+    permit: crate::hle::host_cells::Permit,
 ) {
     let stride = u64::from(record.stride.max(1));
     if stride != 32 {
@@ -8519,16 +8548,9 @@ fn sync_tail_page(
         let host_cell = record
             .host_start
             .saturating_add(host_offset(record, page - record.start + cell * stride));
-        // The pre-submit sync writes the page the binder already named: its own
-        // recording has not reached the GPU, so it is ignored; every other reader
-        // still blocks the write (the bytes the in-flight list reads must not move).
-        let permit = crate::hle::host_cells::permit(
-            list,
-            host_cell,
-            1,
-            host_increment(record.kind).max(1),
-            crate::hle::host_cells::Writer::Tail,
-        );
+        // The pre-submit sync writes the page the binder already named: it takes
+        // the bind's answer (review F6) instead of asking the scheduler, which the
+        // submit path may not do (the 2026-12-13 stall).
         if !permit.writable() {
             crate::hle::cpu_profile::note_tail_skip_unreadable();
             continue;
@@ -9126,6 +9148,15 @@ fn mirror_bound_table(
     } else if tail_bind_in_place(record, offset, range) {
         // A window-served bind is not re-synced at submit: its cells belong to the
         // window, and the pre-submit pass can only reach console-index cells.
+        // The bind's gate answer travels with it: the submit-time sync inherits it
+        // and never asks the scheduler itself (review F6).
+        let permit = crate::hle::host_cells::permit(
+            this as usize,
+            record.host_start.saturating_add(offset),
+            range,
+            host_increment(record.kind).max(1),
+            crate::hle::host_cells::Writer::Tail,
+        );
         tail_binds()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -9137,6 +9168,7 @@ fn mirror_bound_table(
                 list: this as usize,
                 srv_cells: srv_cells.clone(),
                 uav_cells: uav_cells.clone(),
+                permit,
             });
     }
     {
@@ -9256,6 +9288,7 @@ fn mirror_bound_table(
             &buffer_kinds,
             Some(window.offset),
             this as usize,
+            None,
         )
     } else if cached {
         (0, Vec::new())
@@ -9270,6 +9303,7 @@ fn mirror_bound_table(
             &buffer_kinds,
             None,
             this as usize,
+            None,
         )
     };
     static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -9796,6 +9830,7 @@ mod descriptor_record_tests {
                 &[],
                 Some(window.offset),
                 list,
+                None,
             );
             assert_eq!(mirrored, 2, "both cells were written: {skipped:?}");
             assert_eq!(
@@ -9955,6 +9990,98 @@ mod descriptor_record_tests {
         assert!(
             crate::hle::release_scheduler::unread(STALE as u64),
             "and it is free once that list's fence completes"
+        );
+    }
+
+    /// A test buffer 64 KiB aligned, so the tail page probe sees a whole page.
+    fn page_buffer() -> &'static mut [u8] {
+        let layout = std::alloc::Layout::from_size_align(
+            2 * TAIL_PAGE_BYTES as usize,
+            TAIL_PAGE_BYTES as usize,
+        )
+        .expect("a page layout");
+        // SAFETY: a non-zero layout; the block is leaked for the test process.
+        let at = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!at.is_null(), "a page-aligned buffer");
+        // SAFETY: the block is live for the rest of the process.
+        unsafe { std::slice::from_raw_parts_mut(at, 2 * TAIL_PAGE_BYTES as usize) }
+    }
+
+    fn put_words(bytes: &mut [u8], at: usize, words: [u32; 8]) {
+        for (index, word) in words.iter().enumerate() {
+            bytes[at + index * 4..at + index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn get_words(bytes: &[u8], at: usize) -> [u32; 8] {
+        let mut words = [0u32; 8];
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = u32::from_le_bytes(
+                bytes[at + index * 4..at + index * 4 + 4]
+                    .try_into()
+                    .expect("four bytes"),
+            );
+        }
+        words
+    }
+
+    /// The pre-submit tail sync has no gate query of its own (review F6): it takes
+    /// the permit its bind took. A bind whose page a submission reads must stay
+    /// unwritten at submit time, when that submission is still on the GPU.
+    #[test]
+    fn a_tail_sync_writes_only_what_its_bind_was_allowed_to_write() {
+        let _guard = setup();
+        let title = page_buffer();
+        let host = page_buffer();
+        let mut record = heap(title.as_ptr() as u64);
+        record.host_start = host.as_ptr() as u64;
+        // Past the backed shadow, inside the host heap and outside the ring: the
+        // shape the pre-submit sync exists for.
+        record.shadow_count = 1;
+        record.logical_count = 512;
+        record.host_count = 512;
+        let title_words = [0x1111_1111u32; 8];
+        let host_words = [0x2222_2222u32; 8];
+        put_words(title, 0, title_words);
+        put_words(host, 0, host_words);
+        let bind = |permit| TailBind {
+            record,
+            offset: 0,
+            count: 4,
+            declared: 4,
+            list: 0x5eed_0f01,
+            srv_cells: None,
+            uav_cells: None,
+            permit,
+        };
+        // The bind was refused: another list's submission reads its page.
+        tail_binds()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .note(bind(crate::hle::host_cells::Permit::from_writable(
+                false,
+                crate::hle::host_cells::Writer::Tail,
+            )));
+        sync_tail_binds();
+        assert_eq!(
+            get_words(host, 0),
+            host_words,
+            "a refused bind is not written at submit time"
+        );
+        // The same bind, allowed: the test can see a write, so the assertion above
+        // is not vacuous.
+        tail_binds()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .note(bind(crate::hle::host_cells::Permit::from_writable(
+                true,
+                crate::hle::host_cells::Writer::Tail,
+            )));
+        sync_tail_binds();
+        assert_eq!(
+            get_words(host, 0),
+            title_words,
+            "an allowed bind is written at submit time"
         );
     }
 
@@ -23272,10 +23399,10 @@ fn execute_lists(
         );
     }
     // A tail cell may have been written after the bind and before this submit;
-    // the GPU must see the title's current cell, not the bind's. The sync names
-    // no page: the scheduler mutex is not taken on the submit path (that
-    // acquisition stalled the boot; the bind already decided for this list).
-    crate::hle::release_scheduler::without_cell_queries(sync_tail_binds);
+    // the GPU must see the title's current cell, not the bind's. The sync takes
+    // the bind's gate answer: the scheduler mutex is not taken on the submit path
+    // (that acquisition stalled the boot; the bind already decided for this list).
+    sync_tail_binds();
     bracket_call(device, "Queue.ExecuteCommandLists", || {
         // SAFETY: the host queue and the host lists are live; the lists are closed.
         unsafe { execute(host, count, host_lists.as_ptr()) }

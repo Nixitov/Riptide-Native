@@ -273,57 +273,26 @@ pub(crate) fn note_reference(list: usize, host: usize) {
 }
 
 /// `list` bound descriptor cells on each of `pages`; `count` is the cells of
-/// that page the range covers. Inside [`without_cell_queries`] nothing is
-/// recorded: that path may not take the scheduler mutex.
+/// that page the range covers.
 pub(crate) fn note_cell_pages(list: usize, pages: &[(u64, u32)]) {
-    if CELL_QUERIES_OFF.with(std::cell::Cell::get) {
-        return;
-    }
     scheduler()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .note_cell_pages(list as u64, pages);
 }
 
-/// Whether a cell may be rewritten in place. Inside [`without_cell_queries`] the
-/// answer is "yes": the pre-submit tail sync must not take the scheduler mutex
-/// (that acquisition is what stalled the 2026-12-13 boot; the bind already took
-/// the decision for the list being submitted).
+/// Whether a cell may be rewritten in place. The pre-submit tail sync does not
+/// ask: it inherits the bind's answer ([`crate::hle::host_cells::Permit`]), because
+/// taking this mutex from the submit path is what stalled the 2026-12-13 boot.
 pub(crate) fn cell_unread(page: u64) -> bool {
-    if CELL_QUERIES_OFF.with(std::cell::Cell::get) {
-        return true;
-    }
     scheduler()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .cell_unread(page)
 }
 
-thread_local! {
-    /// Set around a path that may not take the scheduler mutex: see
-    /// [`without_cell_queries`]. Per thread, so another thread's binds are
-    /// unaffected.
-    static CELL_QUERIES_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Run `f` with cell queries answered "writable" (see [`cell_unread`]).
-pub(crate) fn without_cell_queries<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CELL_QUERIES_OFF.with(|off| off.set(self.0));
-        }
-    }
-    let was = CELL_QUERIES_OFF.with(|off| off.replace(true));
-    let _restore = Restore(was);
-    f()
-}
-
 /// The same, ignoring `list`'s own not-yet-submitted recording.
 pub(crate) fn cell_unread_except(list: usize, page: u64) -> bool {
-    if CELL_QUERIES_OFF.with(std::cell::Cell::get) {
-        return true;
-    }
     scheduler()
         .lock()
         .unwrap_or_else(|error| error.into_inner())

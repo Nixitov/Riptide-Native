@@ -116,7 +116,6 @@ impl Permit {
 
     /// A permit from a decision taken earlier, for a path that must not take the
     /// scheduler mutex (the pre-submit tail sync inherits the bind's answer).
-    #[allow(dead_code)] // kept for the tail-sync inheritance (F6)
     pub(crate) fn from_writable(writable: bool, writer: Writer) -> Permit {
         Permit { writable, writer }
     }
