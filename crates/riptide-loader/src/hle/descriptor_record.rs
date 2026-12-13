@@ -634,8 +634,12 @@ pub(crate) fn cell_guard(cell: u64) -> u64 {
 }
 
 /// The scheduler id that stands for window `index`.
-pub(crate) fn window_guard(index: u64) -> u64 {
-    WINDOW_GUARD_TAG | index
+/// The scheduler id that stands for window `index` of pool `pool`. The pool is
+/// part of the id: two heaps of one size each own a ring, and their slot 3 must
+/// not alias (review F2 — a `Reused` window of heap A served to heap B's bind
+/// would carry A's bytes into B's ring).
+pub(crate) fn window_guard(pool: u64, index: u64) -> u64 {
+    WINDOW_GUARD_TAG | ((pool & 0xfff) << 20) | (index & 0xf_ffff)
 }
 
 /// Whether a host cell may be rewritten in place: no list that bound it, and no
@@ -663,19 +667,29 @@ pub(crate) enum Window {
 /// holds, not after the list that wanted them: two lists that need the same
 /// bytes share a window, and two lists that need different bytes never do.
 pub(crate) struct WindowPool {
+    /// Stable id of this pool's heap: part of every window's scheduler id, so two
+    /// heaps' rings can never alias (review F2).
+    id: u64,
     base: u64,
     cells: u64,
     slots: Vec<Option<u64>>,
 }
 
 impl WindowPool {
-    /// `count` windows of `cells` cells each, the first at host cell `base`.
-    pub(crate) fn new(base: u64, cells: u64, count: u64) -> WindowPool {
+    /// `count` windows of `cells` cells each, the first at host cell `base`, in
+    /// the heap identified by `id`.
+    pub(crate) fn new(id: u64, base: u64, cells: u64, count: u64) -> WindowPool {
         WindowPool {
+            id,
             base,
             cells,
             slots: vec![None; usize::try_from(count).unwrap_or(0)],
         }
+    }
+
+    /// The scheduler id of window `index` of this pool.
+    pub(crate) fn guard(&self, index: u64) -> u64 {
+        window_guard(self.id, index)
     }
 
     /// The first host cell of window `index`.
@@ -723,10 +737,12 @@ impl WindowPool {
     }
 
     /// Free the windows nothing can still read; returns how many were freed.
+    /// `unread` is the scheduler's raw-id query (not `cell_unread`, which retags
+    /// an id it is handed — review F10).
     pub(crate) fn release(&mut self, unread: impl Fn(u64) -> bool) -> u64 {
         let mut freed = 0;
         for index in 0..self.slots.len() {
-            if self.slots[index].is_some() && unread(window_guard(index as u64)) {
+            if self.slots[index].is_some() && unread(self.guard(index as u64)) {
                 self.slots[index] = None;
                 freed += 1;
             }
@@ -1116,7 +1132,7 @@ mod tests {
         // The re-placement changes what the cell must hold.
         assert_eq!(rewrite(Some(before), after, true), CellRewrite::NeedsWindow);
         // B is served from a window, never from k.
-        let mut pool = WindowPool::new(0x1000_0000, 32, 4);
+        let mut pool = WindowPool::new(1, 0x1000_0000, 32, 4);
         let index = match pool.acquire(0x51) {
             Window::Fresh(index) | Window::Reused(index) => index,
             Window::Exhausted => panic!("a free window"),
@@ -1126,7 +1142,7 @@ mod tests {
             scheduler.unread(cell_guard(pool.cell(index))),
             "the window is fresh: nothing named it"
         );
-        scheduler.note_reference(LIST_B, window_guard(index));
+        scheduler.note_reference(LIST_B, pool.guard(index));
         // B's own re-recording needs the same bytes: the window is shared, and
         // sharing identical bytes disturbs no list.
         assert_eq!(pool.acquire(0x51), Window::Reused(index));
@@ -1146,15 +1162,37 @@ mod tests {
     }
 
     #[test]
+    fn two_heaps_of_one_size_never_share_a_window() {
+        // Review F2: the pool used to be keyed without the heap's host base, so
+        // heap B's bind could be served heap A's `Reused` window and read bytes
+        // that were never written into B's cells.
+        let mut a = WindowPool::new(7, 0x1000_0000, 32, 4);
+        let mut b = WindowPool::new(8, 0x1000_0000, 32, 4);
+        let index = match a.acquire(0x51) {
+            Window::Fresh(index) => index,
+            other => panic!("expected a fresh window, got {other:?}"),
+        };
+        // The same signature in the other heap's ring is its own window, not A's.
+        assert_eq!(
+            b.acquire(0x51),
+            Window::Fresh(index),
+            "B's ring has nothing filled"
+        );
+        // Their scheduler ids differ: A's reader does not block B's slot.
+        assert_ne!(a.guard(index), b.guard(index));
+        assert_eq!(a.guard(index), window_guard(7, index));
+    }
+
+    #[test]
     fn a_window_a_live_list_reads_is_not_given_other_bytes() {
         use crate::hle::release_scheduler::Scheduler;
         let mut scheduler = Scheduler::default();
-        let mut pool = WindowPool::new(0x1000_0000, 32, 1);
+        let mut pool = WindowPool::new(2, 0x1000_0000, 32, 1);
         let index = match pool.acquire(0x51) {
             Window::Fresh(index) => index,
             other => panic!("expected a fresh window, got {other:?}"),
         };
-        scheduler.note_reference(0xc1, window_guard(index));
+        scheduler.note_reference(0xc1, pool.guard(index));
         // Different bytes, and the only window is read by a live list.
         assert_eq!(pool.acquire(0x52), Window::Exhausted);
         // Once the list's fence completes the window is recyclable.

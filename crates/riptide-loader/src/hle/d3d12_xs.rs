@@ -7071,9 +7071,13 @@ fn note_record_cell(host_cell: u64, key: descriptor_record::CellKey) {
 /// the in-place hazard on.
 #[derive(Default)]
 struct RecordPools {
-    /// One pool per (heap kind, host cell count, ring start); a heap re-created
-    /// with another size or address starts a fresh ring.
-    pools: Vec<((u32, u32, u64), descriptor_record::WindowPool)>,
+    /// One pool per (heap kind, host cell count, ring start, **host base**): two
+    /// live heaps of the same kind and size are different rings, and serving one's
+    /// `Reused` window to the other would hand it bytes that were never written
+    /// into its cells (review F2).
+    pools: Vec<((u32, u32, u64, u64), descriptor_record::WindowPool)>,
+    /// The next pool id; part of every window's scheduler id.
+    next_id: u64,
 }
 
 static RECORD_POOLS: OnceLock<Mutex<RecordPools>> = OnceLock::new();
@@ -7115,16 +7119,18 @@ fn record_window_bind(list: usize, record: HeapRecord, signature: u64) -> Option
     let freed: u64 = pools
         .pools
         .iter_mut()
-        .map(|(_, pool)| pool.release(descriptor_record::cell_unread))
+        .map(|(_, pool)| pool.release(crate::hle::release_scheduler::unread))
         .sum();
     if freed != 0 {
         descriptor_record::WINDOW_FREED.fetch_add(freed, Ordering::Relaxed);
     }
-    let key = (record.kind, record.host_count, start);
+    let key = (record.kind, record.host_count, start, record.host_start);
     let position = match pools.pools.iter().position(|(held, _)| *held == key) {
         Some(position) => position,
         None => {
-            let pool = descriptor_record::WindowPool::new(start, TABLE_WINDOW_CELLS, count);
+            let id = pools.next_id;
+            pools.next_id = pools.next_id.wrapping_add(1);
+            let pool = descriptor_record::WindowPool::new(id, start, TABLE_WINDOW_CELLS, count);
             pools.pools.push((key, pool));
             pools.pools.len() - 1
         }
@@ -7132,10 +7138,7 @@ fn record_window_bind(list: usize, record: HeapRecord, signature: u64) -> Option
     let pool = &mut pools.pools[position].1;
     match pool.acquire(signature) {
         descriptor_record::Window::Reused(index) => {
-            crate::hle::release_scheduler::note_reference(
-                list,
-                descriptor_record::window_guard(index) as usize,
-            );
+            crate::hle::release_scheduler::note_reference(list, pool.guard(index) as usize);
             descriptor_record::WINDOW_REUSED.fetch_add(1, Ordering::Relaxed);
             descriptor_record::WINDOW_BINDS.fetch_add(1, Ordering::Relaxed);
             Some(WindowBind {
@@ -7145,10 +7148,7 @@ fn record_window_bind(list: usize, record: HeapRecord, signature: u64) -> Option
             })
         }
         descriptor_record::Window::Fresh(index) => {
-            crate::hle::release_scheduler::note_reference(
-                list,
-                descriptor_record::window_guard(index) as usize,
-            );
+            crate::hle::release_scheduler::note_reference(list, pool.guard(index) as usize);
             descriptor_record::WINDOW_FILLED.fetch_add(1, Ordering::Relaxed);
             descriptor_record::WINDOW_BINDS.fetch_add(1, Ordering::Relaxed);
             Some(WindowBind {
