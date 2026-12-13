@@ -1418,7 +1418,7 @@ fn report_at(frame: u64, due: bool) {
     );
     if let Some(counts) = crate::hle::d3d12_xs::desc_record_counters() {
         eprintln!(
-            "DESC-RECORD writes={} inline={} no_shadow={} refused={} refuse_encode={} refuse_stride={} refuse_unreadable={} resolves={} cache_hits={} rebuilds={} stale={} window={} deferred={} deferred_stale_host={} inplace_inflight={} ns={}",
+            "DESC-RECORD writes={} inline={} no_shadow={} refused={} refuse_encode={} refuse_stride={} refuse_unreadable={} resolves={} cache_hits={} rebuilds={} stale={} window={} deferred={} inplace_inflight={} ns={}",
             counts.writes,
             counts.inline,
             counts.no_shadow,
@@ -1432,7 +1432,6 @@ fn report_at(frame: u64, due: bool) {
             counts.stale,
             counts.windows,
             counts.deferred,
-            counts.deferred_stale_host,
             counts.inplace_inflight,
             counts.ns
         );
@@ -1443,19 +1442,6 @@ fn report_at(frame: u64, due: bool) {
             counts.window_filled,
             counts.window_freed,
             counts.window_exhausted
-        );
-        let (blocked, named, written, inflight) = crate::hle::host_cells::counters();
-        eprintln!(
-            "DESC-CELL-GATE named={} written={} inplace_inflight={} blocked_mirror={} blocked_tail={} blocked_copy={} blocked_creation={} blocked_retirement={} blocked_record={}",
-            named,
-            written,
-            inflight,
-            blocked[crate::hle::host_cells::Writer::Mirror.slot_public()],
-            blocked[crate::hle::host_cells::Writer::Tail.slot_public()],
-            blocked[crate::hle::host_cells::Writer::Copy.slot_public()],
-            blocked[crate::hle::host_cells::Writer::Creation.slot_public()],
-            blocked[crate::hle::host_cells::Writer::Retirement.slot_public()],
-            blocked[crate::hle::host_cells::Writer::Record.slot_public()],
         );
         if let Some((writes, resolves, stale, entries)) =
             crate::hle::d3d12_xs::desc_entry_counters()
