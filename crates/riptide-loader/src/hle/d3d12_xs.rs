@@ -16866,8 +16866,25 @@ fn probe_rtv_cell(
     } else {
         (0, 0)
     };
+    // Which host resource this handle named at its last create, and whether that
+    // resource is still a live wrapper: a cell whose resource is gone has lost
+    // its runtime record (the trigger for the null-slot create).
+    let previous = rtv_resources()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&handle)
+        .copied()
+        .or_else(|| {
+            depth_resources()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&handle)
+                .copied()
+        })
+        .unwrap_or(0);
+    let previous_live = previous != 0 && resource_pointer_by_host(previous).is_some();
     eprintln!(
-        "RTV-PROBE {stage} label={label} handle={handle:#x} start={:#x} host_start={:#x} kind={} stride={stride} host_inc={host_increment} shadow_slots={} host_slots={host_count} logical_slots={} index={index} host_handle={host_handle:#x} in_range={in_range} cell10={slot:#x} cell18={tag:#x}",
+        "RTV-PROBE {stage} label={label} handle={handle:#x} start={:#x} host_start={:#x} kind={} stride={stride} host_inc={host_increment} shadow_slots={} host_slots={host_count} logical_slots={} index={index} host_handle={host_handle:#x} in_range={in_range} cell10={slot:#x} cell18={tag:#x} previous={previous:#x} previous_live={previous_live}",
         record.start, record.host_start, record.kind, record.shadow_count, record.logical_count
     );
 }
