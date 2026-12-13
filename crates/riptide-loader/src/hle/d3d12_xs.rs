@@ -6901,31 +6901,6 @@ enum RecordCell {
     Rewritten,
 }
 
-/// The host resource the descriptor bytes of `cell` name, if any. Used when a
-/// write is refused: the bytes that stay in the cell must keep their resource
-/// alive until the list reading them is done.
-fn host_named_by_cell(cell: u64) -> Option<usize> {
-    if !desc_host_readable(cell as usize, 32) {
-        return None;
-    }
-    // SAFETY: the cell was checked readable for 32 bytes.
-    let words = unsafe { std::ptr::read_unaligned(cell as *const [u32; 8]) };
-    if let Some(host) = srv_descriptors()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&words)
-        .map(|record| record.host)
-        .filter(|&host| host != 0)
-    {
-        return Some(host);
-    }
-    let gpu = descriptor_gpu([words[0], words[1], words[2], words[3]])?;
-    let (pointer, _, _, _) = resource_covering_gpu(gpu, 1)?;
-    // SAFETY: the registry holds live wrappers.
-    let host = unsafe { (*pointer).host as usize };
-    (host != 0).then_some(host)
-}
-
 /// The key a record cell resolves to now: the record, how the shader reads it,
 /// the host resource its console address names *now*, and the placement epoch.
 fn record_cell_next(
@@ -7061,13 +7036,11 @@ fn resolve_record_cell_unlisted(
         note_record_cell(host_cell, next);
     }
     if !permit.writable() {
-        // The old bytes stay, and they name a host: it must outlive the list that
-        // is about to read them. Pin it so retirement cannot free it, and count
-        // the block per writer.
-        if let Some(host) = host_named_by_cell(host_cell) {
-            crate::hle::release_scheduler::pin(host);
-            descriptor_record::DEFERRED_STALE_HOST.fetch_add(1, Ordering::Relaxed);
-        }
+        // The old bytes stay (the list reading them keeps them). F3's "keep the old
+        // host alive" is NOT done here: `pin` would take the scheduler mutex while
+        // the caller holds the title-map read guard, which is the 2026-12-13 ABBA.
+        // Counted now; the host pin is a follow-up with a lock order of its own.
+        descriptor_record::DEFERRED_STALE_HOST.fetch_add(1, Ordering::Relaxed);
         descriptor_record::DEFERRED.fetch_add(1, Ordering::Relaxed);
     }
     descriptor_record::RESOLVE_NS.fetch_add(
@@ -7633,6 +7606,17 @@ fn mirror_table_range_typed(
     window: Option<u64>,
     list: usize,
 ) -> (u64, Vec<u64>) {
+    // Computed before the title-map guard: the scheduler mutex may not be taken
+    // while a game lock is held (the 2026-12-13 ABBA).
+    let permit = match window {
+        Some(_) => crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Mirror),
+        None => crate::hle::host_cells::name_range(
+            list,
+            record.host_start.saturating_add(offset),
+            count,
+            host_increment(record.kind).max(1),
+        ),
+    };
     // The check (desc_readable) and the copies below must see the same page
     // state; a title free on another thread waits for this guard.
     let _title_map = crate::hle::title_map::title_map().read();
@@ -7659,18 +7643,6 @@ fn mirror_table_range_typed(
     let write_base = window.unwrap_or(offset);
     let host_start = record.host_start.saturating_add(write_base);
     let range_len = count.saturating_mul(stride);
-    // One gate for the whole bind: every cell of the range is named against the
-    // recording list, so a writer can be refused when a list that bound one of
-    // them is still on the GPU. A window bind owns its cells and needs no page.
-    let permit = match window {
-        Some(_) => crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Mirror),
-        None => crate::hle::host_cells::name_range(
-            list,
-            host_start,
-            count,
-            host_increment(record.kind).max(1),
-        ),
-    };
     let probe_start = Instant::now();
     let title_runs = readable_runs(title_start, range_len);
     let host_runs = readable_runs(host_start, range_len);
@@ -10890,8 +10862,6 @@ fn null_cells_naming_with(host: usize, write_cells: bool) -> u64 {
                 with_descriptor_write(|| crate::hle::host_cells::write_words(&permit, cell, null));
             if wrote {
                 nulled += 1;
-            } else {
-                crate::hle::release_scheduler::pin(host);
             }
         }
     }

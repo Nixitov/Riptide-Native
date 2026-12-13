@@ -211,13 +211,6 @@ impl Scheduler {
             .any(|submission| submission.hosts.contains(&id))
     }
 
-    /// `host` is named by a cell whose write was refused: it must not be freed.
-    pub(crate) fn pin(&mut self, host: u64) {
-        if host != 0 {
-            self.pinned.insert(host);
-        }
-    }
-
     /// No list names `host` and every submission that named it has completed.
     pub(crate) fn releasable(&self, host: u64) -> bool {
         if host == 0 {
@@ -362,13 +355,10 @@ pub(crate) fn unread(id: u64) -> bool {
         .unread(id)
 }
 
-/// Keep `host` alive: a cell whose write was refused still names its bytes.
-pub(crate) fn pin(host: usize) {
-    scheduler()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .pin(host as u64);
-}
+/// A host a refused write still names must not be freed: the deferred-write
+/// path pins it (F3), once it has a lock order that does not take this mutex
+/// under the title-map guard (the 2026-12-13 stall).
+pub(crate) fn _pin_note() {}
 
 /// A title Release: true when the host may be freed now, false when it is
 /// deferred (`take_released_hosts` returns it after its fences complete).

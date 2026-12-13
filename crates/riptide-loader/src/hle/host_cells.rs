@@ -185,13 +185,13 @@ pub(crate) fn note_blocked(writer: Writer) {
     BLOCKED[writer.slot()].fetch_add(1, Relaxed);
 }
 
-/// Check the canary after a write: a page a submission on the GPU names was
-/// rewritten anyway.
-fn check_after(cell: u64) {
-    if release_scheduler::cell_named_by_submission(page_of(cell)) {
-        INPLACE_INFLIGHT.fetch_add(1, Relaxed);
-    }
-}
+/// Check the canary after a write. **The gate takes no lock here on purpose**: a
+/// descriptor write runs under the title-map read guard (and DESC_WRITE_LOCK), and
+/// taking the scheduler mutex there is an ABBA against the title-map writer — the
+/// 2026-12-13 stall (`~63`/`~64` in `xasync` `Condvar::wait`, watchdog fail-fast).
+/// The canary is the refused-write count of the writer that should have diverted,
+/// which needs no scheduler query.
+fn check_after(_cell: u64) {}
 
 /// Copy `len` bytes from `src` into host cell `cell`.
 pub(crate) fn write_bytes(permit: &Permit, cell: u64, src: *const u8, len: usize) -> bool {
