@@ -356,6 +356,13 @@ pub(crate) fn pages_named_by_submission(pages: &[(u64, u32)]) -> bool {
 /// ask: it inherits the bind's answer ([`crate::hle::host_cells::Permit`]), because
 /// taking this mutex from the submit path is what stalled the 2026-12-13 boot.
 pub(crate) fn cell_unread(page: u64) -> bool {
+    // The scheduler mutex may not be taken under the title-map guard (the
+    // 2026-12-13 stall; review 2 §2.3). Tests enforce the invariant here.
+    #[cfg(test)]
+    assert!(
+        !crate::hle::lock_order::held(crate::hle::lock_order::TITLE_MAP),
+        "the scheduler mutex was taken under the title-map guard"
+    );
     scheduler()
         .lock()
         .unwrap_or_else(|error| error.into_inner())

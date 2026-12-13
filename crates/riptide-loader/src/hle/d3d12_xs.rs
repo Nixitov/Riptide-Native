@@ -7118,10 +7118,6 @@ fn resolve_record_cell_unlisted(
         u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
-    descriptor_record::RESOLVE_NS.fetch_add(
-        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
     RecordCell::Rewritten
 }
 
@@ -7266,30 +7262,41 @@ fn record_range_needs_window(
     }
     let stride = u64::from(record.stride);
     let epoch = PLACEMENT_EPOCH.load(Ordering::Relaxed);
-    let _title_map = crate::hle::title_map::title_map().read();
-    // One probe per range, not per cell: `desc_readable` is a `VirtualQuery`.
-    let title_start = record.start.saturating_add(offset);
-    let title_runs = readable_runs(title_start, range.saturating_mul(stride));
-    for cell in 0..range {
-        let cell_offset = offset.saturating_add(cell.saturating_mul(stride));
-        let from = record.start.saturating_add(cell_offset);
-        if !runs_cover(&title_runs, from, from + 32) {
-            continue;
+    // Nothing below the title-map guard asks the scheduler or scans the resource
+    // registry: the refresh may have freed a title page and waits for this guard,
+    // so holding it across a scheduler lock or a registry scan is a watchdog-stall
+    // risk (review 2 §2.3). The guard only covers the title reads.
+    let mut joined: Vec<(u64, descriptor_record::Record, CellKind)> = Vec::new();
+    {
+        let _title_map = crate::hle::title_map::title_map().read();
+        // One probe per range, not per cell: `desc_readable` is a `VirtualQuery`.
+        let title_start = record.start.saturating_add(offset);
+        let title_runs = readable_runs(title_start, range.saturating_mul(stride));
+        for cell in 0..range {
+            let cell_offset = offset.saturating_add(cell.saturating_mul(stride));
+            let from = record.start.saturating_add(cell_offset);
+            if !runs_cover(&title_runs, from, from + 32) {
+                continue;
+            }
+            // SAFETY: the title cell is within a probed readable run.
+            let words = unsafe { std::ptr::read_unaligned(from as *const [u32; 8]) };
+            let Some(cell_record) = descriptor_record::Record::decode(&words) else {
+                continue;
+            };
+            let buffer_kind = buffer_kinds
+                .iter()
+                .find(|(at, _)| {
+                    *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX)
+                })
+                .map(|(_, kind)| *kind);
+            let kind = cell_kind_for(record.kind, cell, srv_cells, uav_cells, buffer_kind);
+            let to = record
+                .host_start
+                .saturating_add(host_offset(record, cell_offset));
+            joined.push((to, cell_record, kind));
         }
-        // SAFETY: the title cell is within a probed readable run.
-        let words = unsafe { std::ptr::read_unaligned(from as *const [u32; 8]) };
-        let Some(cell_record) = descriptor_record::Record::decode(&words) else {
-            continue;
-        };
-        let buffer_kind = buffer_kinds
-            .iter()
-            .find(|(at, _)| *at == u32::try_from(cell.saturating_mul(stride)).unwrap_or(u32::MAX))
-            .map(|(_, kind)| *kind);
-        let kind = cell_kind_for(record.kind, cell, srv_cells, uav_cells, buffer_kind);
-        let kind_byte = record_kind_byte(kind);
-        let to = record
-            .host_start
-            .saturating_add(host_offset(record, cell_offset));
+    }
+    for (to, cell_record, kind) in joined {
         let previous = record_cell_keys()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -7297,7 +7304,7 @@ fn record_range_needs_window(
             .copied();
         if let Some(previous) = previous
             && previous.record == cell_record.key()
-            && previous.kind == kind_byte
+            && previous.kind == record_kind_byte(kind)
             && previous.epoch == epoch
         {
             continue;
@@ -8341,7 +8348,6 @@ fn tail_bind_in_place(record: HeapRecord, offset: u64, count: u64) -> bool {
 /// and this submit. The content map -> decoder -> null path is the same one the
 /// bind uses; the per-cell source cache makes an unchanged cell one compare.
 fn sync_tail_binds() {
-    // EXPERIMENT: tail sync disabled (stall isolation)
     let binds = tail_binds()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
