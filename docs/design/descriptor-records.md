@@ -1,7 +1,7 @@
 ﻿# Descriptor records: cells that describe a view, host views resolved at bind
 
 - date: 2026-12-10
-- status: design chosen; slice 1 committed (record type, encode/decode, recognition); slice 2 committed (constant records, resolution, per-cell key, placement epoch, counters); slice 3a/3b/3c committed (buffer SRVs, texture SRVs, RTV/DSV bind resolution); UAV cells and the release slice committed; slice 4 deferred (window=0 in every pair); real-GPU plan in §10
+- status: design chosen; slice 1 committed (record type, encode/decode, recognition); slice 2 committed (constant records, resolution, per-cell key, placement epoch, counters); slice 3a/3b/3c committed (buffer SRVs, texture SRVs, RTV/DSV bind resolution); UAV cells and the release slice committed; **slice 4 committed 2026-12-13 (`923fbd6a`)**: a changed cell is served from a per-list window and the guard refuses any in-place write into a cell a live list may read (`docs/evidence/2026-12-13/2026-12-13-descriptor-records-slice-4.md`); real-GPU plan in §10
 - ours: `C:\Users\Nix\Desktop\VIctory-research\repos\riptide-native` @ `research/483-pso-gap`
 - reference: LARP `C:\Users\Nix\Desktop\VIctory-research\repos\larp` @ `0f50bf7` (GPL-3.0; behaviour only, no code copied)
 - labels: **confirmed** = read in the code at the cited lines; **probable** = follows from confirmed code; **hypothesis** = not measured
@@ -294,8 +294,8 @@ execution. Named, with the slice that closes each:
 
 | # | failure mode | now (slice 2) | closed by |
 |---|---|---|---|
-| 1 | a table bound twice in one list, with a re-placement between the binds: bind 2 rewrites the cell list 1 will read | `rewrite` returns `NeedsWindow`; the cell is rewritten and `window=` counts it (`descriptor_record_tests::a_changed_key_while_recording_needs_a_window`) | slice 4 (per-list window) |
-| 2 | two lists in flight naming different generations of the same entry | same: the second bind's `next` differs while a list is recording; counted | slice 4 |
+| 1 | a table bound twice in one list, with a re-placement between the binds: bind 2 rewrites the cell list 1 will read | `rewrite` returns `NeedsWindow`; the cell is rewritten and `window=` counts it (`descriptor_record_tests::a_changed_key_while_recording_needs_a_window`) | **closed, slice 4**: the bind is served from a window (`record_window_bind`); the console cells are not written |
+| 2 | two lists in flight naming different generations of the same entry | same: the second bind's `next` differs while a list is recording; counted | **closed, slice 4**: `cell_unread` (fence) decides, not the recording flag; a second bind gets its own window or is refused (`deferred=`) |
 | 3 | a `CopyDescriptors` destination later re-mirrored from stale title bytes | the record bytes are copied title-to-title at the copy (`copy_record_cells`), so the destination mirror sees the same record | done in slice 2 |
 | 4 | a cell whose bytes do not change but whose resource was re-placed (the silent one) | placement epoch + descriptor generation are bumped when a placement lands on an address a cell names; the page re-walks and the key misses | done in slice 2; the *free* is slice 5 |
 | 5 | a root descriptor, `OMSetRenderTargets` or a clear naming a record cell | those paths still take the host cell the view API wrote at creation (slice 2 writes records only for CBVs in heaps) | slice 3 |
@@ -375,7 +375,7 @@ there), then a real GPU **with the user present**; no real-GPU run while the use
 | **2 (committed)** | `RIPTIDE_DESC_RECORDS=1` | **constant records only.** `CreateConstantBufferView` writes `Constant` at the title cell (shadowed heaps only; `no_shadow` counted); `translate_console_cell` resolves a record to `HostCellPlan::Constant` and the same create the API path makes; the table mirror and tail page resolve before any byte copy; per-cell key + placement epoch; `CopyDescriptors(Simple)` copies records title-to-title; a placement on a named address invalidates. | `DESC-RECORD writes=/no_shadow=/refused=/resolves=/cache_hits=/rebuilds=/stale=/window=/ns=`; a table of constant cells renders identically on WARP; `cache_hits` dominates, `ns/resolves` is tens of nanoseconds. **First WARP pair (2026-12-11): writes non-zero expected, resolves zero, because the pack misses every graphics PSO and no table is bound** |
 | **2b (next)** | same switch | the heaps with `start == host_start`: `CopyDescriptors` resolves a record source into the destination instead of copying its bytes (LARP `copy_simple` plus a per-destination mirror), so the constant class can hold records there too. | `no_shadow` falls by the share those heaps carry; a copied constant cell still renders |
 | **3** | same switch | view-record table (`ViewDesc` + generations) for **API-created SRV/UAV/RTV/DSV** views, `Placed` records, root descriptors, `OMSetRenderTargets`/clears through the resolver, sampler records (16-byte). | clear/bind counters; a re-placed target after a clear stays black instead of reading freed memory |
-| **4** | `RIPTIDE_DESC_WINDOWS=1` | canonical host cells + per-list windows + `CopyDescriptors` fills; in-place fast path retained; windows become record-aware so the two switches may coexist. | `DESC-WINDOW reused/filled/freed`, `cpu_profile` per-frame cost <= today's mirror; no cell rewritten while a list naming it is in flight |
+| **4 (committed 2026-12-13)** | implied by `RIPTIDE_DESC_RECORDS=1` (no separate switch: the guard is a correctness rule) | per-list windows of the reserved tail ring, named by the bytes they hold (`WindowPool`); `cell_unread`/`unread` is the fence proof and `write_record_cell` refuses any write it cannot prove unread; the bind rebases `b0` to the window; windows recycle only when unread. RTV/DSV rebuilds stay in place: D3D12 copies the descriptor at the `OMSetRenderTargets`/`Clear*View` call (`larp host.rs:46-55`). | `DESC-RECORD … window=/deferred=/inplace_inflight=` (the last must stay 0), `DESC-WINDOW binds/reused/filled/freed/exhausted`; no cell rewritten while a list naming it is in flight (`d3d12_xs::descriptor_record_tests::a_record_cell_a_live_list_reads_is_not_rewritten_in_place`) |
 | **5** | `RIPTIDE_DESC_RELEASE=1` | generation bump on `Release`; host copies retired when no window/canonical cell names them; the scheduler is the only lifetime authority. | live GB and VRAM at the guard frame; `D3D12-RELEASE-VIOLATION=0`; `retire-deferred` retries -> 0 |
 
 **Decision (slice 2, 2026-12-10).** Slice 2 ships the *constant* class only, and the
@@ -498,11 +498,14 @@ Run in order; stop at the first failure and keep the cache.
    (VRAM, `CPU-PROFILE` refresh ns, fps p50/p99 at each stop, against
    `screen-long-f`).
 
-Windows (slice 4) stay unimplemented while `window=0`: all WARP pairs read 0 and
-`descriptor_record::rewrite` already returns `NeedsWindow` (tests
-`a_changed_key_while_recording_needs_a_window`,
-`a_changed_key_outside_recording_is_rewritten_in_place`) when two lists name
-different generations. Implement windows only if a real session shows `window>0`.
+Windows (slice 4) are committed (`923fbd6a`): with `RIPTIDE_DESC_RECORDS=1` they are not
+optional, because the guard that refuses an in-place write into a cell a live list may
+read is what makes the resolver safe (`DESC-RECORD … deferred= inplace_inflight=`,
+`DESC-WINDOW …`). The 2026-12-13 real-GPU run is why: it reached frame 900 with
+`window=105 rebuilds=289` and then hung the driver. WARP cannot bind a table, so windows
+were exercised only by unit tests until a real-GPU session with the user present reaches
+a table bind; the acceptance is `inplace_inflight=0`, `window=`/`DESC-WINDOW binds>0` and
+no `DEVICE_HUNG`.
 
 ### 10.4 Default-path audit items for the first real-GPU run
 
