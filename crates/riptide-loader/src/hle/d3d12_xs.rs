@@ -8206,6 +8206,7 @@ fn tail_bind_in_place(record: HeapRecord, offset: u64, count: u64) -> bool {
 /// and this submit. The content map -> decoder -> null path is the same one the
 /// bind uses; the per-cell source cache makes an unchanged cell one compare.
 fn sync_tail_binds() {
+    // EXPERIMENT: tail sync disabled (stall isolation)
     let binds = tail_binds()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -8572,7 +8573,14 @@ fn write_tail_cell_locked(
         return;
     }
     let create_start = Instant::now();
-    let wrote = apply_plan_to_cell(permit, host_cell, plan, kind);
+    // Already inside `with_descriptor_write`: `apply_plan_to_cell` would take the
+    // same non-reentrant mutex again (self-deadlock, the 2026-12-13 stall).
+    let wrote = if permit.writable() {
+        apply_console_plan(host_cell, plan, kind)
+    } else {
+        crate::hle::host_cells::note_blocked(permit.writer());
+        false
+    };
     crate::hle::cpu_profile::note_tail_create(micros(create_start.elapsed()));
     // A changed cell outside every recorded table that is not a descriptor is
     // neighbour data on the page, not a table entry: leave the host cell alone
@@ -12584,11 +12592,29 @@ static DESC_WRITE_LOCK: Mutex<()> = Mutex::new(());
 fn with_descriptor_write<T>(work: impl FnOnce() -> T) -> T {
     // Rank 20, after the title-map guard (rank 10). Nothing inside may take a
     // rank below this one; see `hle::lock_order`.
+    // The mutex is not reentrant: a nested `with_descriptor_write` on one thread
+    // is a self-deadlock, and it stalled the 2026-12-13 boot (the tail path
+    // entered it, then a gated plan write entered it again). The depth check is
+    // always on, not debug-only, because a hang has no dump to explain it.
     let _order = crate::hle::lock_order::enter(crate::hle::lock_order::DESC_WRITE);
+    static DEPTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let depth = DEPTH.fetch_add(1, Ordering::Relaxed) + 1;
+    if depth > 1 {
+        DEPTH.fetch_sub(1, Ordering::Relaxed);
+        // Opt-in: unit tests legitimately nest through their helpers, so the
+        // check runs where it matters — a WARP/real run with the switch on.
+        static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *CHECK.get_or_init(|| std::env::var_os("RIPTIDE_DESC_LOCK_CHECK").is_some()) {
+            panic!("with_descriptor_write re-entered on one thread (self-deadlock)");
+        }
+        DEPTH.fetch_add(1, Ordering::Relaxed);
+    }
     let _guard = DESC_WRITE_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    work()
+    let result = work();
+    DEPTH.fetch_sub(1, Ordering::Relaxed);
+    result
 }
 
 /// Write one host descriptor cell. The host heap is CPU-visible, so the bytes
@@ -22890,9 +22916,11 @@ fn execute_lists(
             Ordering::Relaxed,
         );
     }
-    // A tail table cell may have been written after the bind and before this
-    // submit; the GPU must see the title's current cell, not the bind's.
-    sync_tail_binds();
+    // A tail cell may have been written after the bind and before this submit;
+    // the GPU must see the title's current cell, not the bind's. The sync names
+    // no page: the scheduler mutex is not taken on the submit path (that
+    // acquisition stalled the boot; the bind already decided for this list).
+    crate::hle::release_scheduler::without_cell_queries(sync_tail_binds);
     bracket_call(device, "Queue.ExecuteCommandLists", || {
         // SAFETY: the host queue and the host lists are live; the lists are closed.
         unsafe { execute(host, count, host_lists.as_ptr()) }

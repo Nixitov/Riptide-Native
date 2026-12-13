@@ -1444,12 +1444,17 @@ fn report_at(frame: u64, due: bool) {
             counts.window_freed,
             counts.window_exhausted
         );
-        let (blocked, named, written, inflight) = crate::hle::host_cells::counters();
+        let (blocked, named, written, inflight, naming_ns, naming_cells, naming_calls, naming_max) =
+            crate::hle::host_cells::counters();
         eprintln!(
-            "DESC-CELL-GATE named={} written={} inplace_inflight={} blocked_mirror={} blocked_tail={} blocked_copy={} blocked_creation={} blocked_retirement={} blocked_record={}",
+            "DESC-CELL-GATE named={} written={} inplace_inflight={} naming_calls={} naming_cells={} naming_max_cells={} naming_ms={} blocked_mirror={} blocked_tail={} blocked_copy={} blocked_creation={} blocked_retirement={} blocked_record={}",
             named,
             written,
             inflight,
+            naming_calls,
+            naming_cells,
+            naming_max,
+            naming_ns / 1_000_000,
             blocked[crate::hle::host_cells::Writer::Mirror.slot_public()],
             blocked[crate::hle::host_cells::Writer::Tail.slot_public()],
             blocked[crate::hle::host_cells::Writer::Copy.slot_public()],

@@ -86,6 +86,12 @@ static BLOCKED: [AtomicU64; Writer::COUNT] = [const { AtomicU64::new(0) }; Write
 static NAMED: AtomicU64 = AtomicU64::new(0);
 /// Successful writes through the gate.
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds spent naming ranges, and the cells/pages walked. A bind over an
+/// unbounded range (a root table with a huge descriptor count) has to show here.
+static NAMING_NS: AtomicU64 = AtomicU64::new(0);
+static NAMING_CELLS: AtomicU64 = AtomicU64::new(0);
+static NAMING_CALLS: AtomicU64 = AtomicU64::new(0);
+static NAMING_MAX_CELLS: AtomicU64 = AtomicU64::new(0);
 
 /// The canary of the whole gate: a write committed into a page a submission on
 /// the GPU names. Must stay 0.
@@ -106,6 +112,13 @@ impl Permit {
             writable: true,
             writer,
         }
+    }
+
+    /// A permit from a decision taken earlier, for a path that must not take the
+    /// scheduler mutex (the pre-submit tail sync inherits the bind's answer).
+    #[allow(dead_code)] // kept for the tail-sync inheritance (F6)
+    pub(crate) fn from_writable(writable: bool, writer: Writer) -> Permit {
+        Permit { writable, writer }
     }
 
     pub(crate) fn writable(&self) -> bool {
@@ -134,6 +147,20 @@ fn pages_of(first: u64, count: u64, stride: u64) -> Vec<(u64, u32)> {
     pages
 }
 
+/// Count the pages one naming call walked, and shout about an unbounded range.
+fn note_naming(started: std::time::Instant, count: u64, stride: u64, pages: usize) {
+    let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    NAMING_NS.fetch_add(ns, Relaxed);
+    NAMING_CELLS.fetch_add(count, Relaxed);
+    let calls = NAMING_CALLS.fetch_add(1, Relaxed) + 1;
+    if count > NAMING_MAX_CELLS.load(Relaxed) {
+        NAMING_MAX_CELLS.store(count, Relaxed);
+    }
+    if count > 1024 || calls <= 20 {
+        eprintln!("CELL-NAME call={calls} cells={count} stride={stride} pages={pages} ns={ns}");
+    }
+}
+
 /// Name a bound range against `list` and answer whether it may be written now.
 ///
 /// `list` is the recording list; its own references are ignored (the recording
@@ -141,7 +168,9 @@ fn pages_of(first: u64, count: u64, stride: u64) -> Vec<(u64, u32)> {
 /// submission counts. `list == 0` is the no-recording case: only submissions and
 /// other lists' open names count.
 pub(crate) fn name_range(list: usize, first: u64, count: u64, stride: u64) -> Permit {
+    let started = std::time::Instant::now();
     let pages = pages_of(first, count, stride);
+    note_naming(started, count, stride, pages.len());
     if pages.is_empty() {
         return Permit::open(Writer::Mirror);
     }
@@ -163,7 +192,9 @@ pub(crate) fn name_range(list: usize, first: u64, count: u64, stride: u64) -> Pe
 /// The same question without naming anything, for a writer that is not a bind
 /// (retirement, view creation) and for a window range.
 pub(crate) fn permit(list: usize, first: u64, count: u64, stride: u64, writer: Writer) -> Permit {
+    let started = std::time::Instant::now();
     let pages = pages_of(first, count, stride);
+    note_naming(started, count, stride, pages.len());
     let writable = pages.iter().all(|&(page, _)| {
         if list == 0 {
             release_scheduler::cell_unread(page)
@@ -256,7 +287,7 @@ pub(crate) fn ring_zero(cell: u64, len: usize) {
 }
 
 /// The gate's counters, read and reset by the periodic report.
-pub(crate) fn counters() -> ([u64; Writer::COUNT], u64, u64, u64) {
+pub(crate) fn counters() -> ([u64; Writer::COUNT], u64, u64, u64, u64, u64, u64, u64) {
     let mut blocked = [0u64; Writer::COUNT];
     for (slot, counter) in BLOCKED.iter().enumerate() {
         blocked[slot] = counter.swap(0, Relaxed);
@@ -266,6 +297,10 @@ pub(crate) fn counters() -> ([u64; Writer::COUNT], u64, u64, u64) {
         NAMED.swap(0, Relaxed),
         WRITTEN.swap(0, Relaxed),
         INPLACE_INFLIGHT.swap(0, Relaxed),
+        NAMING_NS.swap(0, Relaxed),
+        NAMING_CELLS.swap(0, Relaxed),
+        NAMING_CALLS.swap(0, Relaxed),
+        NAMING_MAX_CELLS.swap(0, Relaxed),
     )
 }
 
@@ -360,12 +395,13 @@ mod tests {
             "a descriptor cell is written outside the gate; route it through \
              host_cells: {offenders:#?}"
         );
-        // The plan writer is reachable only through the gate: one definition and
-        // the one wrapper the gate calls.
+        // The plan writer is reachable only through two gated callers: the one
+        // that takes DESC_WRITE_LOCK and the tail path's, which already holds it
+        // (calling the locking form there is the self-deadlock this pins).
         let calls = source.matches("apply_console_plan(").count();
         assert_eq!(
-            calls, 2,
-            "apply_console_plan must be called only by apply_plan_to_cell"
+            calls, 3,
+            "apply_console_plan must be called only by the gated plan writers"
         );
     }
 }
