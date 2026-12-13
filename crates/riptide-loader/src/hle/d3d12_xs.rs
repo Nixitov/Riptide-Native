@@ -6952,16 +6952,18 @@ fn write_record_cell(
     plan: HostCellPlan,
     kind: CellKind,
 ) -> bool {
-    debug_assert!(
-        !permit.writable()
-            || !crate::hle::release_scheduler::cell_named_by_submission(
-                crate::hle::host_cells::page_of(host_cell)
-            ),
-        "a writable permit names a page a submission on the GPU reads"
-    );
+    // No `debug_assert` here: the check is a counter that survives into release
+    // (`INPLACE_INFLIGHT`, below). A writable permit whose page a submission reads
+    // is only reachable through an advisory permit (records off), which is exactly
+    // the event the counter must show (review 2, §1 F8).
     let wrote = apply_plan_to_cell(permit, host_cell, plan, kind);
     if wrote {
         descriptor_record::REBUILDS.fetch_add(1, Ordering::Relaxed);
+        if permit.stale() {
+            // A record write committed while a submission on the GPU reads the
+            // page: the record path's canary, real in release (review 2, §1 F8).
+            descriptor_record::INPLACE_INFLIGHT.fetch_add(1, Ordering::Relaxed);
+        }
     }
     wrote
 }
@@ -7104,6 +7106,13 @@ fn resolve_record_cell_unlisted(
         DEFERRED_PINS.with(|pins| pins.borrow_mut().push((list, host_cell)));
         descriptor_record::DEFERRED_STALE_HOST.fetch_add(1, Ordering::Relaxed);
         descriptor_record::DEFERRED.fetch_add(1, Ordering::Relaxed);
+    }
+    if wrote && permit.stale() {
+        // A write committed while a submission on the GPU reads the page: the
+        // canary. It can only fire through an advisory permit (records off) or a
+        // future path that forgets to ask, and it is a real release-build counter
+        // now, not a `debug_assert` the release build drops (review 2, §1 F8).
+        descriptor_record::INPLACE_INFLIGHT.fetch_add(1, Ordering::Relaxed);
     }
     descriptor_record::RESOLVE_NS.fetch_add(
         u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -7714,12 +7723,17 @@ fn mirror_table_range_typed(
             crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Mirror)
         }
         (None, Some(inherited)) => inherited,
-        (None, None) => crate::hle::host_cells::name_range(
+        (None, None) => gate_for_records(crate::hle::host_cells::name_range(
             list,
-            record.host_start.saturating_add(offset),
+            // The pages *written*, not the console offset: with a host increment
+            // that differs from the console stride the two are not the same page
+            // (review 2, §1 F5).
+            record
+                .host_start
+                .saturating_add(host_offset(record, offset)),
             count,
             host_increment(record.kind).max(1),
-        ),
+        )),
     };
     // The check (desc_readable) and the copies below must see the same page
     // state; a title free on another thread waits for this guard.
@@ -8347,9 +8361,31 @@ fn sync_tail_binds() {
         let stride = u64::from(record.stride.max(1));
         let mirror_start = Instant::now();
         // The bind's own gate answer, retagged for the tail's blocked counter:
-        // the submit path asks nothing (`without_cell_queries` is gone).
-        let permit = crate::hle::host_cells::Permit::from_writable(
-            bind.permit.writable(),
+        // the submit path asks nothing (`without_cell_queries` is gone) — except
+        // this one question, which holds no title-map guard (review 2, §2.2/F6): a
+        // submission that named the page *after* the bind makes the inherited
+        // answer stale, and writing then lands under a live list.
+        let increment = host_increment(record.kind).max(1);
+        let first = record
+            .host_start
+            .saturating_add(host_offset(record, bind.offset));
+        let stale = crate::hle::host_cells::pages_read_now(first, bind.count, increment);
+        let (writable, stale) = (bind.permit.writable() && !stale, stale);
+        if stale {
+            // The bind was allowed, the page is read now: refuse and say so. The
+            // canary counts *committed* stale writes, so a refusal only prints.
+            static STALE: AtomicU64 = AtomicU64::new(0);
+            let n = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_multiple_of(1024) {
+                eprintln!(
+                    "DESC-TAIL-STALE-PERMIT n={n} list={:#x} offset={:#x} cells={} (a submission named the page after the bind)",
+                    bind.list, bind.offset, bind.count
+                );
+            }
+        }
+        let permit = crate::hle::host_cells::Permit::from_writable_stale(
+            writable,
+            stale,
             crate::hle::host_cells::Writer::Tail,
         );
         let (mirrored, skipped) = mirror_table_range_typed(
@@ -9150,13 +9186,15 @@ fn mirror_bound_table(
         // window, and the pre-submit pass can only reach console-index cells.
         // The bind's gate answer travels with it: the submit-time sync inherits it
         // and never asks the scheduler itself (review F6).
-        let permit = crate::hle::host_cells::permit(
+        let permit = gate_for_records(crate::hle::host_cells::permit(
             this as usize,
-            record.host_start.saturating_add(offset),
+            record
+                .host_start
+                .saturating_add(host_offset(record, offset)),
             range,
             host_increment(record.kind).max(1),
             crate::hle::host_cells::Writer::Tail,
-        );
+        ));
         tail_binds()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -10058,7 +10096,8 @@ mod descriptor_record_tests {
         tail_binds()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .note(bind(crate::hle::host_cells::Permit::from_writable(
+            .note(bind(crate::hle::host_cells::Permit::from_writable_stale(
+                false,
                 false,
                 crate::hle::host_cells::Writer::Tail,
             )));
@@ -10073,8 +10112,9 @@ mod descriptor_record_tests {
         tail_binds()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .note(bind(crate::hle::host_cells::Permit::from_writable(
+            .note(bind(crate::hle::host_cells::Permit::from_writable_stale(
                 true,
+                false,
                 crate::hle::host_cells::Writer::Tail,
             )));
         sync_tail_binds();
@@ -10083,6 +10123,176 @@ mod descriptor_record_tests {
             title_words,
             "an allowed bind is written at submit time"
         );
+    }
+
+    /// With records off (the default path) the gate is advisory: the bind must
+    /// behave exactly as it did before slice 4 (review 2, §2.2). A page a pending
+    /// submission reads is written, not refused, because a refused bind there has
+    /// no window to divert to and the mirror used to write every cell.
+    #[test]
+    fn a_default_path_bind_is_never_refused_or_skipped() {
+        let _guard = setup();
+        RECORDS_TEST_ON.store(false, Ordering::Relaxed);
+        let title = page_buffer();
+        let host = page_buffer();
+        let mut record = heap(title.as_ptr() as u64);
+        record.host_start = host.as_ptr() as u64;
+        record.host_count = 128;
+        record.shadow_count = 128;
+        record.logical_count = 128;
+        let words = [0x3333_4444u32; 8];
+        put_words(title, 0, words);
+        // Another list's submission reads the host page.
+        let page = crate::hle::host_cells::page_of(host.as_ptr() as u64);
+        let reader = 0x5eed_0d01;
+        let queue = 0x5eed_0d02;
+        crate::hle::release_scheduler::note_cell_pages(reader, &[(page, 4)]);
+        crate::hle::release_scheduler::note_submitted(queue, 1, &[reader], &[]);
+        let list = 0x5eed_0d03;
+        let named = crate::hle::host_cells::name_range(list, host.as_ptr() as u64, 4, 32);
+        assert!(
+            !named.writable(),
+            "the gate would refuse this bind while records are on"
+        );
+        assert!(
+            gate_for_records(named).writable(),
+            "with records off the gate is advisory"
+        );
+        let (mirrored, skipped) =
+            mirror_table_range_typed(record, 0, 4, 4, None, None, &[], None, list, None);
+        assert_eq!(mirrored, 4, "every cell is mirrored: {skipped:?}");
+        assert!(skipped.is_empty(), "nothing is skipped: {skipped:?}");
+        assert_eq!(
+            get_words(host, 0),
+            words,
+            "the default path writes the cell a submission reads"
+        );
+        crate::hle::release_scheduler::note_completed(queue, 1);
+        RECORDS_TEST_ON.store(true, Ordering::Relaxed);
+    }
+
+    /// The gate's canary is a release-build counter, not a `debug_assert` (review 2,
+    /// §1 F8): a write that commits while a submission on the GPU reads the page
+    /// must land in both counters, and a refused write must not.
+    #[test]
+    fn the_inplace_canary_counts_committed_stale_writes_only() {
+        let _guard = setup();
+        let cell: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        let list = 0x5eed_0e01;
+        let queue = 0x5eed_0e02;
+        let page = crate::hle::host_cells::page_of(cell as u64);
+        crate::hle::release_scheduler::note_cell_pages(list, &[(page, 1)]);
+        crate::hle::release_scheduler::note_submitted(queue, 1, &[list], &[]);
+        // The question the gate asks answers "refused, and a submission named it".
+        let refused = crate::hle::host_cells::permit(
+            list,
+            cell as u64,
+            1,
+            32,
+            crate::hle::host_cells::Writer::Record,
+        );
+        assert!(!refused.writable(), "a submission reads the page");
+        assert!(
+            refused.stale(),
+            "the refusal names the submission, not a list"
+        );
+        let record_before = descriptor_record::INPLACE_INFLIGHT.load(Ordering::Relaxed);
+        let host_before = crate::hle::host_cells::inplace_inflight();
+        let record = Record::entry(0x12, 3).expect("an entry record");
+        resolve_record_cell(
+            cell as u64,
+            record.encode(),
+            CellKind::Srv,
+            None,
+            list,
+            &refused,
+        );
+        assert_eq!(
+            descriptor_record::INPLACE_INFLIGHT.load(Ordering::Relaxed),
+            record_before,
+            "a refused write is not a committed stale write"
+        );
+        // An advisory permit (records off) lets a write commit: that is the event.
+        // A `HostBytes` plan is a pure CPU copy, so the counter is exercised
+        // without a device.
+        let advisory = crate::hle::host_cells::Permit::from_writable_stale(
+            true,
+            true,
+            crate::hle::host_cells::Writer::Record,
+        );
+        let wrote = write_record_cell(
+            &advisory,
+            cell as u64,
+            HostCellPlan::HostBytes([0x5555_6666u32; 8]),
+            CellKind::Srv,
+        );
+        assert!(wrote, "the advisory permit writes");
+        assert!(
+            descriptor_record::INPLACE_INFLIGHT.load(Ordering::Relaxed) > record_before,
+            "the record canary counts a commit under a live submission"
+        );
+        assert_eq!(
+            crate::hle::host_cells::inplace_inflight(),
+            host_before,
+            "the host canary is the default path's, not the record path's"
+        );
+        crate::hle::release_scheduler::note_completed(queue, 1);
+    }
+
+    /// A submission that names the tail page *after* the bind makes the inherited
+    /// permit stale. The sync must re-check and refuse, and the gate's canary must
+    /// count it (review 2, §1 F6/§2.2).
+    #[test]
+    fn a_tail_sync_refuses_a_page_a_submission_named_after_the_bind() {
+        let _guard = setup();
+        let title = page_buffer();
+        let host = page_buffer();
+        let mut record = heap(title.as_ptr() as u64);
+        record.host_start = host.as_ptr() as u64;
+        record.shadow_count = 1;
+        record.logical_count = 512;
+        record.host_count = 512;
+        let title_words = [0x4444_5555u32; 8];
+        let host_words = [0x6666_7777u32; 8];
+        put_words(title, 0, title_words);
+        put_words(host, 0, host_words);
+        // The bind was allowed (the page was free then).
+        tail_binds()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .note(TailBind {
+                record,
+                offset: 0,
+                count: 4,
+                declared: 4,
+                list: 0x5eed_0e11,
+                srv_cells: None,
+                uav_cells: None,
+                permit: crate::hle::host_cells::Permit::from_writable_stale(
+                    true,
+                    false,
+                    crate::hle::host_cells::Writer::Tail,
+                ),
+            });
+        // Between the bind and the submit, another list is submitted over it.
+        let reader = 0x5eed_0e12;
+        let queue = 0x5eed_0e13;
+        let page = crate::hle::host_cells::page_of(host.as_ptr() as u64);
+        crate::hle::release_scheduler::note_cell_pages(reader, &[(page, 4)]);
+        crate::hle::release_scheduler::note_submitted(queue, 1, &[reader], &[]);
+        let canary = crate::hle::host_cells::inplace_inflight();
+        sync_tail_binds();
+        assert_eq!(
+            get_words(host, 0),
+            host_words,
+            "a page a submission named after the bind is not rewritten"
+        );
+        assert_eq!(
+            crate::hle::host_cells::inplace_inflight(),
+            canary,
+            "a refused write is not a committed stale write"
+        );
+        crate::hle::release_scheduler::note_completed(queue, 1);
     }
 
     #[test]
@@ -13096,6 +13306,24 @@ fn with_descriptor_write<T>(work: impl FnOnce() -> T) -> T {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     work()
+}
+
+/// The gate only refuses while the record path is on. With records off the
+/// default path keeps its pre-slice-4 behaviour exactly (review 2, §2.2): a
+/// refused bind there has no window to divert to, so refusing would skip cells
+/// the mirror used to write and change what a default-path frame renders.
+fn gate_for_records(permit: crate::hle::host_cells::Permit) -> crate::hle::host_cells::Permit {
+    if desc_records_enabled() {
+        permit
+    } else {
+        if !permit.writable() && permit.stale() {
+            // The default path writes under a submission in flight: that is the
+            // hazard the records switch removes, and the canary counts it in
+            // release (review 2, §1 F8).
+            crate::hle::host_cells::note_inplace_inflight();
+        }
+        crate::hle::host_cells::Permit::open(permit.writer())
+    }
 }
 
 /// Write one host descriptor cell. The host heap is CPU-visible, so the bytes

@@ -75,7 +75,9 @@ impl Scheduler {
 
     /// `list` bound descriptor cells on each of `pages` (`count` cells of the
     /// page). The page counts, not the cells: a bind is one range, and a page
-    /// is the granularity at which the GPU reads a heap.
+    /// is the granularity at which the GPU reads a heap. Naming-only form, used by
+    /// tests; production binds use [`name_cell_pages`](Self::name_cell_pages).
+    #[cfg(test)]
     pub(crate) fn note_cell_pages(&mut self, list: u64, pages: &[(u64, u32)]) {
         if list == 0 || pages.is_empty() {
             return;
@@ -109,7 +111,9 @@ impl Scheduler {
         total.saturating_sub(mine) == 0
     }
 
-    /// A submission on the GPU names `page` (not merely an open list).
+    /// A submission on the GPU names `page` (not merely an open list). Tests use
+    /// it to assert the naming; production asks `pages_named_by_submission`.
+    #[cfg(test)]
     pub(crate) fn cell_named_by_submission(&self, page: u64) -> bool {
         self.pending
             .iter()
@@ -158,6 +162,41 @@ impl Scheduler {
             hosts: named,
             cells,
         });
+    }
+
+    /// Name `pages` against `list`, then answer both questions the gate asks in
+    /// the same lock: may the range be written in place now, and does a submission
+    /// already on the GPU read one of its pages? The second answer is the canary's
+    /// condition (review 2, §1 F8): one lock acquisition, no extra cost.
+    pub(crate) fn name_cell_pages(&mut self, list: u64, pages: &[(u64, u32)]) -> (bool, bool) {
+        if list != 0 {
+            let open = self.open.entry(list).or_default();
+            for &(page, count) in pages {
+                if count == 0 {
+                    continue;
+                }
+                *open.cells.entry(page).or_insert(0) += count;
+                *self.cell_reads.entry(page).or_insert(0) += count;
+            }
+        }
+        let named = self.pages_named_by_submission(pages);
+        let writable = pages.iter().all(|&(page, _)| {
+            if list == 0 {
+                self.cell_unread(page)
+            } else {
+                self.cell_unread_except(list, page)
+            }
+        });
+        (writable, named)
+    }
+
+    /// Whether any submission on the GPU reads one of `pages`.
+    pub(crate) fn pages_named_by_submission(&self, pages: &[(u64, u32)]) -> bool {
+        self.pending.iter().any(|submission| {
+            pages
+                .iter()
+                .any(|&(page, _)| submission.cells.contains_key(&page))
+        })
     }
 
     /// `queue`'s submit fence object was created (or re-created after the old one
@@ -283,11 +322,34 @@ pub(crate) fn note_reference(list: usize, host: usize) {
 
 /// `list` bound descriptor cells on each of `pages`; `count` is the cells of
 /// that page the range covers.
+#[cfg(test)]
 pub(crate) fn note_cell_pages(list: usize, pages: &[(u64, u32)]) {
     scheduler()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .note_cell_pages(list as u64, pages);
+}
+
+/// Name `pages` against `list` and answer, under one lock, whether they may be
+/// written in place now and whether a submission on the GPU already reads one of
+/// them (the gate's canary). Empty pages answer writable and unnamed.
+pub(crate) fn name_pages(list: usize, pages: &[(u64, u32)]) -> (bool, bool) {
+    if pages.is_empty() {
+        return (true, false);
+    }
+    scheduler()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .name_cell_pages(list as u64, pages)
+}
+
+/// Whether any submission on the GPU reads one of `pages`. Safe to call from the
+/// submit path: it takes nothing else (no title-map guard is held there).
+pub(crate) fn pages_named_by_submission(pages: &[(u64, u32)]) -> bool {
+    scheduler()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .pages_named_by_submission(pages)
 }
 
 /// Whether a cell may be rewritten in place. The pre-submit tail sync does not
@@ -309,6 +371,7 @@ pub(crate) fn cell_unread_except(list: usize, page: u64) -> bool {
 }
 
 /// A submission on the GPU reads `page`.
+#[cfg(test)]
 pub(crate) fn cell_named_by_submission(page: u64) -> bool {
     scheduler()
         .lock()

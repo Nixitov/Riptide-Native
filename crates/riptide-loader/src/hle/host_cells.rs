@@ -102,6 +102,9 @@ pub(crate) static INPLACE_INFLIGHT: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct Permit {
     writable: bool,
     writer: Writer,
+    /// A submission on the GPU reads one of these pages: the canary's condition
+    /// (`INPLACE_INFLIGHT`). Answered by the same lock that answered `writable`.
+    stale: bool,
 }
 
 impl Permit {
@@ -111,17 +114,27 @@ impl Permit {
         Permit {
             writable: true,
             writer,
+            stale: false,
         }
     }
 
-    /// A permit from a decision taken earlier, for a path that must not take the
-    /// scheduler mutex (the pre-submit tail sync inherits the bind's answer).
-    pub(crate) fn from_writable(writable: bool, writer: Writer) -> Permit {
-        Permit { writable, writer }
+    /// The same decision, carrying whether a submission already reads the pages.
+    pub(crate) fn from_writable_stale(writable: bool, stale: bool, writer: Writer) -> Permit {
+        Permit {
+            writable,
+            writer,
+            stale,
+        }
     }
 
     pub(crate) fn writable(&self) -> bool {
         self.writable
+    }
+
+    /// A submission on the GPU names one of the pages this permit covers: writing
+    /// here would land under a list in flight (review 2, §1 F8's canary).
+    pub(crate) fn stale(&self) -> bool {
+        self.stale
     }
 
     pub(crate) fn writer(&self) -> Writer {
@@ -173,18 +186,12 @@ pub(crate) fn name_range(list: usize, first: u64, count: u64, stride: u64) -> Pe
     if pages.is_empty() {
         return Permit::open(Writer::Mirror);
     }
-    release_scheduler::note_cell_pages(list, &pages);
+    let (writable, stale) = release_scheduler::name_pages(list, &pages);
     NAMED.fetch_add(1, Relaxed);
-    let writable = pages.iter().all(|&(page, _)| {
-        if list == 0 {
-            release_scheduler::cell_unread(page)
-        } else {
-            release_scheduler::cell_unread_except(list, page)
-        }
-    });
     Permit {
         writable,
         writer: Writer::Mirror,
+        stale,
     }
 }
 
@@ -194,6 +201,7 @@ pub(crate) fn permit(list: usize, first: u64, count: u64, stride: u64, writer: W
     let started = std::time::Instant::now();
     let pages = pages_of(first, count, stride);
     note_naming(started, count, stride, pages.len());
+    let stale = release_scheduler::pages_named_by_submission(&pages);
     let writable = pages.iter().all(|&(page, _)| {
         if list == 0 {
             release_scheduler::cell_unread(page)
@@ -201,7 +209,32 @@ pub(crate) fn permit(list: usize, first: u64, count: u64, stride: u64, writer: W
             release_scheduler::cell_unread_except(list, page)
         }
     });
-    Permit { writable, writer }
+    Permit {
+        writable,
+        writer,
+        stale,
+    }
+}
+
+/// Whether a submission on the GPU reads one of `count` cells starting at
+/// `first`, `stride` apart. The submit path may ask this: it takes only the
+/// scheduler mutex and holds no game lock (review 2, §2.2).
+pub(crate) fn pages_read_now(first: u64, count: u64, stride: u64) -> bool {
+    release_scheduler::pages_named_by_submission(&pages_of(first, count, stride))
+}
+
+/// Count a write that would land in a cell a submission on the GPU names. The
+/// caller is the one place that can know it without taking the scheduler mutex:
+/// the advisory default path, and the submit-time re-check.
+pub(crate) fn note_inplace_inflight() {
+    INPLACE_INFLIGHT.fetch_add(1, Relaxed);
+}
+
+/// The canary without consuming it (tests, and a fatal path that must not clear
+/// it).
+#[cfg(test)]
+pub(crate) fn inplace_inflight() -> u64 {
+    INPLACE_INFLIGHT.load(Relaxed)
 }
 
 /// Count a blocked write and say "nothing was written".
