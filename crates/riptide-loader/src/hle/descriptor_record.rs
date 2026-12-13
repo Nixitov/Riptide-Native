@@ -564,6 +564,9 @@ pub(crate) static WINDOW_FILLED: std::sync::atomic::AtomicU64 =
 pub(crate) static WINDOW_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static WINDOW_EXHAUSTED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Pools reclaimed because every window was free again (review 2, F2 residual).
+pub(crate) static WINDOW_POOLS_PRUNED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 pub(crate) static RESOLVE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The record path's counters, reset by the read. Named fields rather than a
@@ -683,6 +686,9 @@ pub(crate) struct WindowPool {
     base: u64,
     cells: u64,
     slots: Vec<Option<u64>>,
+    /// A window was handed out at some point: an empty pool that never served a
+    /// bind is still being built, not reclaimable.
+    served: bool,
 }
 
 impl WindowPool {
@@ -694,7 +700,20 @@ impl WindowPool {
             base,
             cells,
             slots: vec![None; usize::try_from(count).unwrap_or(0)],
+            served: false,
         }
+    }
+
+    /// This pool's heap id (part of every window guard).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Every window is free again and the pool has served a bind: nothing in the
+    /// scheduler can name it, so it and its id can be reclaimed (review 2, F2
+    /// residual: pools were never removed).
+    pub(crate) fn reclaimable(&self) -> bool {
+        self.served && self.slots.iter().all(Option::is_none)
     }
 
     /// The scheduler id of window `index` of this pool.
@@ -720,6 +739,7 @@ impl WindowPool {
     /// can still read, else [`Window::Exhausted`]. A reused window is never
     /// rewritten, so a list in flight over it cannot see a change.
     pub(crate) fn acquire(&mut self, signature: u64) -> Window {
+        self.served = true;
         if let Some(index) = self.slot_holding(signature) {
             return Window::Reused(index);
         }

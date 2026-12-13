@@ -427,6 +427,50 @@ mod tests {
             "a descriptor cell is written outside the gate; route it through \
              host_cells: {offenders:#?}"
         );
+        // Structure, not spelling: a host-heap address may only reach a raw copy or
+        // a driver call through a Permit. Every line that takes a `host_start`- or
+        // `host_handle`-derived address into `ptr::copy`/`write_bytes`/a create must
+        // live in this file; `d3d12_xs.rs` may not contain one.
+        let raw_into_host = [
+            "copy_nonoverlapping(src_host",
+            "write_bytes(host_handle",
+            "write_bytes(dst_host",
+            "(dst_host as *mut",
+            "(host_handle as *mut",
+            "(host_cell as *mut",
+        ];
+        let structure: Vec<String> = source
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().starts_with("//"))
+            .filter(|(_, line)| raw_into_host.iter().any(|pattern| line.contains(pattern)))
+            .map(|(index, line)| format!("{}: {}", index + 1, line.trim()))
+            .collect();
+        assert!(
+            structure.is_empty(),
+            "a host-cell address reaches a raw write outside the gate: {structure:#?}"
+        );
+        // `Writer::Creation` is issued: the create and copy paths ask the gate, so
+        // `blocked_creation` can name them in a run.
+        assert!(
+            source.matches("Writer::Creation").count() >= 4,
+            "the create and copy paths must issue Writer::Creation"
+        );
+        // The three driver-written families ask before the call.
+        for site in [
+            "fn create_host_view_checked",
+            "fn write_null_view_with",
+            "fn copy_descriptors_simple",
+        ] {
+            let at = source.find(site).expect("the site exists");
+            let body = &source[at..at + 4_000.min(source.len() - at)];
+            assert!(
+                body.contains("view_destination_permit")
+                    || body.contains("host_cells::permit")
+                    || body.contains("gate_for_records"),
+                "{site} does not ask the gate before writing the cell"
+            );
+        }
         // The plan writer is reachable only through two gated callers: the one
         // that takes DESC_WRITE_LOCK and the tail path's, which already holds it
         // (calling the locking form there is the self-deadlock this pins).

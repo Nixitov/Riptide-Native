@@ -7153,6 +7153,32 @@ fn record_pools() -> &'static Mutex<RecordPools> {
     RECORD_POOLS.get_or_init(|| Mutex::new(RecordPools::default()))
 }
 
+impl RecordPools {
+    /// An id no live pool holds, chosen below the 12 bits `window_guard` carries
+    /// (review 2, F2 residual: `next_id` wrapped into live ids after 4096 heap
+    /// re-creations, and two rings then shared every guard). `None` when all ids
+    /// are taken: the caller keeps the in-place path rather than aliasing.
+    fn allocate_id(&mut self) -> Option<u64> {
+        const IDS: u64 = 1 << 12;
+        for _ in 0..IDS {
+            let id = 1 + self.next_id % (IDS - 1);
+            self.next_id = self.next_id.wrapping_add(1);
+            if !self.pools.iter().any(|(_, pool)| pool.id() == id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Drop the pools whose windows were all freed and which served a bind, so a
+    /// heap that came and went does not keep a ring (or an id) for the process.
+    fn prune(&mut self) -> usize {
+        let before = self.pools.len();
+        self.pools.retain(|(_, pool)| !pool.reclaimable());
+        before - self.pools.len()
+    }
+}
+
 /// A bind served from a window: the window's byte offset in the host heap, and
 /// whether the caller must still fill it (a reused window already holds the
 /// bytes the bind needs).
@@ -7194,12 +7220,22 @@ fn record_window_bind(list: usize, record: HeapRecord, signature: u64) -> Option
     if freed != 0 {
         descriptor_record::WINDOW_FREED.fetch_add(freed, Ordering::Relaxed);
     }
+    // A heap that came and went leaves an empty ring behind: reclaim it, and its
+    // id, before the next allocation (review 2, F2 residual).
+    let pruned = pools.prune();
+    if pruned != 0 {
+        descriptor_record::WINDOW_POOLS_PRUNED.fetch_add(pruned as u64, Ordering::Relaxed);
+    }
     let key = (record.kind, record.host_count, start, record.host_start);
     let position = match pools.pools.iter().position(|(held, _)| *held == key) {
         Some(position) => position,
         None => {
-            let id = pools.next_id;
-            pools.next_id = pools.next_id.wrapping_add(1);
+            let Some(id) = pools.allocate_id() else {
+                // Every id below the guard's 12 bits is live: keep the in-place
+                // path rather than alias two rings under one guard.
+                descriptor_record::WINDOW_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
             let pool = descriptor_record::WindowPool::new(id, start, TABLE_WINDOW_CELLS, count);
             pools.pools.push((key, pool));
             pools.pools.len() - 1
@@ -10301,6 +10337,84 @@ mod descriptor_record_tests {
         crate::hle::release_scheduler::note_completed(queue, 1);
     }
 
+    /// A pool id is never handed to a second live pool: `window_guard` carries 12
+    /// bits, so an id reused while its ring lives would alias two heaps under one
+    /// guard (review 2, F2 residual). And a pool whose windows were all freed is
+    /// reclaimed instead of pinning its id for the process.
+    #[test]
+    fn a_pool_id_is_not_reused_while_its_pool_lives_and_empty_pools_are_pruned() {
+        let mut pools = RecordPools::default();
+        let first = pools.allocate_id().expect("an id");
+        pools.pools.push((
+            (0, 8, 0x1000, 0x2000),
+            descriptor_record::WindowPool::new(first, 4, 32, 1),
+        ));
+        // Serve the pool so it is not reclaimable while it holds a window.
+        let window = match pools.pools[0].1.acquire(0xaa) {
+            descriptor_record::Window::Fresh(index) => index,
+            other => panic!("a fresh window: {other:?}"),
+        };
+        assert_eq!(pools.prune(), 0, "a pool holding a window is kept");
+        // Walk the whole id space: a cursor that reaches a live pool's id must skip
+        // it (the old code handed the same id out after enough heap re-creations).
+        for _ in 0..(1 << 12) {
+            let next = pools.allocate_id().expect("an id");
+            assert_ne!(next, first, "a live pool keeps its id");
+        }
+        // Freeing every window makes the pool, and its id, reclaimable.
+        let guard = pools.pools[0].1.guard(window);
+        assert_eq!(pools.pools[0].1.release(|id| id == guard), 1);
+        assert!(pools.pools[0].1.reclaimable());
+        assert_eq!(pools.prune(), 1);
+        assert!(pools.pools.is_empty());
+    }
+
+    /// A `Create*View` or a `CopyDescriptors` destination is written by the driver
+    /// itself, so the gate has to answer before the call (review 2, §1 F1): a cell
+    /// a submission on the GPU reads is not writable, and a cell no heap owns (the
+    /// CPU-only staging cell) has no question to ask.
+    #[test]
+    fn a_creation_or_copy_destination_a_submission_reads_is_not_writable() {
+        let _guard = setup();
+        // A cell no heap owns: the staging cell, always writable for a create.
+        let outside: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        assert!(
+            view_destination_permit(outside as u64).is_none(),
+            "a cell no heap owns has nothing to ask"
+        );
+        // A view heap, shader-visible, whose page a submission reads.
+        let host: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        let record = HeapRecord {
+            start: host as u64,
+            host_start: host as u64,
+            host_count: 64,
+            shadow_count: 64,
+            logical_count: 64,
+            stride: 32,
+            flags: DESCRIPTOR_HEAP_SHADER_VISIBLE,
+            ..HeapRecord::default()
+        };
+        register_heap(record);
+        let page = crate::hle::host_cells::page_of(host as u64);
+        let reader = 0x5eed_0f01;
+        let queue = 0x5eed_0f02;
+        crate::hle::release_scheduler::note_cell_pages(reader, &[(page, 1)]);
+        crate::hle::release_scheduler::note_submitted(queue, 1, &[reader], &[]);
+        let permit = view_destination_permit(host as u64).expect("the heap owns the cell");
+        assert!(
+            !permit.writable(),
+            "the driver must not write a cell a submission reads"
+        );
+        assert!(permit.stale(), "and the refusal names the submission");
+        crate::hle::release_scheduler::note_completed(queue, 1);
+        assert!(
+            view_destination_permit(host as u64)
+                .expect("the heap owns the cell")
+                .writable(),
+            "and it is writable once the fence completes"
+        );
+    }
+
     #[test]
     fn a_record_cell_resolves_once_and_then_hits_its_key() {
         let _guard = setup();
@@ -12389,15 +12503,32 @@ fn create_host_view_staged(
     // SAFETY: the staging cell is committed; the host wrote it.
     let after = unsafe { std::ptr::read_unaligned(staging as *const [u32; 8]) };
     let words = host_cell_record([0u32; 8], after)?;
-    let copy = unsafe {
-        host_method::<HostCopyDescriptorsSimple>(device, pc::device::COPY_DESCRIPTORS_SIMPLE)
-    };
-    // SAFETY: a live device, one descriptor, a readable source and the same
-    // CBV/SRV/UAV heap kind at the destination.
-    unsafe { copy(device, 1, dst, staging, 0) };
+    // The descriptor reaches `dst` through the gate, not through the driver's
+    // CopyDescriptors: that call writes the cell without asking (review 2, §1 F1).
+    let permit = view_destination_permit(dst).unwrap_or_else(|| {
+        crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Creation)
+    });
+    if !crate::hle::host_cells::write_bytes(&permit, dst, staging as *const u8, 32) {
+        return None;
+    }
     // SAFETY: `dst` was checked readable by the caller.
     let landed = unsafe { std::ptr::read_unaligned(dst as *const [u32; 8]) };
     (landed == words).then_some(words)
+}
+
+/// The gate question for a cell a `Create*View` or a copy is about to write.
+/// `None` when no heap owns the cell (the CPU-only staging cell): nothing that can
+/// reach the GPU reads it. Review 2, §1 F1: the driver writes these cells itself,
+/// so the question must be asked *before* the call.
+fn view_destination_permit(handle: u64) -> Option<crate::hle::host_cells::Permit> {
+    let record = heap_for_handle(handle)?;
+    Some(gate_for_records(crate::hle::host_cells::permit(
+        0,
+        handle,
+        1,
+        host_increment(record.kind).max(1),
+        crate::hle::host_cells::Writer::Creation,
+    )))
 }
 
 /// The one place a host `Create*View` is called with a view built from decoded
@@ -12436,6 +12567,15 @@ fn create_host_view_checked(
     } else {
         0
     };
+    if let Some(permit) = view_destination_permit(handle)
+        && !permit.writable()
+    {
+        // A submission on the GPU reads this cell: the driver must not write it
+        // (review 2, §1 F1). Create into the CPU-only staging cell and copy the
+        // finished descriptor through the gate instead.
+        return create_host_view_staged(device, kind, resource, desc, handle, resource_width, site)
+            .is_some();
+    }
     match kind {
         HostViewKind::Srv => {
             // SAFETY: a live device, the host resource and a complete description.
@@ -18554,6 +18694,17 @@ fn write_null_view_with(
     // The host cell is one host increment; the title cell is one console stride.
     let host_stride = usize::try_from(host_increment(record.kind)).unwrap_or(32);
     let title_stride = usize::try_from(console_stride(record.kind)).unwrap_or(32);
+    let permit = match view_destination_permit(host_handle) {
+        // A submission on the GPU reads this cell: the null write would land under
+        // it (review 2, §1 F1). Refuse and count; the old bytes stay.
+        Some(permit) if !permit.writable() => {
+            crate::hle::host_cells::note_blocked(permit.writer());
+            return;
+        }
+        Some(permit) => permit,
+        // A cell no heap owns: nothing that can reach the GPU reads it.
+        None => crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Creation),
+    };
     if std::env::var_os("RIPTIDE_RTV_PROBE").is_some() && record.kind >= 2 {
         // The PC driver keeps the cell's view slot in the two host words at
         // +0x10; a memset here destroys it, and the next create at this cell
@@ -18577,13 +18728,14 @@ fn write_null_view_with(
         );
     }
     // SAFETY: the host heap slot (and, when asked, the title's shadow) are
-    // committed CPU memory of those sizes.
+    // committed CPU memory of those sizes. The host cell goes through the gate; the
+    // title's shadow cell is the title's own memory, not a shader-visible cell.
     unsafe {
-        std::ptr::write_bytes(host_handle as *mut u8, 0, host_stride);
         if write_shadow && record.start != record.host_start {
             std::ptr::write_bytes(handle as *mut u8, 0, title_stride);
         }
     }
+    crate::hle::host_cells::zero(&permit, host_handle, host_stride);
 }
 
 fn copy_view_to_shadow(record: HeapRecord, host_handle: u64, handle: u64) {
@@ -19869,7 +20021,34 @@ extern "system" fn copy_descriptors(
     let src_shader_visible = src_records
         .iter()
         .any(|record| record.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0);
-    if src_shader_visible {
+    // The driver's CopyDescriptors writes the destination cells itself: ask first
+    // (review 2, §1 F1). Any refused range sends the whole call down the CPU copy,
+    // which itself goes through the gate per range.
+    let dst_refused = dst_host.iter().enumerate().any(|(range, &first)| {
+        let (Some(record), Some(&start), Some(&size)) = (
+            dst_records.get(range),
+            dst_starts.get(range),
+            dst_sizes.get(range),
+        ) else {
+            return false;
+        };
+        let stride = u64::from(record.stride.max(1));
+        let index = start.saturating_sub(record.start) / stride;
+        let count = if size == u32::MAX {
+            u64::from(record.logical_count).saturating_sub(index)
+        } else {
+            u64::from(size)
+        };
+        !gate_for_records(crate::hle::host_cells::permit(
+            0,
+            first,
+            count,
+            host_stride(record),
+            crate::hle::host_cells::Writer::Creation,
+        ))
+        .writable()
+    });
+    if src_shader_visible || dst_refused {
         // A shader-visible heap is CPU write-only and cannot be a
         // CopyDescriptors source (debug layer #654): copy the host bytes.
         for range in 0..dst_host.len() {
@@ -20077,7 +20256,17 @@ extern "system" fn copy_descriptors_simple(
     else {
         return E_INVALIDARG as u32 as u64;
     };
-    if src_record.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0 {
+    // The driver writes the destination cells itself, so the gate must answer
+    // before the call: a cell a submission on the GPU reads is copied through the
+    // gate instead (review 2, §1 F1).
+    let dst_permit = gate_for_records(crate::hle::host_cells::permit(
+        0,
+        dst_host,
+        u64::from(count),
+        host_stride(&dst_record),
+        crate::hle::host_cells::Writer::Creation,
+    ));
+    if src_record.flags & DESCRIPTOR_HEAP_SHADER_VISIBLE != 0 || !dst_permit.writable() {
         // A shader-visible heap is CPU write-only and cannot be a
         // CopyDescriptors source (debug layer #654): copy the host bytes.
         let bytes = u64::from(count).saturating_mul(host_stride(&src_record));
@@ -20085,19 +20274,19 @@ extern "system" fn copy_descriptors_simple(
             && desc_readable(src_host as usize, bytes as usize)
             && desc_readable(dst_host as usize, bytes as usize)
         {
-            // SAFETY: both descriptor ranges were checked readable.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src_host as *const u8,
-                    dst_host as *mut u8,
-                    bytes as usize,
-                )
-            };
+            // The gate holds the write permission; a refused destination keeps the
+            // bytes its live list reads.
+            crate::hle::host_cells::write_bytes(
+                &dst_permit,
+                dst_host,
+                src_host as *const u8,
+                bytes as usize,
+            );
         }
         let total = DESC_CPU_COPY.fetch_add(1, Ordering::Relaxed) + 1;
         if total <= 8 {
             eprintln!(
-                "D3D12-VIEW CopyDescriptorsSimple cpu-copy count={count} (shader-visible source)"
+                "D3D12-VIEW CopyDescriptorsSimple cpu-copy count={count} (shader-visible source or refused destination)"
             );
         }
     } else {
