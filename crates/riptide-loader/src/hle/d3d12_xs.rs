@@ -6487,6 +6487,24 @@ fn set_host_increment(kind: u32, value: u64) {
 #[cfg(test)]
 static TEST_INCREMENT: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+static TEST_INCREMENT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Run `work` with `host_increment` forced to `value`. The override is
+/// process-global, so every test that forces it is serialized: a test that
+/// resets it mid-run would silently change another test's arithmetic (and a
+/// window test's with it).
+#[cfg(test)]
+fn with_test_increment<T>(value: u64, work: impl FnOnce() -> T) -> T {
+    let _guard = TEST_INCREMENT_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    TEST_INCREMENT.store(value, Ordering::Relaxed);
+    let result = work();
+    TEST_INCREMENT.store(0, Ordering::Relaxed);
+    result
+}
+
 fn host_increment(kind: u32) -> u64 {
     #[cfg(test)]
     {
@@ -7112,7 +7130,10 @@ fn record_window_bind(list: usize, record: HeapRecord, signature: u64) -> Option
     if count == 0 {
         return None;
     }
-    let stride = u64::from(record.stride.max(1));
+    // The ring is made of host cells: a window's cells are one host increment
+    // apart, never the console stride (review F5; WARP's views are 64 host bytes
+    // for a 32-byte console cell).
+    let increment = host_increment(record.kind).max(1);
     let mut pools = record_pools()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -7142,7 +7163,7 @@ fn record_window_bind(list: usize, record: HeapRecord, signature: u64) -> Option
             descriptor_record::WINDOW_REUSED.fetch_add(1, Ordering::Relaxed);
             descriptor_record::WINDOW_BINDS.fetch_add(1, Ordering::Relaxed);
             Some(WindowBind {
-                offset: pool.cell(index).saturating_mul(stride),
+                offset: pool.cell(index).saturating_mul(increment),
                 fresh: false,
                 cells: pool.cells(),
             })
@@ -7152,7 +7173,7 @@ fn record_window_bind(list: usize, record: HeapRecord, signature: u64) -> Option
             descriptor_record::WINDOW_FILLED.fetch_add(1, Ordering::Relaxed);
             descriptor_record::WINDOW_BINDS.fetch_add(1, Ordering::Relaxed);
             Some(WindowBind {
-                offset: pool.cell(index).saturating_mul(stride),
+                offset: pool.cell(index).saturating_mul(increment),
                 fresh: true,
                 cells: pool.cells(),
             })
@@ -7334,6 +7355,9 @@ fn table_window_offset(record: HeapRecord, slot: usize, offset: u64, range: u64)
     let windows = reserved / TABLE_WINDOW_CELLS;
     let window = DESC_TABLE_WINDOW_CURSOR.fetch_add(1, Ordering::Relaxed) % windows;
     let window_cell = start + window * TABLE_WINDOW_CELLS;
+    // The ring holds host cells, so a cell index is scaled by the host increment,
+    // not by the console stride (review F5).
+    let increment = host_increment(record.kind).max(1);
     static NULL_CELLS: AtomicU64 = AtomicU64::new(0);
     for cell in 0..range {
         let from = record
@@ -7342,8 +7366,8 @@ fn table_window_offset(record: HeapRecord, slot: usize, offset: u64, range: u64)
             .saturating_add(cell * stride);
         let to = record
             .host_start
-            .saturating_add(window_cell * stride)
-            .saturating_add(cell * stride);
+            .saturating_add(window_cell * increment)
+            .saturating_add(cell * increment);
         if !desc_readable(to as usize, stride as usize) {
             return None;
         }
@@ -7368,10 +7392,10 @@ fn table_window_offset(record: HeapRecord, slot: usize, offset: u64, range: u64)
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
         eprintln!(
             "DESC-TABLE-WINDOW slot={slot} title_offset={offset:#x} window={:#x} cells={range} total={total}",
-            window_cell * stride
+            window_cell * increment
         );
     }
-    Some(window_cell * stride)
+    Some(window_cell * increment)
 }
 
 /// The first host cell of the reserved window; a title mirror into it is skipped.
@@ -7591,9 +7615,9 @@ fn mirror_range_remember(
 /// CBV instead of an SRV. `None` keeps the old buffer-as-SRV behavior.
 ///
 /// `window` is `Some(byte offset)` when the bind is served from a record window:
-/// every cell is then written at `host_start + window + cell * stride`, and the
-/// console-index host cells are left exactly as the lists that read them left
-/// them. `list` is the recording list, named against each cell it reads.
+/// every cell is then written at `host_start + window + cell * host_increment`,
+/// and the console-index host cells are left exactly as the lists that read them
+/// left them. `list` is the recording list, named against each cell it reads.
 #[allow(clippy::too_many_arguments)]
 fn mirror_table_range_typed(
     record: HeapRecord,
@@ -7630,6 +7654,9 @@ fn mirror_table_range_typed(
         return (0, skipped);
     }
     let stride = u64::from(record.stride);
+    // Host cells are `increment` apart; the console stride is the title's step
+    // only. Every host address below is in host bytes (review F5).
+    let increment = host_increment(record.kind).max(1);
     let span = u64::from(record.logical_count).saturating_mul(stride);
     // The table mirror is bounded by the logical heap, not by the backed
     // shadow (`shadow_count` still bounds view handles and
@@ -7643,9 +7670,12 @@ fn mirror_table_range_typed(
     let write_base = window.unwrap_or(offset);
     let host_start = record.host_start.saturating_add(write_base);
     let range_len = count.saturating_mul(stride);
+    // The host side of the same range is one host increment per cell, so the
+    // probe must reach the last cell's start as well as its 32 bytes.
+    let host_len = count.saturating_mul(increment);
     let probe_start = Instant::now();
     let title_runs = readable_runs(title_start, range_len);
-    let host_runs = readable_runs(host_start, range_len);
+    let host_runs = readable_runs(host_start, host_len);
     crate::hle::cpu_profile::note_tail_probe(micros(probe_start.elapsed()));
     let mut title_bytes = vec![0u8; range_len as usize];
     for &(start, end) in &title_runs {
@@ -7697,7 +7727,7 @@ fn mirror_table_range_typed(
             record
                 .host_start
                 .saturating_add(write_base)
-                .saturating_add(cell.saturating_mul(stride))
+                .saturating_add(cell.saturating_mul(increment))
         } else {
             record
                 .host_start
@@ -8810,13 +8840,14 @@ fn write_null_uav(device: *mut c_void, dst: u64) {
 /// and forget their resolution keys, so the fill below writes every cell and no
 /// stale key can make the resolver skip one.
 fn reset_record_window(record: HeapRecord, window: WindowBind) {
-    let stride = u64::from(record.stride.max(1));
+    // Window cells are host cells: step them by the host increment (review F5).
+    let increment = host_increment(record.kind).max(1);
     let mut cleared = Vec::new();
     for cell in 0..window.cells {
         let to = record
             .host_start
             .saturating_add(window.offset)
-            .saturating_add(cell.saturating_mul(stride));
+            .saturating_add(cell.saturating_mul(increment));
         cleared.push(to);
         if desc_readable(to as usize, 32) {
             // The ring cell is zeroed before the bind that reads it.
@@ -8947,7 +8978,7 @@ fn mirror_bound_table(
             let copied = record
                 .host_start
                 .saturating_add(window)
-                .saturating_add(cell.saturating_mul(stride));
+                .saturating_add(cell.saturating_mul(host_increment(record.kind).max(1)));
             if source == 0 || !desc_readable(source as usize, 32) {
                 continue;
             }
@@ -9197,10 +9228,12 @@ fn mirror_bound_table(
         );
     } else {
         // A window bind's bytes are at the window, not at the console offset: the
-        // upload/dump must read what the shader will read.
+        // upload/dump must read what the shader will read. Both the window base
+        // and the cell step are host bytes, one increment per cell (review F5).
         let bound = record_window.map(|window| window.offset).unwrap_or(offset);
+        let increment = host_increment(record.kind).max(1);
         for cell in 0..range {
-            let cell_offset = bound.saturating_add(cell * 32);
+            let cell_offset = bound.saturating_add(cell.saturating_mul(increment));
             dump_bound_table_srv(label, record, cell_offset);
             upload_bound_table_srv(this, label, record, cell_offset);
         }
@@ -9215,7 +9248,7 @@ fn mirror_bound_table(
                 let host_at = record
                     .host_start
                     .saturating_add(offset)
-                    .saturating_add(cell * 32);
+                    .saturating_add(cell.saturating_mul(increment));
                 let mut title_words = [0u32; 8];
                 let mut host_words = [0u32; 8];
                 if desc_readable(title_at as usize, 32) {
@@ -9622,6 +9655,102 @@ mod descriptor_record_tests {
         crate::hle::host_cells::Permit::open(crate::hle::host_cells::Writer::Record)
     }
 
+    /// The window ring is host cells, not console cells (review F5). A window's
+    /// first cell is the ring's first host cell, so the `b0` byte offset lands on
+    /// it; read as console cells on a 64-byte host heap, the window starts in the
+    /// middle of the console cells a live list reads.
+    #[test]
+    fn a_record_window_starts_at_the_ring_in_host_units() {
+        let _guard = setup();
+        // Leaked so no later test's buffer can take this address: the window pool
+        // is keyed by the heap's host base and a freed address would alias it.
+        let title = Box::leak(vec![0x11u8; 128 * 32].into_boxed_slice());
+        let host = Box::leak(vec![0u8; 128 * 64].into_boxed_slice());
+        let mut record = heap(title.as_ptr() as u64);
+        record.host_start = host.as_ptr() as u64;
+        record.host_count = 128;
+        record.shadow_count = 128;
+        record.logical_count = 128;
+        let (reserved, window) = with_test_increment(64, || {
+            let reserved = table_window_reserved_start(record).expect("a reserved ring");
+            let window = record_window_bind(0x5eed_2a01, record, 0x5151).expect("a window");
+            (reserved, window)
+        });
+        assert!(window.fresh);
+        assert_eq!(window.cells, TABLE_WINDOW_CELLS);
+        assert_eq!(
+            window.offset,
+            reserved * 64,
+            "the window starts at the ring's first host cell"
+        );
+    }
+
+    /// A window's cells are one host increment apart, on both sides: `reset`
+    /// zeroes them and the fill writes them there (review F5). With the console
+    /// stride used instead, cell 1 lands in the high half of cell 0 and the
+    /// shader reads a neighbour's bytes.
+    #[test]
+    fn a_record_window_steps_its_cells_by_the_host_increment() {
+        let _guard = setup();
+        // Leaked so no later test's buffer can take this address (see above).
+        let title = Box::leak(vec![0u8; 128 * 32].into_boxed_slice());
+        // One distinct byte per console cell, so a misplaced copy is visible.
+        for cell in 0..128 {
+            title[cell * 32..(cell + 1) * 32].fill(0x20 + cell as u8);
+        }
+        let host = Box::leak(vec![0xFFu8; 128 * 64].into_boxed_slice());
+        let mut record = heap(title.as_ptr() as u64);
+        record.host_start = host.as_ptr() as u64;
+        record.host_count = 128;
+        record.shadow_count = 128;
+        record.logical_count = 128;
+        let list = 0x5eed_2a02;
+        with_test_increment(64, || {
+            let window = record_window_bind(list, record, 0x5152).expect("a window");
+            assert!(window.fresh);
+            reset_record_window(record, window);
+            let at = window.offset as usize;
+            assert_eq!(&host[at..at + 32], &[0u8; 32], "window cell 0 is cleared");
+            assert_eq!(
+                &host[at + 64..at + 96],
+                &[0u8; 32],
+                "window cell 1 is cleared"
+            );
+            assert_eq!(
+                &host[at + 32..at + 64],
+                &[0xFFu8; 32],
+                "the high half of cell 0 is not cell 1"
+            );
+            let (mirrored, skipped) = mirror_table_range_typed(
+                record,
+                0,
+                2,
+                2,
+                None,
+                None,
+                &[],
+                Some(window.offset),
+                list,
+            );
+            assert_eq!(mirrored, 2, "both cells were written: {skipped:?}");
+            assert_eq!(
+                &host[at..at + 32],
+                &title[..32],
+                "cell 0 at the window base"
+            );
+            assert_eq!(
+                &host[at + 64..at + 96],
+                &title[32..64],
+                "cell 1 one host increment later"
+            );
+            assert_eq!(
+                &host[at + 32..at + 64],
+                &[0xFFu8; 32],
+                "nothing is written between two window cells"
+            );
+        });
+    }
+
     #[test]
     fn a_record_cell_resolves_once_and_then_hits_its_key() {
         let _guard = setup();
@@ -9846,9 +9975,9 @@ mod descriptor_record_tests {
         let title: *mut [u8; 128] = Box::leak(Box::new([0xBBu8; 128]));
         let mut record = heap(title as u64);
         record.host_start = host as u64;
-        TEST_INCREMENT.store(64, Ordering::Relaxed);
-        write_null_view_with("test", record, host as u64, title as u64, true);
-        TEST_INCREMENT.store(0, Ordering::Relaxed);
+        with_test_increment(64, || {
+            write_null_view_with("test", record, host as u64, title as u64, true)
+        });
         // SAFETY: both are leaked 128-byte boxes in this test process.
         let (h, t) = unsafe {
             (
@@ -9897,9 +10026,7 @@ mod descriptor_record_tests {
         assert_eq!(reported_increment(2, 32), 128, "render targets");
         assert_eq!(reported_increment(3, 8), 128, "depth");
         let record = heap(0x1000);
-        TEST_INCREMENT.store(64, Ordering::Relaxed);
-        assert_eq!(host_offset(record, 0x40), 0x80);
-        TEST_INCREMENT.store(0, Ordering::Relaxed);
+        assert_eq!(with_test_increment(64, || host_offset(record, 0x40)), 0x80);
     }
     #[test]
     fn a_host_address_scales_the_console_index_by_the_host_increment() {
@@ -9907,21 +10034,21 @@ mod descriptor_record_tests {
         let record = heap(0x1000);
         // No device in a test: the increment defaults to 32, the identity.
         assert_eq!(host_offset(record, 0x40), 0x40);
-        TEST_INCREMENT.store(64, Ordering::Relaxed);
-        assert_eq!(
-            host_offset(record, 0x40),
-            0x80,
-            "WARP: one console cell is two host cells"
-        );
-        assert_eq!(host_offset(record, 0x20), 0x40);
-        let mut sampler = record;
-        sampler.kind = 1;
-        assert_eq!(
-            host_offset(sampler, 0x20),
-            0x80,
-            "16-byte sampler cells still scale to the host increment"
-        );
-        TEST_INCREMENT.store(0, Ordering::Relaxed);
+        with_test_increment(64, || {
+            assert_eq!(
+                host_offset(record, 0x40),
+                0x80,
+                "WARP: one console cell is two host cells"
+            );
+            assert_eq!(host_offset(record, 0x20), 0x40);
+            let mut sampler = record;
+            sampler.kind = 1;
+            assert_eq!(
+                host_offset(sampler, 0x20),
+                0x80,
+                "16-byte sampler cells still scale to the host increment"
+            );
+        });
     }
     #[test]
     fn an_srv_cell_is_not_kept_under_a_cbv_range_and_rebuilds_or_nulls() {
@@ -14191,9 +14318,10 @@ mod desc_translate_tests {
         // With no device the fallback is 32; with a device whose increment is 64
         // the same console cell maps to twice the host offset.
         assert_eq!(super::host_offset(record, 0x40), 0x40);
-        super::TEST_INCREMENT.store(64, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(super::host_offset(record, 0x40), 0x80);
-        super::TEST_INCREMENT.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            super::with_test_increment(64, || super::host_offset(record, 0x40)),
+            0x80
+        );
     }
 
     #[test]
