@@ -424,6 +424,16 @@ pub(crate) struct CellKey {
     pub(crate) epoch: u64,
 }
 
+/// The same view of the same host: only the placement epoch moved. The bytes the
+/// cell holds are already right, so the epoch alone must not force a rebuild
+/// (design doc section 4: "If it is the same host the key matches and only the
+/// stored epoch is refreshed: no rebuild").
+impl CellKey {
+    pub(crate) fn same_view(&self, other: &CellKey) -> bool {
+        self.record == other.record && self.kind == other.kind && self.host == other.host
+    }
+}
+
 /// What to do with a host cell whose record resolved to `next`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CellRewrite {
@@ -451,6 +461,10 @@ pub(crate) enum CellRewrite {
 pub(crate) fn rewrite(previous: Option<CellKey>, next: CellKey, recording: bool) -> CellRewrite {
     match previous {
         Some(previous) if previous == next => CellRewrite::Unchanged,
+        // The same view of the same host with a newer epoch: the bytes are already
+        // right, so only the stored key is refreshed. Rebuilding here is what a
+        // single placement used to cost every resolved cell (5.5 ms/frame at 300).
+        Some(previous) if previous.same_view(&next) => CellRewrite::Unchanged,
         None => CellRewrite::InPlace,
         Some(_) if recording => CellRewrite::NeedsWindow,
         Some(_) => CellRewrite::InPlace,
@@ -544,6 +558,12 @@ pub(crate) static REFUSED_UNREADABLE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 pub(crate) static RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Nanoseconds spent rebuilding a cell's view (the plan plus the driver create).
+pub(crate) static REBUILD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Resolutions whose placement epoch moved but whose view and host did not: the
+/// key was refreshed without a rebuild (design doc section 4).
+pub(crate) static EPOCH_REFRESHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 pub(crate) static REBUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -606,6 +626,10 @@ pub(crate) struct Counters {
     pub(crate) window_freed: u64,
     pub(crate) window_exhausted: u64,
     pub(crate) ns: u64,
+    /// Nanoseconds inside the rebuild itself (`record_plan` + the write, i.e. the
+    /// driver view create), and how many resolves the epoch-only refresh saved.
+    pub(crate) rebuild_ns: u64,
+    pub(crate) epoch_refreshes: u64,
 }
 
 pub(crate) fn counters() -> Counters {
@@ -632,6 +656,8 @@ pub(crate) fn counters() -> Counters {
         window_freed: WINDOW_FREED.swap(0, Relaxed),
         window_exhausted: WINDOW_EXHAUSTED.swap(0, Relaxed),
         ns: RESOLVE_NS.swap(0, Relaxed),
+        rebuild_ns: REBUILD_NS.swap(0, Relaxed),
+        epoch_refreshes: EPOCH_REFRESHES.swap(0, Relaxed),
     }
 }
 
@@ -1104,6 +1130,33 @@ mod tests {
         let key = cell_key(0x1000_0002, 0xabc0);
         assert_eq!(rewrite(Some(key), key, true), CellRewrite::Unchanged);
         assert_eq!(rewrite(Some(key), key, false), CellRewrite::Unchanged);
+    }
+
+    /// A placement bumps the epoch for every cell, but a cell whose record, kind
+    /// and host are unchanged holds the right bytes already: refreshing the stored
+    /// epoch is enough (design doc section 4). Rebuilding it is what made a single
+    /// placement cost every resolved cell (5.5 ms/frame at 300).
+    #[test]
+    fn an_epoch_only_change_is_not_a_rewrite() {
+        let key = cell_key(0x1000_0002, 0xabc0);
+        let mut newer = key;
+        newer.epoch = key.epoch + 1;
+        assert!(key.same_view(&newer), "the same record, kind and host");
+        assert_eq!(
+            rewrite(Some(key), newer, true),
+            CellRewrite::Unchanged,
+            "a recording list must not need a window for an epoch-only change"
+        );
+        assert_eq!(
+            rewrite(Some(key), newer, false),
+            CellRewrite::Unchanged,
+            "and nothing may be rebuilt in place either"
+        );
+        // A different host is a rebuild, epoch or not.
+        let mut moved = key;
+        moved.host = 0x5555;
+        assert!(!key.same_view(&moved));
+        assert_ne!(rewrite(Some(key), moved, false), CellRewrite::Unchanged);
     }
 
     #[test]

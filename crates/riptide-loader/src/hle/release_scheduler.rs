@@ -377,15 +377,6 @@ pub(crate) fn cell_unread_except(list: usize, page: u64) -> bool {
         .cell_unread_except(list as u64, page)
 }
 
-/// A submission on the GPU reads `page`.
-#[cfg(test)]
-pub(crate) fn cell_named_by_submission(page: u64) -> bool {
-    scheduler()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .cell_named_by_submission(page)
-}
-
 pub(crate) fn note_reset(list: usize) {
     scheduler()
         .lock()

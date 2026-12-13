@@ -7071,7 +7071,12 @@ fn resolve_record_cell_unlisted(
     let recording = !permit.writable();
     match descriptor_record::rewrite(previous, next, recording) {
         descriptor_record::CellRewrite::Unchanged => {
-            // The same view of the same resource: only the epoch moved.
+            // The same view of the same resource: only the epoch moved, and the
+            // bytes the cell holds are already right. Refresh the key, rebuild
+            // nothing (the design's per-cell epoch rule).
+            if previous != Some(next) {
+                descriptor_record::EPOCH_REFRESHES.fetch_add(1, Ordering::Relaxed);
+            }
             note_record_cell(host_cell, next);
             descriptor_record::CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             descriptor_record::RESOLVE_NS.fetch_add(
@@ -7090,7 +7095,12 @@ fn resolve_record_cell_unlisted(
         descriptor_record::CellRewrite::InPlace => {}
     }
     let plan = record_plan(&record, kind, buffer_kind);
+    let rebuild_started = Instant::now();
     let wrote = write_record_cell(permit, host_cell, plan, kind);
+    descriptor_record::REBUILD_NS.fetch_add(
+        u64::try_from(rebuild_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     if wrote || (matches!(plan, HostCellPlan::Null) && permit.writable()) {
         // A view the device could not make is retried on the next bind (the title
         // page may still be uncommitted); a null answer is final for this epoch. A
@@ -9786,8 +9796,19 @@ mod descriptor_record_tests {
         let named =
             crate::hle::host_cells::permit(0, cell, 1, 32, crate::hle::host_cells::Writer::Record);
         assert!(!named.writable(), "A reads the cell's page");
-        // A re-placement invalidates every resolved cell.
+        // A re-placement invalidates every resolved cell — a *different host at the
+        // same address*, not merely an epoch bump (an epoch-only change is a cache
+        // hit now: see `an_epoch_only_change_is_not_a_rewrite`).
         PLACEMENT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        let stale = record_cell_keys()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&cell)
+            .copied();
+        if let Some(mut stale) = stale {
+            stale.host = 0x5eed_0a0b;
+            note_record_cell(cell, stale);
+        }
         let deferred = descriptor_record::DEFERRED.load(Ordering::Relaxed);
         let rebuilds = descriptor_record::REBUILDS.load(Ordering::Relaxed);
         // The next bind (no list of its own: the tail path's shape) must not
