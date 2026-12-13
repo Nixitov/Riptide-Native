@@ -6787,6 +6787,27 @@ fn record_host(address: u64) -> Option<usize> {
     Some(host)
 }
 
+/// Whether a resolved wrapper is a live host a record may name: it has a host,
+/// retirement and the lazy path have not taken it, and it is still registered.
+/// `gpu_address != 0` alone was not enough — retirement nulls the host and
+/// leaves the address, so a stale registration became a view over a released
+/// resource (`docs/evidence/2026-12-14/records-shape-review.md` §4).
+fn record_resource_live(pointer: *mut ResourceObject) -> bool {
+    if pointer.is_null() {
+        return false;
+    }
+    // SAFETY: the registry holds live wrappers; the pointer came from it.
+    let host = unsafe { (*pointer).host };
+    if host.is_null() || resource_retired(pointer) || resource_deferred(pointer) {
+        return false;
+    }
+    let key = pointer as usize;
+    resource_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(&key)
+}
+
 /// The resource shape a stored view is checked against, from the wrapper the
 /// resolver found at the record's address. `None` for a null wrapper.
 fn record_resource_shape(
@@ -6798,13 +6819,21 @@ fn record_resource_shape(
     // SAFETY: the registry holds live resource wrappers.
     let (desc, host_bytes) = unsafe { ((*pointer).desc, (*pointer).host_bytes) };
     let host = host_resource_desc(&desc);
+    // A buffer's own range is its console width: a pooled buffer shares a host
+    // page, and `host_bytes` there is the page (a view inside the page but past
+    // the suballocation would read its neighbour — review §4).
+    let size_bytes = if desc.dimension == 1 && desc.width != 0 {
+        desc.width
+    } else {
+        host_bytes
+    };
     Some(crate::hle::view_fits::ResourceShape {
         format: host.format,
         dimension: desc.dimension,
         mip_levels: u32::from(desc.mip_levels),
         depth_or_array_size: u32::from(desc.depth_or_array_size),
         sample_count: desc.sample_count.max(1),
-        size_bytes: host_bytes.max(if desc.dimension == 1 { desc.width } else { 0 }),
+        size_bytes,
     })
 }
 
@@ -6832,6 +6861,44 @@ fn refuse_record_shape(
             resource.size_bytes
         );
     }
+}
+
+/// The kind a record's own description names, for a caller with no
+/// shader-declared kind (CopyDescriptors preserves the view, not the bind).
+fn record_declared_kind(record: &descriptor_record::Record) -> CellKind {
+    match record.kind {
+        descriptor_record::RecordKind::Constant => CellKind::Cbv,
+        descriptor_record::RecordKind::Entry => {
+            let view = view_records()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .lookup(*record);
+            match view {
+                Some(descriptor_record::ViewDesc::View {
+                    role: descriptor_record::ViewRole::Uav,
+                    ..
+                }) => CellKind::Uav,
+                // A buffer record is a shader resource view: a CBV over the same
+                // bytes would read the wrong role (review §1).
+                Some(descriptor_record::ViewDesc::Buffer { .. })
+                | Some(descriptor_record::ViewDesc::View {
+                    role: descriptor_record::ViewRole::Srv,
+                    ..
+                }) => CellKind::Srv,
+                // A stale record resolves to null either way.
+                None => CellKind::Srv,
+            }
+        }
+        descriptor_record::RecordKind::Placed | descriptor_record::RecordKind::Mip => CellKind::Srv,
+    }
+}
+
+/// A target whose shape refused a rebuild keeps its last valid host; naming it
+/// for the list that binds it stops the scheduler freeing it in use
+/// (`docs/evidence/2026-12-14/records-shape-review.md` §3).
+fn keep_target_host(list: usize, recorded: usize) -> usize {
+    stamp_list_host(list, recorded);
+    recorded
 }
 
 /// The view-record table behind `RIPTIDE_DESC_RECORDS`: API-created views keep
@@ -6873,7 +6940,10 @@ fn entry_plan(
             };
             // SAFETY: the registry holds live resource wrappers.
             let host_gpu = unsafe { (*pointer).gpu_address };
-            if host_gpu == 0 {
+            // A record may only name a live host: a retired or lazy wrapper
+            // keeps its GPU address but has no host to build the view against
+            // (review §4).
+            if host_gpu == 0 || !record_resource_live(pointer) {
                 descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
                 return HostCellPlan::Null;
             }
@@ -6935,6 +7005,11 @@ fn entry_plan(
                 descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
                 return HostCellPlan::Null;
             }
+            // Only a live host may carry the view (review §4).
+            if !record_resource_live(pointer) {
+                descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
+                return HostCellPlan::Null;
+            }
             // The stored description must still fit the resource that lives at
             // `base` now: a re-placement can put a different shape there.
             let shape_role = match role {
@@ -6986,20 +7061,26 @@ fn record_plan(
     ) {
         (descriptor_record::RecordKind::Constant, Some(address), Some(size)) => {
             // The CBV range must fit the resource current at the address: a
-            // re-placement can leave less than the stored size behind it.
-            if let Some((pointer, offset, _gpu, _size)) = resource_for_console_gpu(address)
-                && let Some(resource) = record_resource_shape(pointer)
-                && let Err(mismatch) = crate::hle::view_fits::view_fits(
-                    crate::hle::view_fits::ViewShape::Constant {
-                        offset,
-                        size: u64::from(size),
-                    },
-                    resource,
-                )
-            {
-                let words = [address as u32, (address >> 32) as u32, size, 0];
-                refuse_record_shape("constant", &words, resource, mismatch);
-                return HostCellPlan::NullIncompatible;
+            // re-placement can leave less than the stored size behind it, and
+            // only a live host may carry the view (review §4).
+            if let Some((pointer, offset, _gpu, _size)) = resource_for_console_gpu(address) {
+                if !record_resource_live(pointer) {
+                    descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
+                    return HostCellPlan::Null;
+                }
+                if let Some(resource) = record_resource_shape(pointer)
+                    && let Err(mismatch) = crate::hle::view_fits::view_fits(
+                        crate::hle::view_fits::ViewShape::Constant {
+                            offset,
+                            size: u64::from(size),
+                        },
+                        resource,
+                    )
+                {
+                    let words = [address as u32, (address >> 32) as u32, size, 0];
+                    refuse_record_shape("constant", &words, resource, mismatch);
+                    return HostCellPlan::NullIncompatible;
+                }
             }
             HostCellPlan::Constant {
                 address,
@@ -10971,7 +11052,7 @@ mod descriptor_record_tests {
     fn a_texture_record_over_a_smaller_resource_is_refused_and_counted() {
         let _guard = setup();
         const GPU: u64 = 0x7ff0_0000_0000;
-        let pointer = Box::into_raw(Box::new(ResourceObject {
+        let pointer: *mut ResourceObject = Box::leak(Box::new(ResourceObject {
             vtable: std::ptr::null(),
             bits: 0,
             refs: std::sync::atomic::AtomicU32::new(1),
@@ -10983,7 +11064,9 @@ mod descriptor_record_tests {
                 sample_count: 1,
                 ..ResourceDesc::default()
             },
-            host: std::ptr::null_mut(),
+            // A live host: without one the record resolves to null (liveness),
+            // which is not what this test is about.
+            host: fake_host(),
             device: std::ptr::null_mut(),
             title_address: 0x3_0000,
             gpu_address: GPU,
@@ -11026,12 +11109,7 @@ mod descriptor_record_tests {
             ),
             "a view that fits is still rebuilt"
         );
-        // SAFETY: the test owns the box it registered.
-        drop(unsafe { Box::from_raw(pointer) });
-        resource_registry()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .retain(|&entry| entry != pointer as usize);
+        unregister(pointer);
     }
 
     /// A constant record whose stored size runs past the resource current at its
@@ -11040,7 +11118,7 @@ mod descriptor_record_tests {
     fn a_constant_record_past_the_current_resource_is_refused() {
         let _guard = setup();
         const TITLE: u64 = 0x6_0000_0000;
-        let pointer = Box::into_raw(Box::new(ResourceObject {
+        let pointer: *mut ResourceObject = Box::leak(Box::new(ResourceObject {
             vtable: std::ptr::null(),
             bits: 0,
             refs: std::sync::atomic::AtomicU32::new(1),
@@ -11053,7 +11131,7 @@ mod descriptor_record_tests {
                 sample_count: 1,
                 ..ResourceDesc::default()
             },
-            host: std::ptr::null_mut(),
+            host: fake_host(),
             device: std::ptr::null_mut(),
             title_address: TITLE,
             gpu_address: 0x6f00_0000,
@@ -11074,12 +11152,212 @@ mod descriptor_record_tests {
             record_plan(&fits, CellKind::Cbv, None),
             HostCellPlan::Constant { .. }
         ));
-        // SAFETY: the test owns the box it registered.
-        drop(unsafe { Box::from_raw(pointer) });
-        resource_registry()
+        unregister(pointer);
+    }
+
+    fn test_resource(
+        title: u64,
+        gpu: u64,
+        desc: ResourceDesc,
+        host_bytes: u64,
+        host: *mut std::ffi::c_void,
+        page_key: u64,
+    ) -> *mut ResourceObject {
+        Box::leak(Box::new(ResourceObject {
+            vtable: std::ptr::null(),
+            bits: 0,
+            refs: std::sync::atomic::AtomicU32::new(1),
+            desc,
+            host,
+            device: std::ptr::null_mut(),
+            title_address: title,
+            gpu_address: gpu,
+            host_bytes,
+            loader_owned: false,
+            page_key,
+        }))
+    }
+
+    fn unregister(pointer: *mut ResourceObject) {
+        // The box is leaked: another test may scan the registry while this one
+        // ends, and a freed wrapper there would fault.
+        unregister_resource(pointer);
+    }
+
+    /// A fake host pointer with its width already cached: the registry scans on a
+    /// GPU address ask for a resource's real width, and a real create caches it
+    /// the same way, so the scan never calls GetDesc on a test pointer.
+    fn fake_host() -> *mut std::ffi::c_void {
+        const HOST: usize = 0x1000_0000;
+        resource_width_cache()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .retain(|&entry| entry != pointer as usize);
+            .insert(HOST, 0x4000);
+        HOST as *mut std::ffi::c_void
+    }
+
+    fn texture_desc(mips: u16) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            mip_levels: mips,
+            depth_or_array_size: 1,
+            format: 28,
+            sample_count: 1,
+            ..ResourceDesc::default()
+        }
+    }
+
+    /// A record resolves only to a resource that has a host and is still live:
+    /// `gpu_address != 0` alone let a wrapper whose host retirement nulled
+    /// produce a view over a released resource
+    /// (`docs/evidence/2026-12-14/records-shape-review.md` §4).
+    #[test]
+    fn a_record_over_a_hostless_wrapper_resolves_to_null() {
+        let _guard = setup();
+        const GPU: u64 = 0x7ff1_0000_0000;
+        let host = fake_host();
+        let pointer = test_resource(
+            0x6_1000_0000,
+            GPU,
+            texture_desc(4),
+            0x4000,
+            std::ptr::null_mut(),
+            0,
+        );
+        register_resource(pointer);
+        let mut words = [0u32; 12];
+        words[..10].copy_from_slice(&[28, 5, 0, 0, 0, 1, 0, 1, 0, 0]);
+        let (index, generation) = view_records()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(descriptor_record::ViewDesc::View {
+                base: GPU,
+                role: descriptor_record::ViewRole::Srv,
+                words,
+            })
+            .expect("a view entry");
+        let record = Record::entry(index, generation).expect("a record");
+        assert!(
+            matches!(
+                record_plan(&record, CellKind::Srv, None),
+                HostCellPlan::Null
+            ),
+            "no host, no view"
+        );
+        // SAFETY: the test owns the wrapper.
+        unsafe {
+            (*pointer).host = host;
+        }
+        assert!(
+            matches!(
+                record_plan(&record, CellKind::Srv, None),
+                HostCellPlan::EntrySrv { .. }
+            ),
+            "a live host resolves"
+        );
+        unregister(pointer);
+    }
+
+    /// A pooled buffer shares a host page; its own range is the console width,
+    /// not the page's allocation (a view inside the page but past the
+    /// suballocation reads its neighbour).
+    #[test]
+    fn a_pooled_buffer_is_bounded_by_its_own_range() {
+        let pointer = test_resource(
+            0x6_2000_0000,
+            0x6f00_1000,
+            ResourceDesc {
+                dimension: 1,
+                width: 256,
+                mip_levels: 1,
+                depth_or_array_size: 1,
+                format: 0,
+                sample_count: 1,
+                ..ResourceDesc::default()
+            },
+            0x1_0000, // the page
+            0x1000_0000usize as *mut std::ffi::c_void,
+            7, // pooled
+        );
+        let shape = record_resource_shape(pointer).expect("a shape");
+        assert_eq!(shape.size_bytes, 256, "the suballocation, not the page");
+        // A CBV of 512 bytes does not fit a 256-byte suballocation.
+        let mismatch = crate::hle::view_fits::view_fits(
+            crate::hle::view_fits::ViewShape::Constant {
+                offset: 0,
+                size: 512,
+            },
+            shape,
+        )
+        .expect_err("past the suballocation");
+        assert_eq!(mismatch.class(), "cbv-range");
+    }
+
+    /// A copy preserves the view, not the bind: the rebuilt plan must use the
+    /// kind the record's own description names, not always a CBV
+    /// (`docs/evidence/2026-12-14/records-shape-review.md` §1).
+    #[test]
+    fn a_copied_record_is_rebuilt_as_the_kind_it_names() {
+        let _guard = setup();
+        let constant = Record::constant(0x1000, 0x100).expect("a constant");
+        assert_eq!(record_declared_kind(&constant), CellKind::Cbv);
+        let (buffer_index, buffer_generation) = view_records()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(descriptor_record::ViewDesc::Buffer {
+                base: 0x1000,
+                count: 4,
+                element: 4,
+                stride: 0,
+                format: 41,
+                raw: false,
+            })
+            .expect("a buffer entry");
+        assert_eq!(
+            record_declared_kind(
+                &Record::entry(buffer_index, buffer_generation).expect("a record")
+            ),
+            CellKind::Srv,
+            "a buffer view is an SRV, not a CBV"
+        );
+        let (uav_index, uav_generation) = view_records()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(descriptor_record::ViewDesc::View {
+                base: 0x1000,
+                role: descriptor_record::ViewRole::Uav,
+                words: [0u32; 12],
+            })
+            .expect("a UAV entry");
+        assert_eq!(
+            record_declared_kind(&Record::entry(uav_index, uav_generation).expect("a record")),
+            CellKind::Uav
+        );
+    }
+
+    /// A target whose shape refused a rebuild keeps its last valid host, and
+    /// that host is named for the list binding it so the scheduler cannot free
+    /// it while the list uses it
+    /// (`docs/evidence/2026-12-14/records-shape-review.md` §3).
+    #[test]
+    fn a_kept_target_host_is_named_for_the_list() {
+        let _guard = setup();
+        let list = 0x6f01usize;
+        let host = 0x6e01_0000_0042usize;
+        assert!(
+            crate::hle::release_scheduler::unread(host as u64),
+            "nothing names the host yet"
+        );
+        assert_eq!(keep_target_host(list, host), host);
+        assert!(
+            !crate::hle::release_scheduler::unread(host as u64),
+            "the list that binds the kept host names it"
+        );
+        crate::hle::release_scheduler::note_reset(list);
+        assert!(
+            crate::hle::release_scheduler::unread(host as u64),
+            "and the naming ends with the list"
+        );
     }
 }
 
@@ -13367,7 +13645,10 @@ fn resolve_copied_records(
             continue;
         };
         descriptor_record::RESOLVES.fetch_add(1, Ordering::Relaxed);
-        let kind = CellKind::Cbv;
+        // CopyDescriptors preserves the *view*, not the bind that reads it: the
+        // plan must use the kind the record's own description names, or every
+        // copied record is rebuilt as a CBV (review §1).
+        let kind = record_declared_kind(&record);
         let plan = record_plan(&record, kind, None);
         // One gate for the whole destination range: a copy into a page a live
         // list reads is deferred, never written under it.
@@ -29951,7 +30232,7 @@ extern "system" fn list_targets(
                 }
             }
             let mut resource = if desc_records_enabled() {
-                resolve_target_view(title).unwrap_or_else(|| {
+                resolve_target_view(title, this as usize).unwrap_or_else(|| {
                     rtv_resources()
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
@@ -30030,7 +30311,7 @@ extern "system" fn list_targets(
             if desc_records_enabled() {
                 // A re-bound depth handle follows the resource current at its
                 // console VA (the DSV mapping the clears use).
-                resolve_target_view(title);
+                resolve_target_view(title, this as usize);
             }
             let Some((host_handle, _record)) = view_handle("OMSetRenderTargets depth", title)
             else {
@@ -36250,7 +36531,7 @@ extern "system" fn list_clear_rtv(
     }
     let handle = handle as u64;
     let mut mapped = if desc_records_enabled() {
-        resolve_target_view(handle).or_else(|| {
+        resolve_target_view(handle, this as usize).or_else(|| {
             rtv_resources()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -41027,7 +41308,7 @@ fn target_needs_rebuild(recorded: usize, current: usize) -> bool {
 /// the view recorded. Same host: nothing to do. A different host: rebuild the
 /// same view in the same host cell (creation during recording is legal). An
 /// incompatible resource keeps the old mapping, never an illegal create.
-fn resolve_target_view(handle: u64) -> Option<usize> {
+fn resolve_target_view(handle: u64, list: usize) -> Option<usize> {
     let view = view_descs()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -41072,6 +41353,10 @@ fn resolve_target_view(handle: u64) -> Option<usize> {
         (desc, host_resource_desc(&desc).format)
     };
     if !revive_view_allowed(depth, resource_desc.flags, view.words[0], resource_format) {
+        // The recorded host stays bound, so the list using it must name it:
+        // otherwise the scheduler could free the host while the cell still holds
+        // its descriptor (review §3).
+        keep_target_host(list, recorded);
         TARGET_STALE.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -41096,6 +41381,10 @@ fn resolve_target_view(handle: u64) -> Option<usize> {
             resource,
             mismatch,
         );
+        // The old host is kept and the list that binds it names it, so a
+        // release cannot free it while the cell still holds its descriptor
+        // (review §3).
+        keep_target_host(list, recorded);
         TARGET_STALE.fetch_add(1, Ordering::Relaxed);
         return None;
     }

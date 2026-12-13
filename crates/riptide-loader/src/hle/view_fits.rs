@@ -107,6 +107,11 @@ pub(crate) enum Mismatch {
         end: u64,
         size: u64,
     },
+    /// A buffer view whose element size cannot be derived: the range is
+    /// unbounded, so the view is refused rather than passed.
+    BufferElement {
+        format: u32,
+    },
     ConstantRange {
         end: u64,
         size: u64,
@@ -126,6 +131,7 @@ impl Mismatch {
             Self::Mips { .. } => "mips",
             Self::ArraySlices { .. } => "array",
             Self::BufferRange { .. } => "buffer-range",
+            Self::BufferElement { .. } => "buffer-element",
             Self::ConstantRange { .. } => "cbv-range",
             Self::SampleCount { .. } => "sample-count",
         }
@@ -152,9 +158,10 @@ pub(crate) fn view_fits(view: ViewShape, resource: ResourceShape) -> Result<(), 
                 });
             }
             if element_bytes == 0 {
-                // An unknown typed format cannot be bounded; the caller already
-                // refused what the host would (the decoded path's validator).
-                return Ok(());
+                // An element size the format table cannot derive leaves the
+                // range unbounded: fail closed, never pass an unchecked read
+                // (`docs/evidence/2026-12-14/records-shape-review.md` §2).
+                return Err(Mismatch::BufferElement { format });
             }
             let Some(end) = u64::from(num_elements)
                 .checked_mul(element_bytes)
@@ -349,7 +356,7 @@ pub(crate) fn view_shape(role: ShapeRole, words: &[u32]) -> Option<ViewShape> {
     // resource answers it. A DSV's 5/6 are the multisampled dimensions.
     let multisample = matches!(
         (role, dimension),
-        (ShapeRole::Srv, 6 | 7) | (ShapeRole::Dsv, 5 | 6)
+        (ShapeRole::Srv, 6 | 7) | (ShapeRole::Rtv, 6 | 7) | (ShapeRole::Dsv, 5 | 6)
     );
     // A render-target/depth view names one mip slice; an SRV/UAV names a range.
     let (most_detailed_mip, mip_levels) = match role {
@@ -589,7 +596,7 @@ pub(crate) fn typed_format_bytes(format: u32) -> Option<u64> {
 mod tests {
     use super::{
         Mismatch, ResourceShape, ShapeRole, TextureDimension, ViewShape, format_castable,
-        view_fits, view_shape,
+        typed_format_bytes, view_fits, view_shape,
     };
 
     fn texture(format: u32) -> ResourceShape {
@@ -808,6 +815,68 @@ mod tests {
             num_elements: 128,
         };
         assert_eq!(view_fits(offset, buffer), Ok(()), "512 + 128 * 4 = 1024");
+    }
+
+    /// Rule 5 must fail **closed**: an element size that cannot be derived for
+    /// the view's format leaves the range unbounded, so the view is refused
+    /// (`docs/evidence/2026-12-14/records-shape-review.md` §2, "rule 5 fails
+    /// open").
+    #[test]
+    fn rule_five_refuses_a_buffer_whose_element_size_is_unknown() {
+        let buffer = ResourceShape {
+            format: 0,
+            dimension: 1,
+            mip_levels: 1,
+            depth_or_array_size: 1,
+            sample_count: 1,
+            size_bytes: 1024,
+        };
+        let unknown = ViewShape::Buffer {
+            // R8G8_TYPELESS (47): not a typed buffer view format, so no element
+            // size exists and the range cannot be bounded.
+            format: 47,
+            element_bytes: 0,
+            first_element_bytes: 0,
+            num_elements: 4,
+        };
+        let mismatch = view_fits(unknown, buffer).expect_err("an unbounded range is refused");
+        assert_eq!(mismatch.class(), "buffer-element");
+        assert_eq!(mismatch, Mismatch::BufferElement { format: 47 });
+        // The size is derived where the format table knows it.
+        assert_eq!(typed_format_bytes(41), Some(4));
+        assert_eq!(typed_format_bytes(11), Some(8));
+        assert_eq!(typed_format_bytes(47), None);
+    }
+
+    /// An RTV's multisampled dimensions are `TEXTURE2DMS` (6) and
+    /// `TEXTURE2DMSARRAY` (7) — `D3D12_RTV_DIMENSION` in `d3d12.h` — so an MS
+    /// target view over a multisampled resource must pass rule 7
+    /// (`docs/evidence/2026-12-14/records-shape-review.md` §2, "an MSAA RTV is
+    /// always refused").
+    #[test]
+    fn a_multisampled_rtv_over_a_multisampled_resource_fits() {
+        let words = [28u32, 7, 0, 2, 4]; // formats/dim present; MSARRAY fields
+        let shape = view_shape(ShapeRole::Rtv, &words).expect("an RTV shape");
+        match shape {
+            ViewShape::Texture {
+                dimension,
+                multisample,
+                first_array_slice,
+                array_size,
+                ..
+            } => {
+                assert_eq!(dimension, TextureDimension::Tex2DArray);
+                assert!(multisample, "TEXTURE2DMSARRAY is a multisampled view");
+                assert_eq!((first_array_slice, array_size), (2, 4));
+            }
+            other => panic!("a texture shape: {other:?}"),
+        }
+        let mut ms = texture(28);
+        ms.sample_count = 4;
+        assert_eq!(view_fits(shape, ms), Ok(()), "an MS RTV on an MS target");
+        // And the single-sample form still refuses the MS resource.
+        let single = view_shape(ShapeRole::Rtv, &[28, 4, 0, 0]).expect("an RTV shape");
+        assert!(view_fits(single, ms).is_err());
     }
 
     /// Rule 6: `offset + size <= resource size`.
