@@ -306,6 +306,25 @@ mod tests {
         assert!(Permit::open(Writer::Ring).writable());
     }
 
+    /// The 2026-12-13 second attempt's crash, reduced: a bind whose page an open
+    /// list reads is refused, so `mirror_bound_table` must serve the bind from a
+    /// window rather than leave the cells unwritten (a zero cell that the title
+    /// itself reads is a null pointer in title code, `gate-warp-on-3` / `f1-warp-b`).
+    #[test]
+    fn a_refused_bind_of_any_cell_kind_must_be_served_from_a_window() {
+        const PAGE: u64 = 0x2307_6c00_0000;
+        // Another list is recording through the same page, so nothing there may
+        // be written in place: not a record cell, and not a title descriptor.
+        name_range(0x9201, PAGE, 4, 0x20);
+        let bind = permit(0x9202, PAGE, 4, 0x20, Writer::Mirror);
+        assert!(
+            !bind.writable(),
+            "the bind must be diverted, not written in place"
+        );
+        // A window cell is fresh: the same bind is writable there.
+        assert!(Permit::open(Writer::Mirror).writable());
+    }
+
     /// The writer set, enumerated: every raw write into a shader-visible host
     /// cell lives in this file. `d3d12_xs.rs` may still *find* the cells (it
     /// probes and reads them), but it cannot write one without a `Permit`, which

@@ -9006,15 +9006,33 @@ fn mirror_bound_table(
     // served from a window of the same reserved ring, rebased the same way
     // (`docs/design/descriptor-records.md` §5.2). The console-index cells are
     // left alone: the list that reads them keeps the bytes it recorded.
-    let record_window = if desc_records_enabled()
-        && record_range_needs_window(
-            record,
-            offset,
+    // A bind whose cells a live list may read must not touch them: it is served
+    // from a window of the reserved ring, whatever the cells hold (a record, a
+    // translated title descriptor, or nothing yet). The record-only decision was
+    // the bug the 2026-12-13 second attempt died of: a refused *non-record* first
+    // translation left zeros in a cell the title itself reads, and the title
+    // dereferenced the null it found. Every refused bind is diverted now.
+    let mut needs_window = false;
+    if desc_records_enabled() {
+        let host_first = record.host_start.saturating_add(offset);
+        let permit = crate::hle::host_cells::permit(
+            this as usize,
+            host_first,
             range,
-            srv_cells.as_deref(),
-            uav_cells.as_deref(),
-            &buffer_kinds,
-        ) {
+            host_increment(record.kind).max(1),
+            crate::hle::host_cells::Writer::Mirror,
+        );
+        needs_window = !permit.writable()
+            || record_range_needs_window(
+                record,
+                offset,
+                range,
+                srv_cells.as_deref(),
+                uav_cells.as_deref(),
+                &buffer_kinds,
+            );
+    }
+    let record_window = if needs_window {
         let signature = record_window_signature(
             record,
             offset,
