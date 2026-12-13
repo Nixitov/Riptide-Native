@@ -907,6 +907,84 @@ fn drain_info_queue(device: *mut c_void, label: &'static str) {
 }
 
 #[cfg(test)]
+mod view_cell_tests {
+    use super::*;
+
+    fn record(kind: u32, host_count: u32) -> HeapRecord {
+        HeapRecord {
+            start: 0x1000_0000,
+            host_start: 0x2000_0000,
+            host_heap: 1,
+            kind,
+            flags: 0,
+            host_count,
+            shadow_count: host_count,
+            logical_count: host_count,
+            stride: console_stride(kind),
+        }
+    }
+
+    #[test]
+    fn a_host_handle_is_inside_a_heap_counted_in_host_increments() {
+        // NVIDIA increments are 32/32/32/8 for views/samplers/RTV/DSV while the
+        // console strides are 32/16/128/128: the heap's host extent is
+        // host_count * host_increment, so RTV cell 15 is host byte 15 * 32, not
+        // 15 * 128.
+        for (kind, host_increment) in [(0u32, 32u64), (1, 32), (2, 32), (3, 8)] {
+            let heap = record(kind, 4096);
+            let last = 0x2000_0000 + 4095 * host_increment;
+            assert!(host_handle_in_heap(heap, 0x2000_0000, host_increment));
+            assert!(host_handle_in_heap(heap, last, host_increment));
+            assert!(!host_handle_in_heap(
+                heap,
+                last + host_increment,
+                host_increment
+            ));
+            // The RTV cell the crash named: console index 15 -> host + 0x1e0.
+            let cell = 0x2000_0000 + 15 * host_increment;
+            assert!(host_handle_in_heap(heap, cell, host_increment));
+        }
+        let rtv = record(2, 4096);
+        assert_eq!(
+            rtv.host_start + host_offset_with(rtv, 15 * 128, 32),
+            0x2000_0000 + 15 * 32
+        );
+    }
+
+    #[test]
+    fn a_re_created_view_cell_whose_record_is_gone_is_dead() {
+        // The PC runtime keeps the created view's slot in the cell's second 16
+        // bytes and hands it to the driver, which writes the new view through it.
+        // Creating at such a cell without the record faults the driver at 0.
+        assert!(view_cell_record_dead(true, 0));
+        // A cell we never created a view at keeps the record heap creation gave it.
+        assert!(!view_cell_record_dead(false, 0));
+        // A re-created cell whose record is still there is used as it is.
+        assert!(!view_cell_record_dead(true, 0x0000_0206_5919_2118));
+    }
+
+    #[test]
+    fn a_dead_cell_is_relocated_to_a_spare_cell_of_the_same_kind() {
+        let rtv = record(2, 4096);
+        assert_eq!(
+            view_cell_relocation(rtv, true, 0),
+            ViewCellPlan::Relocate,
+            "a re-created RTV cell without its runtime record must move"
+        );
+        assert_eq!(
+            view_cell_relocation(rtv, true, 0x206_5919_2118),
+            ViewCellPlan::Keep
+        );
+        assert_eq!(view_cell_relocation(rtv, false, 0), ViewCellPlan::Keep);
+        // Only RTV/DSV heaps are relocated: their cells are never shader-indexed.
+        assert_eq!(
+            view_cell_relocation(record(0, 4096), true, 0),
+            ViewCellPlan::Keep
+        );
+    }
+}
+
+#[cfg(test)]
 mod heap_index_tests {
     use super::*;
 
@@ -6369,6 +6447,12 @@ fn view_handle(label: &'static str, handle: u64) -> Option<(u64, HeapRecord)> {
     } else {
         record.host_start + host_offset(record, offset)
     };
+    let host_handle = relocated_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&handle)
+        .copied()
+        .unwrap_or(host_handle);
     Some((host_handle, record))
 }
 
@@ -6436,8 +6520,14 @@ fn host_stride(record: &HeapRecord) -> u64 {
 
 /// The host address for a console byte offset inside record's heap.
 fn host_offset(record: HeapRecord, console_offset: u64) -> u64 {
+    host_offset_with(record, console_offset, host_increment(record.kind))
+}
+
+/// [`host_offset`] with the host increment given, so the mapping is a pure
+/// function over both sides of the pair (NVIDIA 32/32/32/8, console 32/16/128/128).
+fn host_offset_with(record: HeapRecord, console_offset: u64, host_increment: u64) -> u64 {
     let stride = u64::from(console_stride(record.kind).max(1));
-    (console_offset / stride).saturating_mul(host_increment(record.kind))
+    (console_offset / stride).saturating_mul(host_increment)
 }
 
 /// The bytes of one host descriptor the title shadow receives: one host
@@ -6481,6 +6571,12 @@ fn descriptor_copy_handle(label: &'static str, handle: u64) -> Option<(u64, Heap
     } else {
         record.host_start + host_offset(record, offset)
     };
+    let host_handle = relocated_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&handle)
+        .copied()
+        .unwrap_or(host_handle);
     Some((host_handle, record))
 }
 
@@ -16857,7 +16953,7 @@ fn probe_rtv_cell(
     let end = record
         .host_start
         .saturating_add(host_count.saturating_mul(host_increment));
-    let in_range = host_handle >= record.host_start && host_handle < end;
+    let in_range = host_handle_in_heap(record, host_handle, host_increment);
     let readable = in_range && host_handle.saturating_add(0x18) <= end;
     let (slot, tag) = if readable {
         // SAFETY: the host cell's own words, inside the heap just checked.
@@ -16889,8 +16985,145 @@ fn probe_rtv_cell(
     );
 }
 
+/// Whether the PC runtime's record for a view cell is gone. The record is the
+/// pointer the cell keeps in its second 16 bytes (offset `0x10`): `CDevice::
+/// CreateRenderTargetView` reads it and hands it to the driver as the created
+/// view's slot, and the driver writes the view object through it. When the
+/// resource a cell last named is released, the runtime clears that word; the
+/// next create at the cell would then hand the driver a null slot and nvwgf2umx
+/// faults writing address 0. A cell we have never created a view in keeps its
+/// record (the runtime fills it when the heap is created), so only a handle we
+/// created before with a zero word is dead.
+fn view_cell_record_dead(created_before: bool, cell_record: u64) -> bool {
+    created_before && cell_record == 0
+}
+
+/// Whether `host_handle` is the host cell of `record`, i.e. inside
+/// `[host_start, host_start + host_count * host_increment)`. The console stride
+/// and the host increment differ (NVIDIA RTV/DSV: console 128, host 32 and 8), so
+/// the heap's host extent is counted in host increments, never in console strides.
+fn host_handle_in_heap(record: HeapRecord, host_handle: u64, host_increment: u64) -> bool {
+    let count = u64::from(record.host_count);
+    let end = record
+        .host_start
+        .saturating_add(count.saturating_mul(host_increment));
+    record.host_start != 0 && host_handle >= record.host_start && host_handle < end
+}
+
+/// What to do with a view cell before a create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewCellPlan {
+    /// The cell still owns a runtime record: create the view in it.
+    Keep,
+    /// The cell's record is gone (its earlier resource was released): serve the
+    /// handle from a fresh spare cell of the same kind.
+    Relocate,
+}
+
+/// Whether a create at this cell may use it. Only RTV (2) and DSV (3) heaps are
+/// relocatable: they are never shader-visible, so nothing but the device and the
+/// bind APIs read the cell, and all of them resolve through `view_handle`.
+fn view_cell_relocation(
+    record: HeapRecord,
+    created_before: bool,
+    cell_record: u64,
+) -> ViewCellPlan {
+    let relocatable = matches!(record.kind, 2 | 3);
+    if relocatable && view_cell_record_dead(created_before, cell_record) {
+        ViewCellPlan::Relocate
+    } else {
+        ViewCellPlan::Keep
+    }
+}
+
 fn write_null_view(label: &'static str, record: HeapRecord, host_handle: u64, handle: u64) {
     write_null_view_with(label, record, host_handle, handle, true);
+}
+
+/// Every RTV/DSV handle this run has created a view at. Unlike the resource
+/// maps, entries are never removed: a retired handle's cell must still be
+/// recognised as a re-created cell, and that is exactly when its runtime record
+/// is gone.
+static CREATED_VIEW_CELLS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+fn created_view_cells() -> &'static Mutex<HashSet<u64>> {
+    CREATED_VIEW_CELLS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// The host cells a re-created title handle is served from once the runtime
+/// cleared its old cell's record: title handle -> host cell. RTV/DSV heaps are
+/// never shader-visible, so nothing but the device/bind APIs read the cell and
+/// every one of them resolves through `view_handle`.
+static RELOCATED_CELLS: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
+
+/// Cells in a spare view heap: one per dead cell served. A re-created view whose
+/// resource was released is rare (a streaming slot reused), so a small ring is
+/// enough and its cells are never reused for a second view.
+const SPARE_VIEW_CELLS: u32 = 256;
+
+fn relocated_cells() -> &'static Mutex<HashMap<u64, u64>> {
+    RELOCATED_CELLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A spare view heap of one kind, used to serve a dead cell: one cell per
+/// relocation, because a cell's record dies with the resource its view names.
+struct SpareViewHeap {
+    host: *mut c_void,
+    start: u64,
+    cells: u32,
+    next: u32,
+}
+// SAFETY: the heap is a host COM object; the mutex serializes access.
+unsafe impl Send for SpareViewHeap {}
+
+static SPARE_VIEW_HEAPS: OnceLock<Mutex<HashMap<u32, SpareViewHeap>>> = OnceLock::new();
+
+fn spare_view_heaps() -> &'static Mutex<HashMap<u32, SpareViewHeap>> {
+    SPARE_VIEW_HEAPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Serve `handle` from a fresh cell of a spare heap of `record.kind`, and
+/// remember it: the next bind, clear or copy of this title handle resolves to the
+/// same cell. `None` when no spare heap can be made (the heap's own cell is then
+/// kept, and the create is refusued by name instead of faulting the driver).
+fn relocate_view_cell(
+    device: *mut c_void,
+    label: &'static str,
+    handle: u64,
+    record: HeapRecord,
+) -> Option<u64> {
+    let kind = record.kind;
+    let increment = host_increment(kind);
+    let mut heaps = spare_view_heaps()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let heap = match heaps.entry(kind) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let (host, start) = create_cpu_only_heap(device, kind, SPARE_VIEW_CELLS)?;
+            eprintln!(
+                "D3D12-VIEW spare view heap host={host:p} kind={kind} cells={SPARE_VIEW_CELLS} start={start:#x} (serves re-created cells whose runtime record is gone)"
+            );
+            entry.insert(SpareViewHeap {
+                host,
+                start,
+                cells: SPARE_VIEW_CELLS,
+                next: 0,
+            })
+        }
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+    };
+    let index = u64::from(heap.next % heap.cells.max(1));
+    let cell = heap.start.saturating_add(index.saturating_mul(increment));
+    heap.next = heap.next.wrapping_add(1);
+    eprintln!(
+        "D3D12-VIEW {label} handle={handle:#x} re-created at a cell whose runtime record is gone -> spare cell={cell:#x} kind={kind} index={index} spare_heap={:p}",
+        heap.host
+    );
+    relocated_cells()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(handle, cell);
+    Some(cell)
 }
 
 /// A null view is a zeroed descriptor slot: no resource, no host call. The
@@ -17177,6 +17410,41 @@ fn create_view_impl(
     let Some((host_handle, record)) = view_handle(label, handle) else {
         return E_INVALIDARG as u32 as u64;
     };
+    // A re-created view whose earlier resource was released finds its host cell's
+    // runtime record cleared: the PC D3D12 core hands that (null) record to the
+    // driver, which writes the new view through it and faults at address 0
+    // (nvwgf2umx). Serve the handle from a fresh spare cell instead; every later
+    // bind, clear and copy of this handle resolves to the same cell.
+    let created_before = if matches!(
+        host_slot,
+        pc::device::CREATE_RENDER_TARGET_VIEW | pc::device::CREATE_DEPTH_STENCIL_VIEW
+    ) {
+        created_view_cells()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&handle)
+    } else {
+        false
+    };
+    let cell_record = if created_before && host_handle != 0 {
+        // SAFETY: the host cell of the handle's heap; the record word is inside
+        // the cell, one host increment wide.
+        unsafe { std::ptr::read_volatile((host_handle + 0x10) as *const u64) }
+    } else {
+        1
+    };
+    let host_handle = match view_cell_relocation(record, created_before, cell_record) {
+        ViewCellPlan::Relocate => match relocate_view_cell(device.host, label, handle, record) {
+            Some(cell) => cell,
+            None => {
+                eprintln!(
+                    "D3D12-VIEW {label} reject handle={handle:#x} (its host cell's runtime record is gone and no spare cell could be made)"
+                );
+                return E_INVALIDARG as u32 as u64;
+            }
+        },
+        ViewCellPlan::Keep => host_handle,
+    };
     note_view(label, handle, host_handle, record);
     if matches!(
         host_slot,
@@ -17399,6 +17667,17 @@ fn create_view_impl(
     }
     copy_view_to_shadow(record, host_handle, handle);
     note_shadow_cell(handle, host_handle, host_resource as usize);
+    // This handle now has a host cell with a live runtime record; a later create
+    // at it must check that record before handing it to the driver.
+    if matches!(
+        host_slot,
+        pc::device::CREATE_RENDER_TARGET_VIEW | pc::device::CREATE_DEPTH_STENCIL_VIEW
+    ) {
+        created_view_cells()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(handle);
+    }
     // Keep the host description this RTV/DSV handle was created with: a
     // retirement rebuilds the same view on the newest backing at that console
     // address, so the title's CPU-side handle stays valid.
