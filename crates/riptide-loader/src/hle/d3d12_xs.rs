@@ -16832,13 +16832,54 @@ fn log_cbv_probe(desc: *const c_void, record: HeapRecord, handle: u64, host_hand
     );
 }
 
-/// A null view is a zeroed descriptor slot: no resource, no host call. The
-/// title's heap initialisation creates many of these; calling D3D12Core for
-/// each one was unnecessary and was the source of the run-45/46 write AV.
+/// Opt-in (`RIPTIDE_RTV_PROBE=1`) name of an RTV/DSV destination: the title
+/// handle, the whole heap record, the console index, the translated host handle,
+/// whether that host handle lies in `[host_start, host_start + host_count *
+/// host_increment)` and the two host words at `+0x10`. The PC D3D12 core keeps
+/// a per-cell pointer at `+0x10` (the cell's view slot) and hands it to the
+/// driver; a cell whose word is zero faults the driver at address 0 on the next
+/// create at that cell, so the field is read before and after the host call.
+fn probe_rtv_cell(
+    stage: &str,
+    label: &'static str,
+    handle: u64,
+    host_handle: u64,
+    record: HeapRecord,
+) {
+    if std::env::var_os("RIPTIDE_RTV_PROBE").is_none() {
+        return;
+    }
+    let stride = u64::from(record.stride.max(1));
+    let offset = handle.saturating_sub(record.start);
+    let index = offset / stride;
+    let host_increment = host_increment(record.kind);
+    let host_count = u64::from(record.host_count);
+    let end = record
+        .host_start
+        .saturating_add(host_count.saturating_mul(host_increment));
+    let in_range = host_handle >= record.host_start && host_handle < end;
+    let readable = in_range && host_handle.saturating_add(0x18) <= end;
+    let (slot, tag) = if readable {
+        // SAFETY: the host cell's own words, inside the heap just checked.
+        let words = unsafe { std::ptr::read_volatile((host_handle + 0x10) as *const [u64; 2]) };
+        (words[0], words[1])
+    } else {
+        (0, 0)
+    };
+    eprintln!(
+        "RTV-PROBE {stage} label={label} handle={handle:#x} start={:#x} host_start={:#x} kind={} stride={stride} host_inc={host_increment} shadow_slots={} host_slots={host_count} logical_slots={} index={index} host_handle={host_handle:#x} in_range={in_range} cell10={slot:#x} cell18={tag:#x}",
+        record.start, record.host_start, record.kind, record.shadow_count, record.logical_count
+    );
+}
+
 fn write_null_view(label: &'static str, record: HeapRecord, host_handle: u64, handle: u64) {
     write_null_view_with(label, record, host_handle, handle, true);
 }
 
+/// A null view is a zeroed descriptor slot: no resource, no host call. The
+/// title's heap initialisation creates many of these; calling D3D12Core for
+/// each one was unnecessary and was the source of the run-45/46 write AV.
+///
 /// `write_shadow` is false for retirement: the title's CPU descriptor cell is
 /// title memory, and retirement must never write it (the screen-addr-b ERASE
 /// class). Only our host heap is ours to null.
@@ -16860,6 +16901,28 @@ fn write_null_view_with(
     // The host cell is one host increment; the title cell is one console stride.
     let host_stride = usize::try_from(host_increment(record.kind)).unwrap_or(32);
     let title_stride = usize::try_from(console_stride(record.kind)).unwrap_or(32);
+    if std::env::var_os("RIPTIDE_RTV_PROBE").is_some() && record.kind >= 2 {
+        // The PC driver keeps the cell's view slot in the two host words at
+        // +0x10; a memset here destroys it, and the next create at this cell
+        // hands the driver a null slot (nvwgf2umx faults writing address 0).
+        let in_range = host_handle >= record.host_start
+            && host_handle.saturating_add(0x18)
+                <= record.host_start.saturating_add(
+                    u64::from(record.host_count).saturating_mul(host_increment(record.kind)),
+                );
+        let (slot, tag) = if in_range {
+            // SAFETY: the two host words just bounds-checked inside the heap.
+            let words = unsafe { std::ptr::read_volatile((host_handle + 0x10) as *const [u64; 2]) };
+            (words[0], words[1])
+        } else {
+            (0, 0)
+        };
+        eprintln!(
+            "RTV-PROBE null-write label={label} handle={handle:#x} host_handle={host_handle:#x} kind={} host_inc={} cell10={slot:#x} cell18={tag:#x} write_shadow={write_shadow}",
+            record.kind,
+            host_increment(record.kind)
+        );
+    }
     // SAFETY: the host heap slot (and, when asked, the title's shadow) are
     // committed CPU memory of those sizes.
     unsafe {
@@ -17098,6 +17161,12 @@ fn create_view_impl(
         return E_INVALIDARG as u32 as u64;
     };
     note_view(label, handle, host_handle, record);
+    if matches!(
+        host_slot,
+        pc::device::CREATE_RENDER_TARGET_VIEW | pc::device::CREATE_DEPTH_STENCIL_VIEW
+    ) {
+        probe_rtv_cell("before", label, handle, host_handle, record);
+    }
     // A null resource is a null descriptor; write zeroes, not a host call.
     if host_resource.is_null() {
         write_null_view(label, record, host_handle, handle);
@@ -17305,6 +17374,12 @@ fn create_view_impl(
         );
     }
     oracle_after_call(device.host, label);
+    if matches!(
+        host_slot,
+        pc::device::CREATE_RENDER_TARGET_VIEW | pc::device::CREATE_DEPTH_STENCIL_VIEW
+    ) {
+        probe_rtv_cell("after", label, handle, host_handle, record);
+    }
     copy_view_to_shadow(record, host_handle, handle);
     note_shadow_cell(handle, host_handle, host_resource as usize);
     // Keep the host description this RTV/DSV handle was created with: a
