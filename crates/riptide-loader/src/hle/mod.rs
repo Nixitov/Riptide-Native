@@ -47,6 +47,7 @@ pub mod stream_budget;
 mod text;
 pub mod thread_watch;
 pub(crate) mod title_map;
+pub(crate) mod view_fits;
 pub mod winhttp;
 pub mod xapu;
 pub mod xasync;

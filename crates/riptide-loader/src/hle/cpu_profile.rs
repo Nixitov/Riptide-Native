@@ -1418,7 +1418,7 @@ fn report_at(frame: u64, due: bool) {
     );
     if let Some(counts) = crate::hle::d3d12_xs::desc_record_counters() {
         eprintln!(
-            "DESC-RECORD writes={} inline={} no_shadow={} refused={} refuse_encode={} refuse_stride={} refuse_unreadable={} resolves={} cache_hits={} rebuilds={} stale={} window={} deferred={} deferred_stale_host={} inplace_inflight={} ns={} rebuild_ns={} epoch_refreshes={}",
+            "DESC-RECORD writes={} inline={} no_shadow={} refused={} refuse_encode={} refuse_stride={} refuse_unreadable={} resolves={} cache_hits={} rebuilds={} stale={} shape_refused={} window={} deferred={} deferred_stale_host={} inplace_inflight={} ns={} rebuild_ns={} epoch_refreshes={}",
             counts.writes,
             counts.inline,
             counts.no_shadow,
@@ -1430,6 +1430,7 @@ fn report_at(frame: u64, due: bool) {
             counts.cache_hits,
             counts.rebuilds,
             counts.stale,
+            counts.shape_refused,
             counts.windows,
             counts.deferred,
             counts.deferred_stale_host,

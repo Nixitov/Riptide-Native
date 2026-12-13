@@ -6787,6 +6787,53 @@ fn record_host(address: u64) -> Option<usize> {
     Some(host)
 }
 
+/// The resource shape a stored view is checked against, from the wrapper the
+/// resolver found at the record's address. `None` for a null wrapper.
+fn record_resource_shape(
+    pointer: *mut ResourceObject,
+) -> Option<crate::hle::view_fits::ResourceShape> {
+    if pointer.is_null() {
+        return None;
+    }
+    // SAFETY: the registry holds live resource wrappers.
+    let (desc, host_bytes) = unsafe { ((*pointer).desc, (*pointer).host_bytes) };
+    let host = host_resource_desc(&desc);
+    Some(crate::hle::view_fits::ResourceShape {
+        format: host.format,
+        dimension: desc.dimension,
+        mip_levels: u32::from(desc.mip_levels),
+        depth_or_array_size: u32::from(desc.depth_or_array_size),
+        sample_count: desc.sample_count.max(1),
+        size_bytes: host_bytes.max(if desc.dimension == 1 { desc.width } else { 0 }),
+    })
+}
+
+/// A record's stored view does not fit the resource current at its address: count
+/// it and log the first few with both descriptions. The resolve writes the null
+/// view of the declared kind instead (`docs/evidence/2026-12-14/2026-12-14-gpu-records-1400-shape-analysis.md`).
+fn refuse_record_shape(
+    role: &'static str,
+    words: &[u32],
+    resource: crate::hle::view_fits::ResourceShape,
+    mismatch: crate::hle::view_fits::Mismatch,
+) {
+    let _ = descriptor_record::SHAPE_REFUSED.fetch_add(1, Ordering::Relaxed);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 {
+        eprintln!(
+            "DESC-RECORD-SHAPE n={n} role={role} class={} view={words:08x?} resource_dimension={} resource_format={:#x} resource_mips={} resource_slices={} resource_samples={} resource_bytes={}",
+            mismatch.class(),
+            resource.dimension,
+            resource.format,
+            resource.mip_levels,
+            resource.depth_or_array_size,
+            resource.sample_count,
+            resource.size_bytes
+        );
+    }
+}
+
 /// The view-record table behind `RIPTIDE_DESC_RECORDS`: API-created views keep
 /// their description here; the cell holds only the entry record.
 static VIEW_RECORDS: OnceLock<Mutex<descriptor_record::ViewTable>> = OnceLock::new();
@@ -6830,6 +6877,37 @@ fn entry_plan(
                 descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
                 return HostCellPlan::Null;
             }
+            // The stored range must still fit the resource that lives at `base`
+            // now: a re-placement can put a smaller, another-shaped buffer there.
+            let element = if stride != 0 {
+                u64::from(stride)
+            } else {
+                crate::hle::view_fits::typed_format_bytes(format).unwrap_or(0)
+            };
+            let shape = crate::hle::view_fits::ViewShape::Buffer {
+                format,
+                element_bytes: element,
+                first_element_bytes: offset,
+                num_elements: count,
+            };
+            if let Some(resource) = record_resource_shape(pointer)
+                && let Err(mismatch) = crate::hle::view_fits::view_fits(shape, resource)
+            {
+                let first = offset / element.max(1);
+                let words = [
+                    format,
+                    1,
+                    0,
+                    0,
+                    first as u32,
+                    (first >> 32) as u32,
+                    count,
+                    stride,
+                    u32::from(raw),
+                ];
+                refuse_record_shape("buffer", &words, resource, mismatch);
+                return HostCellPlan::NullIncompatible;
+            }
             descriptor_record::ENTRY_RESOLVES.fetch_add(1, Ordering::Relaxed);
             let declared = buffer_kind.or(if raw {
                 Some(riptide_shader::emit::BufferKind::Raw)
@@ -6856,6 +6934,27 @@ fn entry_plan(
             if offset != 0 {
                 descriptor_record::STALE.fetch_add(1, Ordering::Relaxed);
                 return HostCellPlan::Null;
+            }
+            // The stored description must still fit the resource that lives at
+            // `base` now: a re-placement can put a different shape there.
+            let shape_role = match role {
+                descriptor_record::ViewRole::Srv => crate::hle::view_fits::ShapeRole::Srv,
+                descriptor_record::ViewRole::Uav => crate::hle::view_fits::ShapeRole::Uav,
+            };
+            if let Some(shape) = crate::hle::view_fits::view_shape(shape_role, &words)
+                && let Some(resource) = record_resource_shape(pointer)
+                && let Err(mismatch) = crate::hle::view_fits::view_fits(shape, resource)
+            {
+                refuse_record_shape(
+                    match role {
+                        descriptor_record::ViewRole::Srv => "entry-srv",
+                        descriptor_record::ViewRole::Uav => "entry-uav",
+                    },
+                    &words,
+                    resource,
+                    mismatch,
+                );
+                return HostCellPlan::NullIncompatible;
             }
             descriptor_record::ENTRY_RESOLVES.fetch_add(1, Ordering::Relaxed);
             match role {
@@ -6886,6 +6985,22 @@ fn record_plan(
         record.constant_size(),
     ) {
         (descriptor_record::RecordKind::Constant, Some(address), Some(size)) => {
+            // The CBV range must fit the resource current at the address: a
+            // re-placement can leave less than the stored size behind it.
+            if let Some((pointer, offset, _gpu, _size)) = resource_for_console_gpu(address)
+                && let Some(resource) = record_resource_shape(pointer)
+                && let Err(mismatch) = crate::hle::view_fits::view_fits(
+                    crate::hle::view_fits::ViewShape::Constant {
+                        offset,
+                        size: u64::from(size),
+                    },
+                    resource,
+                )
+            {
+                let words = [address as u32, (address >> 32) as u32, size, 0];
+                refuse_record_shape("constant", &words, resource, mismatch);
+                return HostCellPlan::NullIncompatible;
+            }
             HostCellPlan::Constant {
                 address,
                 size,
@@ -7101,7 +7216,10 @@ fn resolve_record_cell_unlisted(
         u64::try_from(rebuild_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
-    if wrote || (matches!(plan, HostCellPlan::Null) && permit.writable()) {
+    if wrote
+        || (matches!(plan, HostCellPlan::Null | HostCellPlan::NullIncompatible)
+            && permit.writable())
+    {
         // A view the device could not make is retried on the next bind (the title
         // page may still be uncommitted); a null answer is final for this epoch. A
         // write the gate refused records no key either, so the next bind retries
@@ -8755,6 +8873,7 @@ fn note_tail_plan(plan: HostCellPlan) {
         HostCellPlan::Constant { .. } => crate::hle::cpu_profile::note_tail_plan_buffer(),
         HostCellPlan::EntrySrv { .. } => crate::hle::cpu_profile::note_tail_plan_image(),
         HostCellPlan::EntryUav { .. } => crate::hle::cpu_profile::note_tail_plan_image(),
+        HostCellPlan::NullIncompatible => crate::hle::cpu_profile::note_tail_plan_image(),
         HostCellPlan::Null => crate::hle::cpu_profile::note_tail_plan_null(),
     }
 }
@@ -10844,6 +10963,124 @@ mod descriptor_record_tests {
         let copied = unsafe { std::ptr::read_unaligned(dst as *const [u32; 4]) };
         assert_eq!(copied, [0xabu32; 4], "16-byte heaps hold no records yet");
     }
+
+    /// A texture record whose stored description demands more mips than the
+    /// resource current at its address has must not rebuild: the resolve answers
+    /// the null view of the declared kind and the refusal is counted.
+    #[test]
+    fn a_texture_record_over_a_smaller_resource_is_refused_and_counted() {
+        let _guard = setup();
+        const GPU: u64 = 0x7ff0_0000_0000;
+        let pointer = Box::into_raw(Box::new(ResourceObject {
+            vtable: std::ptr::null(),
+            bits: 0,
+            refs: std::sync::atomic::AtomicU32::new(1),
+            desc: ResourceDesc {
+                dimension: 3,
+                mip_levels: 1,
+                depth_or_array_size: 1,
+                format: 28,
+                sample_count: 1,
+                ..ResourceDesc::default()
+            },
+            host: std::ptr::null_mut(),
+            device: std::ptr::null_mut(),
+            title_address: 0x3_0000,
+            gpu_address: GPU,
+            host_bytes: 0x4000,
+            loader_owned: false,
+            page_key: 0,
+        }));
+        register_resource(pointer);
+        // SRV TEXTURE2DARRAY over four mips of a one-mip resource.
+        let mut words = [0u32; 12];
+        words[..10].copy_from_slice(&[28, 5, 0, 0, 0, 4, 0, 1, 0, 0]);
+        let (index, generation) = view_records()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(descriptor_record::ViewDesc::View {
+                base: GPU,
+                role: descriptor_record::ViewRole::Srv,
+                words,
+            })
+            .expect("a view entry");
+        let record = Record::entry(index, generation).expect("a record");
+        let before = descriptor_record::SHAPE_REFUSED.load(Ordering::Relaxed);
+        assert!(matches!(
+            record_plan(&record, CellKind::Srv, None),
+            HostCellPlan::NullIncompatible
+        ));
+        assert!(
+            descriptor_record::SHAPE_REFUSED.load(Ordering::Relaxed) > before,
+            "a shape refusal is counted for the run's first counter read"
+        );
+        // The same description over a resource with four mips is rebuilt.
+        // SAFETY: the wrapper was registered above and is live for this test.
+        unsafe {
+            (*pointer).desc.mip_levels = 4;
+        }
+        assert!(
+            matches!(
+                record_plan(&record, CellKind::Srv, None),
+                HostCellPlan::EntrySrv { .. }
+            ),
+            "a view that fits is still rebuilt"
+        );
+        // SAFETY: the test owns the box it registered.
+        drop(unsafe { Box::from_raw(pointer) });
+        resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|&entry| entry != pointer as usize);
+    }
+
+    /// A constant record whose stored size runs past the resource current at its
+    /// address is refused the same way.
+    #[test]
+    fn a_constant_record_past_the_current_resource_is_refused() {
+        let _guard = setup();
+        const TITLE: u64 = 0x6_0000_0000;
+        let pointer = Box::into_raw(Box::new(ResourceObject {
+            vtable: std::ptr::null(),
+            bits: 0,
+            refs: std::sync::atomic::AtomicU32::new(1),
+            desc: ResourceDesc {
+                dimension: 1,
+                width: 256,
+                mip_levels: 1,
+                depth_or_array_size: 1,
+                format: 0,
+                sample_count: 1,
+                ..ResourceDesc::default()
+            },
+            host: std::ptr::null_mut(),
+            device: std::ptr::null_mut(),
+            title_address: TITLE,
+            gpu_address: 0x6f00_0000,
+            host_bytes: 256,
+            loader_owned: false,
+            page_key: 0,
+        }));
+        register_resource(pointer);
+        let record = Record::constant(TITLE, 512).expect("a constant record");
+        let before = descriptor_record::SHAPE_REFUSED.load(Ordering::Relaxed);
+        assert!(matches!(
+            record_plan(&record, CellKind::Cbv, None),
+            HostCellPlan::NullIncompatible
+        ));
+        assert!(descriptor_record::SHAPE_REFUSED.load(Ordering::Relaxed) > before);
+        let fits = Record::constant(TITLE, 256).expect("a constant record");
+        assert!(matches!(
+            record_plan(&fits, CellKind::Cbv, None),
+            HostCellPlan::Constant { .. }
+        ));
+        // SAFETY: the test owns the box it registered.
+        drop(unsafe { Box::from_raw(pointer) });
+        resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|&entry| entry != pointer as usize);
+    }
 }
 
 #[cfg(test)]
@@ -11859,6 +12096,7 @@ fn plan_creates_kind(plan: HostCellPlan, kind: CellKind) -> Option<CellKind> {
             Some(kind)
         }
         HostCellPlan::Copy(_) | HostCellPlan::HostBytes(_) | HostCellPlan::Null => None,
+        HostCellPlan::NullIncompatible => None,
     }
 }
 
@@ -13621,6 +13859,10 @@ enum HostCellPlan {
     EntrySrv { pointer: usize, words: [u32; 12] },
     /// A stored UAV description (slice 3c/UAV), recreated the same way.
     EntryUav { pointer: usize, words: [u32; 12] },
+    /// A stored view description that does not fit the resource current at the
+    /// record's address (`view_fits`): the null view of the declared kind is
+    /// written, never a rebuild over a resource the view does not cover.
+    NullIncompatible,
     /// Nothing matched.
     Null,
 }
@@ -13637,6 +13879,7 @@ impl HostCellPlan {
             Self::Constant { .. } => "constant",
             Self::EntrySrv { .. } => "entry-srv",
             Self::EntryUav { .. } => "entry-uav",
+            Self::NullIncompatible => "null-shape",
             Self::Null => "null",
         }
     }
@@ -13782,7 +14025,7 @@ fn null_if_gpu_va_zero(plan: HostCellPlan) -> HostCellPlan {
         HostCellPlan::EntrySrv { .. } => false,
         HostCellPlan::EntryUav { .. } => false,
         HostCellPlan::Copy(_) | HostCellPlan::HostBytes(_) | HostCellPlan::SrvRecord(_) => false,
-        HostCellPlan::Null => false,
+        HostCellPlan::Null | HostCellPlan::NullIncompatible => false,
     };
     if zero { HostCellPlan::Null } else { plan }
 }
@@ -14177,6 +14420,20 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
                 true
             }
         }
+        HostCellPlan::NullIncompatible => {
+            // The record's view does not fit the resource current at its
+            // address: the slot must hold the null view of the declared kind,
+            // never a view over a resource the record does not cover.
+            let device = desc_host_device();
+            if device != 0 {
+                match null_view_kind(kind) {
+                    NullView::Cbv => write_null_cbv(device as *mut c_void, dst),
+                    NullView::Srv => write_null_srv(device as *mut c_void, dst),
+                    NullView::Uav => write_null_uav(device as *mut c_void, dst),
+                }
+            }
+            false
+        }
         HostCellPlan::Null => false,
     };
     if wrote && desc_host_readable(dst as usize, 32) {
@@ -14205,6 +14462,7 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
             HostCellPlan::Buffer(..) | HostCellPlan::Constant { .. } => {
                 crate::hle::cpu_profile::note_tail_fail_buffer();
             }
+            HostCellPlan::NullIncompatible => crate::hle::cpu_profile::note_tail_fail_image(),
             HostCellPlan::Null => crate::hle::cpu_profile::note_tail_fail_null(),
         }
     }
@@ -14494,6 +14752,17 @@ fn translate_mirrored_cell(
                 crate::hle::cpu_profile::note_desc_decode_no_resource();
             }
             wrote
+        }
+        HostCellPlan::NullIncompatible => {
+            // A descriptor that must not name the resource current at its
+            // address: the slot gets the null view of the declared kind, the
+            // same as for an undecodable cell.
+            crate::hle::cpu_profile::note_desc_translate_miss();
+            crate::hle::cpu_profile::note_desc_decode_reject();
+            NULL_PLAN_CELLS.fetch_add(1, Ordering::Relaxed);
+            log_translate_miss(console, offset);
+            null_plan_requested(dst, kind, permit);
+            false
         }
         HostCellPlan::Null => {
             crate::hle::cpu_profile::note_desc_translate_miss();
@@ -30638,6 +30907,7 @@ fn maybe_composite_probe(
                 format!("entry-uav resource={pointer:#x}")
             }
             HostCellPlan::Null => "none".to_owned(),
+            HostCellPlan::NullIncompatible => "none-shape".to_owned(),
         };
         let kind_text = kind.map_or_else(|| "none".to_owned(), |kind| format!("{kind:?}"));
         // `plan` is the post-rebuild decision: a cell the rebuild does not
@@ -40802,6 +41072,30 @@ fn resolve_target_view(handle: u64) -> Option<usize> {
         (desc, host_resource_desc(&desc).format)
     };
     if !revive_view_allowed(depth, resource_desc.flags, view.words[0], resource_format) {
+        TARGET_STALE.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    // The recorded description must still fit the resource current at the
+    // view's console address. A re-placement can put a different shape there; a
+    // rebuild over it would read outside the resource. The old, still-valid host
+    // is kept (the default path's own answer) and the refusal is counted.
+    if let Some(resource) = record_resource_shape(pointer)
+        && let Some(shape) = crate::hle::view_fits::view_shape(
+            if depth {
+                crate::hle::view_fits::ShapeRole::Dsv
+            } else {
+                crate::hle::view_fits::ShapeRole::Rtv
+            },
+            &view.words,
+        )
+        && let Err(mismatch) = crate::hle::view_fits::view_fits(shape, resource)
+    {
+        refuse_record_shape(
+            if depth { "dsv" } else { "rtv" },
+            &view.words,
+            resource,
+            mismatch,
+        );
         TARGET_STALE.fetch_add(1, Ordering::Relaxed);
         return None;
     }

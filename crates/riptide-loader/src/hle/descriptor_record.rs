@@ -566,6 +566,11 @@ pub(crate) static EPOCH_REFRESHES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 pub(crate) static REBUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Record resolutions whose stored view does not fit the resource current at
+/// its console address (`view_fits`): the null view of the declared kind is
+/// written instead, never a rebuild over a resource the view does not cover.
+pub(crate) static SHAPE_REFUSED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 pub(crate) static WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Resolutions whose content change was refused in place and served by nothing
 /// (the submit-time tail path, which has no bind to rebase): the cell keeps the
@@ -610,6 +615,9 @@ pub(crate) struct Counters {
     pub(crate) cache_hits: u64,
     pub(crate) rebuilds: u64,
     pub(crate) stale: u64,
+    /// Record resolutions whose stored view does not fit the resource current at
+    /// its address: the null view of the declared kind was written instead.
+    pub(crate) shape_refused: u64,
     /// Resolutions that needed a window, and those refused in place with no bind
     /// to rebase.
     pub(crate) windows: u64,
@@ -646,6 +654,7 @@ pub(crate) fn counters() -> Counters {
         cache_hits: CACHE_HITS.swap(0, Relaxed),
         rebuilds: REBUILDS.swap(0, Relaxed),
         stale: STALE.swap(0, Relaxed),
+        shape_refused: SHAPE_REFUSED.swap(0, Relaxed),
         windows: WINDOWS.swap(0, Relaxed),
         deferred: DEFERRED.swap(0, Relaxed),
         deferred_stale_host: DEFERRED_STALE_HOST.swap(0, Relaxed),
