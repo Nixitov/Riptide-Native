@@ -160,6 +160,15 @@ impl Scheduler {
         });
     }
 
+    /// `queue`'s submit fence object was created (or re-created after the old one
+    /// was destroyed). Its completed-value history restarts with it: a stale high
+    /// water mark would retire a submission the new fence has not signalled
+    /// (review F9). Submissions already recorded against the old object stay
+    /// pending, which keeps what they named alive (fail closed).
+    pub(crate) fn forget_queue(&mut self, queue: u64) {
+        self.completed.remove(&queue);
+    }
+
     /// `queue`'s completed fence value is now `value`.
     pub(crate) fn note_completed(&mut self, queue: u64, value: u64) {
         if value == 0 {
@@ -328,6 +337,16 @@ pub(crate) fn note_completed(queue: usize, value: u64) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .note_completed(queue as u64, value);
+}
+
+/// `queue`'s submit fence object is new (created, or re-created at an address an
+/// old one had): its completion history starts again. Called where the fence is
+/// created, before the first signal and submission of the new object.
+pub(crate) fn forget_queue(queue: usize) {
+    scheduler()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .forget_queue(queue as u64);
 }
 
 /// Whether a release is provably safe. False when the scheduler has no record
@@ -604,6 +623,32 @@ mod tests {
         assert!(scheduler.take_released().is_empty());
         scheduler.note_completed(1, 9);
         assert_eq!(scheduler.take_released(), vec![HOST]);
+    }
+
+    /// A queue and its submit fence can be destroyed and re-created at the same
+    /// address. The new fence numbers its submissions from 1 again, so the old
+    /// object's high-water mark must not retire them: a report of 1 would
+    /// otherwise mark a fence-2 submission that is still on the GPU complete and
+    /// release what it reads (review F9).
+    #[test]
+    fn a_recreated_fence_starts_its_queue_history_again() {
+        let mut scheduler = ready();
+        // The old queue/fence pair reached a high value and its work completed.
+        scheduler.note_submitted(1, 40, &[], &[OTHER]);
+        scheduler.note_completed(1, 40);
+        assert!(scheduler.releasable(OTHER));
+        // The queue and its fence object are destroyed; the new fence at the same
+        // address numbers its first submissions from 1.
+        scheduler.forget_queue(1);
+        scheduler.note_submitted(1, 2, &[], &[HOST]);
+        // The new fence reports 1: its fence-2 submission is still on the GPU.
+        scheduler.note_completed(1, 1);
+        assert!(
+            !scheduler.releasable(HOST),
+            "the old high-water mark retired a submission that is on the GPU"
+        );
+        scheduler.note_completed(1, 2);
+        assert!(scheduler.releasable(HOST), "its own fence completed");
     }
 
     #[test]

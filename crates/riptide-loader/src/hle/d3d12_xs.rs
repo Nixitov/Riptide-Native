@@ -22626,6 +22626,9 @@ fn wait_for_submit(
         }
         fence = created;
         unsafe { (*this).submit_fence = fence };
+        // A new fence object on this queue address numbers its submissions from 1
+        // again: the old object's high-water mark must not retire them (review F9).
+        crate::hle::release_scheduler::forget_queue(this as usize);
     }
     let value = unsafe { (*this).submit_value } + 1;
     unsafe { (*this).submit_value = value };
