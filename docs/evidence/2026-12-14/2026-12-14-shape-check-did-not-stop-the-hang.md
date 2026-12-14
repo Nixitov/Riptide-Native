@@ -183,3 +183,40 @@ crash-safe on the bench; it is not exercised for a real removal there (no fault 
    marker ring and the record ring are printed at a removal *and* a stall.
 3. `RIPTIDE_DRED=2` needs Windows 10 2004+ and the D3D12 layer's DRED interfaces; WARP
    reports them as available at level 1.
+
+## 7. Candidate 1 is fixed (`d5a79f7e`)
+
+A plan that resolves to nothing now writes the **null view of the declared kind** into the
+record cell, through the same gate and lock as any view, and only then is the key noted.
+Before this, `resolve_record_cell_unlisted` passed `Null` to `apply_console_plan`, which
+wrote nothing, and then noted the key: the cell kept the previous descriptor, which could
+name the host the re-placement had just retired. `NullIncompatible` writes its null from the
+same helper (the `apply_console_plan` arm no longer writes, so there is one null write per
+path), and the `write_tail_*` skip is bypassed deliberately: it answers for a cell this
+layer last wrote, and a record cell may hold a title descriptor it never recorded.
+
+The audit of the other plans that note a key without a write:
+
+| plan | bytes written | key noted | reference risk |
+|---|---|---|---|
+| `Null` | **now** the null view of the kind | only when the null was written | none: a null SRV/CBV read and a null UAV write are defined |
+| `NullIncompatible` | same helper | same | none |
+| gate refused (any plan) | nothing (old bytes stay) | **not** noted, deferred, host pinned (`pin_deferred_record_hosts`) | none: the old host cannot be released while the list reads it |
+| view create failed (writable permit) | nothing | not noted, retried | none: the cell's existing bytes were already named to the registry, so retirement still sees the reference |
+| `CellRewrite::Unchanged` (epoch only) | nothing needed | refreshed | none: same record, kind and host |
+| kept target (`resolve_target_view`) | nothing | n/a | none: `rtv_resources`/`depth_resources` and `note_shadow_cell` still name the recorded host, and `keep_target_host` names it for the list |
+| `resolve_copied_records` failure | `zero()` over the cell | n/a | none |
+
+Red test: `d3d12_xs::descriptor_record_tests::a_null_plan_leaves_no_reference_to_the_previous_host`
+— a cell whose bytes name host H, resolved through an entry record no table holds (plan
+`Null`), must not name H afterwards (`stale_host_named_by` → `None`) and no longer decode as
+a record. Watched red first: with the old code the cell still named H. The fake host device
+must be `#[repr(C)]` (a Rust-layout struct may put the vtable anywhere) and the fake creates
+use `desc_host_readable`, not `desc_readable` (the latter commits a title page).
+
+Gates: fmt 0, clippy `-D warnings` 0, **998** lib tests debug and release.
+WARP pair, STOP 3 (`pack-warp-4`, heap limit 802815), caches `null-warp-off-3` / `null-warp-on-3`:
+both `timeout=False driver-kill=False`, `STOP-AT-FRAME n=3`, `presents=2`, no minidump,
+`inplace_inflight=0`; the ON half counts the three boot null writes as `rebuilds=6` (was 3).
+
+
