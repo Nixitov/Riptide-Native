@@ -7407,7 +7407,16 @@ fn write_record_cell(
     // is only reachable through an advisory permit (records off), which is exactly
     // the event the counter must show (review 2, §1 F8).
     let wrote = apply_plan_to_cell(permit, host_cell, plan, kind);
-    if wrote {
+    // A plan that resolves to nothing must still leave a *null view of the
+    // declared kind* in the cell. Writing nothing left the previous descriptor
+    // there, naming a host the re-placement may have retired; this layer is the
+    // only one that can replace it
+    // (`docs/evidence/2026-12-14/2026-12-14-shape-check-did-not-stop-the-hang.md`
+    // §3 candidate 1).
+    let nulled = !wrote
+        && matches!(plan, HostCellPlan::Null | HostCellPlan::NullIncompatible)
+        && null_record_cell(permit, host_cell, kind);
+    if wrote || nulled {
         descriptor_record::REBUILDS.fetch_add(1, Ordering::Relaxed);
         if permit.stale() {
             // A record write committed while a submission on the GPU reads the
@@ -7415,7 +7424,85 @@ fn write_record_cell(
             descriptor_record::INPLACE_INFLIGHT.fetch_add(1, Ordering::Relaxed);
         }
     }
-    wrote
+    wrote || nulled
+}
+
+/// Write the null view of `kind` into a record cell whose plan resolved to
+/// nothing. Called only with a writable permit (the gate has proved no live list
+/// reads the cell); a refused permit leaves the old bytes to the deferred/pinned
+/// path, exactly like any refused write.
+///
+/// The tail path's "already a null" skip is bypassed: it answers for a cell this
+/// layer last wrote, and a record cell may hold a title descriptor we never
+/// recorded there. A null SRV/CBV read and a null UAV write are defined; the
+/// old bytes are not.
+fn null_record_cell(
+    permit: &crate::hle::host_cells::Permit,
+    host_cell: u64,
+    kind: CellKind,
+) -> bool {
+    if !permit.writable() {
+        crate::hle::host_cells::note_blocked(permit.writer());
+        return false;
+    }
+    let device = desc_host_device();
+    if device == 0 || !desc_host_readable(host_cell as usize, 32) {
+        return false;
+    }
+    let device = device as *mut c_void;
+    // The create is unconditional: `write_null_*` skips a cell whose tail state
+    // already says "null", and a record cell may hold a title descriptor this
+    // layer never recorded there. A null of the kind replaced by the driver is
+    // the only answer that cannot name the retired host.
+    with_descriptor_write(|| match null_view_kind(kind) {
+        NullView::Cbv => {
+            let desc = ConstantBufferViewDesc {
+                buffer_location: 0,
+                size_in_bytes: 0,
+                _pad: 0,
+            };
+
+            let create = unsafe {
+                host_method::<HostCreateCbv>(device, pc::device::CREATE_CONSTANT_BUFFER_VIEW)
+            }; // VIEW-CREATE-ALLOWED: null CBV of the declared kind
+            // SAFETY: a live device, a null CBV description and a host cell.
+            unsafe { create(device, &desc as *const _ as *const c_void, host_cell) };
+            note_tail_cell_state(host_cell, TailCell::NullCbv);
+        }
+        NullView::Srv => {
+            let desc = null_srv_desc();
+            let create = unsafe {
+                host_method::<HostCreateView>(device, pc::device::CREATE_SHADER_RESOURCE_VIEW)
+            }; // VIEW-CREATE-ALLOWED: null SRV of the declared kind
+            // SAFETY: a live device, a null resource and a valid 2D description.
+            unsafe {
+                create(
+                    device,
+                    std::ptr::null_mut(),
+                    &desc as *const _ as *const c_void,
+                    host_cell,
+                )
+            };
+            note_tail_cell_state(host_cell, TailCell::NullSrv);
+        }
+        NullView::Uav => {
+            let desc = null_uav_buffer_desc();
+            let create = unsafe {
+                host_method::<HostCreateView>(device, pc::device::CREATE_UNORDERED_ACCESS_VIEW)
+            }; // VIEW-CREATE-ALLOWED: null UAV of the declared kind
+            // SAFETY: a live device, a null resource and a valid buffer UAV description.
+            unsafe {
+                create(
+                    device,
+                    std::ptr::null_mut(),
+                    desc.as_ptr().cast::<c_void>(),
+                    host_cell,
+                )
+            };
+            note_tail_cell_state(host_cell, TailCell::NullUav);
+        }
+    });
+    true
 }
 
 /// Resolve a title cell that holds one of our records into its host cell. Returns
@@ -7573,14 +7660,10 @@ fn resolve_record_cell_unlisted(
         u64::try_from(rebuild_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
-    if wrote
-        || (matches!(plan, HostCellPlan::Null | HostCellPlan::NullIncompatible)
-            && permit.writable())
-    {
-        // A view the device could not make is retried on the next bind (the title
-        // page may still be uncommitted); a null answer is final for this epoch. A
-        // write the gate refused records no key either, so the next bind retries
-        // it rather than believing the cell shows the new view.
+    if wrote {
+        // The cell now holds the plan's view, or (for a plan that resolved to
+        // nothing) the null view of its kind, which `write_record_cell` wrote.
+        // Either way the key is final for this epoch.
         note_record_cell(host_cell, next);
     }
     if !permit.writable() {
@@ -10961,11 +11044,12 @@ mod descriptor_record_tests {
     #[test]
     fn a_record_cell_resolves_once_and_then_hits_its_key() {
         let _guard = setup();
+        install_null_view_device();
         let host: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
         let record = Record::entry(0x10, 3).expect("an entry record");
         let words = record.encode();
-        // An entry record has no writer yet: it resolves to null, and the key is
-        // kept so the next bind does not resolve it again.
+        // An entry record has no writer yet: it resolves to the null view of its
+        // kind, which is written, and then the key is kept.
         assert_eq!(
             resolve_record_cell(host as u64, words, CellKind::Srv, None, 0, &open_permit()),
             RecordCell::Rewritten
@@ -10974,6 +11058,7 @@ mod descriptor_record_tests {
             resolve_record_cell(host as u64, words, CellKind::Srv, None, 0, &open_permit()),
             RecordCell::Unchanged
         );
+        clear_null_view_device();
         RECORDS_TEST_ON.store(false, Ordering::Relaxed);
         assert_eq!(
             resolve_record_cell(host as u64, words, CellKind::Srv, None, 0, &open_permit()),
@@ -11506,6 +11591,55 @@ mod descriptor_record_tests {
         unregister_resource(pointer);
     }
 
+    /// A fake host device whose view creates write zeros at the destination, so a
+    /// null-of-kind write is observable without a driver. `desc_host_device` is a
+    /// process-global; every test that installs it clears it again.
+    #[repr(C)]
+    struct FakeNullDevice {
+        vtable: *const usize,
+        slots: [usize; 32],
+    }
+
+    extern "system" fn fake_null_view(
+        _this: *mut std::ffi::c_void,
+        _resource: *mut std::ffi::c_void,
+        _desc: *const std::ffi::c_void,
+        dst: u64,
+    ) {
+        if desc_host_readable(dst as usize, 32) {
+            // SAFETY: checked readable for 32 bytes.
+            unsafe { std::ptr::write_unaligned(dst as *mut [u32; 8], [0; 8]) };
+        }
+    }
+
+    extern "system" fn fake_null_cbv(
+        _this: *mut std::ffi::c_void,
+        _desc: *const std::ffi::c_void,
+        dst: u64,
+    ) {
+        if desc_host_readable(dst as usize, 32) {
+            // SAFETY: checked readable for 32 bytes.
+            unsafe { std::ptr::write_unaligned(dst as *mut [u32; 8], [0; 8]) };
+        }
+    }
+
+    fn install_null_view_device() -> &'static FakeNullDevice {
+        let mut host = Box::leak(Box::new(FakeNullDevice {
+            vtable: std::ptr::null(),
+            slots: [0; 32],
+        }));
+        host.slots[pc::device::CREATE_CONSTANT_BUFFER_VIEW] = fake_null_cbv as *const () as usize;
+        host.slots[pc::device::CREATE_SHADER_RESOURCE_VIEW] = fake_null_view as *const () as usize;
+        host.slots[pc::device::CREATE_UNORDERED_ACCESS_VIEW] = fake_null_view as *const () as usize;
+        host.vtable = host.slots.as_ptr();
+        note_desc_device(host as *const FakeNullDevice as usize);
+        host
+    }
+
+    fn clear_null_view_device() {
+        super::DESC_HOST_DEVICE.store(0, Ordering::Relaxed);
+    }
+
     /// A fake host pointer with its width already cached: the registry scans on a
     /// GPU address ask for a resource's real width, and a real create caches it
     /// the same way, so the scan never calls GetDesc on a test pointer.
@@ -11714,6 +11848,62 @@ mod descriptor_record_tests {
         assert!(!record_trace_on(Some("0"), 0));
         assert!(record_trace_on(None, 1));
         assert!(record_trace_on(None, 2));
+    }
+
+    /// A record that resolves to a Null plan must replace the cell's bytes with
+    /// the null view of its kind: leaving the previous descriptor there names a
+    /// host the re-placement may have retired. The fix is only accepted if the
+    /// cell no longer names that host
+    /// (`docs/evidence/2026-12-14/2026-12-14-shape-check-did-not-stop-the-hang.md`
+    /// §3 candidate 1).
+    #[test]
+    fn a_null_plan_leaves_no_reference_to_the_previous_host() {
+        let _guard = setup();
+        install_null_view_device();
+        const HOST_H: usize = 0x5ee9_0000_0044;
+        let cell: *mut [u32; 8] = Box::leak(Box::new([0u32; 8]));
+        // The cell's previous bytes: a descriptor that names host H.
+        let previous = [0x1111u32, 2, 0x22, 0x33, 0, 0, 0, 0];
+        srv_descriptors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                previous,
+                SrvRecord {
+                    host: HOST_H,
+                    title: 0x1000,
+                    desc: ResourceDesc::default(),
+                    view: None,
+                },
+            );
+        // SAFETY: the leaked cell is ours.
+        unsafe { std::ptr::write_unaligned(cell, previous) };
+        assert_eq!(
+            stale_host_named_by(cell as u64),
+            Some(HOST_H),
+            "the cell names the host before the resolve"
+        );
+        // An entry record no table holds: the plan is Null (stale).
+        let record = Record::entry(999_999, 1).expect("a record");
+        let outcome = resolve_record_cell(
+            cell as u64,
+            record.encode(),
+            CellKind::Srv,
+            None,
+            0,
+            &open_permit(),
+        );
+        assert_eq!(outcome, RecordCell::Rewritten);
+        assert_eq!(
+            stale_host_named_by(cell as u64),
+            None,
+            "the null write must leave no reference to the retired host"
+        );
+        // SAFETY: the leaked cell is ours.
+        let now = unsafe { std::ptr::read_unaligned(cell as *const [u32; 8]) };
+        assert!(!Record::is_record(&now), "the record is replaced by a null");
+        // The fake device must not leak into another test.
+        super::DESC_HOST_DEVICE.store(0, Ordering::Relaxed);
     }
 }
 
@@ -15080,17 +15270,10 @@ fn apply_console_plan(dst: u64, plan: HostCellPlan, kind: CellKind) -> bool {
             }
         }
         HostCellPlan::NullIncompatible => {
-            // The record's view does not fit the resource current at its
-            // address: the slot must hold the null view of the declared kind,
-            // never a view over a resource the record does not cover.
-            let device = desc_host_device();
-            if device != 0 {
-                match null_view_kind(kind) {
-                    NullView::Cbv => write_null_cbv(device as *mut c_void, dst),
-                    NullView::Srv => write_null_srv(device as *mut c_void, dst),
-                    NullView::Uav => write_null_uav(device as *mut c_void, dst),
-                }
-            }
+            // The record path writes the null of the declared kind itself
+            // (`write_record_cell` -> `null_record_cell`); this plan only proves
+            // that no view may be built. The mirror path uses
+            // `null_plan_requested`, the tail path writes a null on `!wrote`.
             false
         }
         HostCellPlan::Null => false,
