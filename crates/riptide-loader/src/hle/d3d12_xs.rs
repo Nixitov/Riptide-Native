@@ -6901,6 +6901,260 @@ fn keep_target_host(list: usize, recorded: usize) -> usize {
     recorded
 }
 
+/// `RIPTIDE_DESC_RECORD_TRACE=1` (default off; `RIPTIDE_DRED` keeps it too):
+/// print every record resolution, rebuild, window bind, copy and target
+/// resolve, and keep the last 32 in a ring the removal and stall dumps print, so
+/// one instrumented run names the record work that preceded a hang
+/// (`docs/evidence/2026-12-14/2026-12-14-gpu-shape-1400-shape-check-did-not-stop-the-hang.md`).
+fn record_trace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        record_trace_on(
+            std::env::var("RIPTIDE_DESC_RECORD_TRACE").ok().as_deref(),
+            dred_level(),
+        )
+    })
+}
+
+/// The switch itself: explicit `RIPTIDE_DESC_RECORD_TRACE=1`, or any DRED level
+/// (a DRED run needs the ring anyway).
+fn record_trace_on(explicit: Option<&str>, dred: u32) -> bool {
+    explicit.is_some_and(|value| value.trim() == "1") || dred >= 1
+}
+
+const RECORD_TRACE_RING: usize = 32;
+
+/// One record-path event, as the trace ring holds it.
+#[derive(Clone, Copy, Default)]
+struct RecordTrace {
+    seq: u64,
+    site: &'static str,
+    cell: u64,
+    key: u64,
+    kind: u8,
+    plan: &'static str,
+    host: usize,
+    gpu: u64,
+    offset: u64,
+    size: u64,
+    list: usize,
+    wrote: bool,
+    note: &'static str,
+}
+
+static RECORD_TRACE_EVENTS: OnceLock<Mutex<std::collections::VecDeque<RecordTrace>>> =
+    OnceLock::new();
+static RECORD_TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn record_trace_events() -> &'static Mutex<std::collections::VecDeque<RecordTrace>> {
+    RECORD_TRACE_EVENTS.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn note_record_trace(mut event: RecordTrace) {
+    if !record_trace_enabled() {
+        return;
+    }
+    event.seq = RECORD_TRACE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    eprintln!(
+        "DESC-RECORD-TRACE seq={} site={} cell={:#x} key={:#x} kind={} plan={} host={:#x} gpu={:#x} offset={:#x} size={:#x} list={:#x} wrote={} note={}",
+        event.seq,
+        event.site,
+        event.cell,
+        event.key,
+        event.kind,
+        event.plan,
+        event.host,
+        event.gpu,
+        event.offset,
+        event.size,
+        event.list,
+        event.wrote,
+        event.note
+    );
+    let mut ring = record_trace_events()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if ring.len() == RECORD_TRACE_RING {
+        ring.pop_front();
+    }
+    ring.push_back(event);
+}
+
+/// The host, GPU base and size a plan names, for the trace line.
+fn plan_resource(plan: HostCellPlan) -> (usize, u64, u64) {
+    match plan {
+        HostCellPlan::EntrySrv { pointer, .. } | HostCellPlan::EntryUav { pointer, .. } => {
+            let resource = pointer as *mut ResourceObject;
+            if resource.is_null() {
+                return (0, 0, 0);
+            }
+            // SAFETY: the plan carries a live registry wrapper.
+            let (host, gpu, bytes) = unsafe {
+                (
+                    (*resource).host as usize,
+                    (*resource).gpu_address,
+                    (*resource).host_bytes,
+                )
+            };
+            (host, gpu, bytes)
+        }
+        HostCellPlan::Constant { address, size, .. } => (0, address, u64::from(size)),
+        HostCellPlan::Buffer(buffer, _) => (0, buffer.base, 0),
+        _ => (0, 0, 0),
+    }
+}
+
+/// Print the trace ring oldest-first: the record work that preceded a stall or a
+/// removal, in order.
+fn dump_record_trace(why: &str) {
+    let ring = record_trace_events()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    eprintln!(
+        "DESC-RECORD-TRACE-RING why={why} events={} (oldest first)",
+        ring.len()
+    );
+    for event in ring.iter() {
+        eprintln!(
+            "DESC-RECORD-TRACE-RING seq={} site={} cell={:#x} key={:#x} kind={} plan={} host={:#x} gpu={:#x} offset={:#x} size={:#x} list={:#x} wrote={} note={}",
+            event.seq,
+            event.site,
+            event.cell,
+            event.key,
+            event.kind,
+            event.plan,
+            event.host,
+            event.gpu,
+            event.offset,
+            event.size,
+            event.list,
+            event.wrote,
+            event.note
+        );
+    }
+}
+
+/// The record counters and placement book at a stall or removal, so the dump
+/// shows how far the resolver had got.
+fn dump_record_context(why: &str) {
+    let counts = descriptor_record::counters();
+    eprintln!(
+        "DESC-RECORD-CONTEXT why={why} writes={} resolves={} cache_hits={} rebuilds={} stale={} shape_refused={} window={} deferred={} inplace_inflight={} window_out_of_heap={}",
+        counts.writes,
+        counts.resolves,
+        counts.cache_hits,
+        counts.rebuilds,
+        counts.stale,
+        counts.shape_refused,
+        counts.windows,
+        counts.deferred,
+        counts.inplace_inflight,
+        counts.window_out_of_heap
+    );
+    let state = placements()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    eprintln!(
+        "DESC-RECORD-CONTEXT why={why} placements={} named={}",
+        state.len(),
+        state.named_len()
+    );
+    for (base, end, host) in state.recent(16) {
+        eprintln!(
+            "DESC-RECORD-CONTEXT-ALLOC why={why} base={base:#x} end={end:#x} bytes={} host={host:#x}",
+            end.saturating_sub(base)
+        );
+    }
+}
+
+/// Describe what lives at a GPU virtual address for a DRED page fault: a live
+/// wrapper, a retired one, a constant upload, or nothing (with the nearest
+/// allocation below). Reads wrappers only — no host calls on a removed device.
+fn describe_gpu_va(va: u64) -> String {
+    if va == 0 {
+        return "va=0 (a null descriptor, or a zero base in a descriptor the shader read)"
+            .to_owned();
+    }
+    let mut inside: Vec<String> = Vec::new();
+    let mut nearest: Option<(u64, u64, String)> = None;
+    {
+        let registry = resource_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for &entry in registry.iter() {
+            let pointer = entry as *mut ResourceObject;
+            if pointer.is_null() {
+                continue;
+            }
+            // SAFETY: the registry holds live wrappers.
+            let (gpu, host, recorded, desc) = unsafe {
+                (
+                    (*pointer).gpu_address,
+                    (*pointer).host as usize,
+                    (*pointer).host_bytes,
+                    (*pointer).desc,
+                )
+            };
+            if gpu == 0 {
+                continue;
+            }
+            let bytes = if recorded != 0 {
+                recorded
+            } else if desc.dimension == 1 {
+                desc.width
+            } else {
+                0
+            };
+            if bytes != 0 && va >= gpu && va - gpu < bytes {
+                inside.push(format!(
+                    "wrapper={pointer:p} console={:#x} host={host:#x} gpu={gpu:#x} bytes={bytes:#x} dim={} fmt={} retired={} deferred={}",
+                    unsafe { (*pointer).title_address },
+                    desc.dimension,
+                    desc.format,
+                    resource_retired(pointer),
+                    resource_deferred(pointer)
+                ));
+            } else if gpu <= va {
+                let distance = va - gpu;
+                if nearest.as_ref().is_none_or(|(best, _, _)| distance < *best) {
+                    nearest = Some((
+                        distance,
+                        gpu,
+                        format!(
+                            "wrapper={pointer:p} console={:#x} gpu={gpu:#x} bytes={bytes:#x} retired={}",
+                            unsafe { (*pointer).title_address },
+                            resource_retired(pointer)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    {
+        let book = constant_uploads()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for upload in book.uploads.values() {
+            let bytes = u64::from(upload.host_bytes);
+            if bytes != 0 && va >= upload.gpu && va - upload.gpu < bytes {
+                inside.push(format!(
+                    "upload title={:#x} gpu={:#x} bytes={bytes:#x} resource={:#x}",
+                    upload.title, upload.gpu, upload.resource
+                ));
+            }
+        }
+    }
+    if !inside.is_empty() {
+        return format!("va={va:#x} inside: {}", inside.join(" | "));
+    }
+    match nearest {
+        Some((distance, gpu, text)) => format!(
+            "va={va:#x} inside no allocation; nearest below gpu={gpu:#x} distance={distance:#x}: {text}"
+        ),
+        None => format!("va={va:#x} inside no allocation and no wrapper has a GPU base"),
+    }
+}
+
 /// The view-record table behind `RIPTIDE_DESC_RECORDS`: API-created views keep
 /// their description here; the cell holds only the entry record.
 static VIEW_RECORDS: OnceLock<Mutex<descriptor_record::ViewTable>> = OnceLock::new();
@@ -7293,6 +7547,28 @@ fn resolve_record_cell_unlisted(
     let plan = record_plan(&record, kind, buffer_kind);
     let rebuild_started = Instant::now();
     let wrote = write_record_cell(permit, host_cell, plan, kind);
+    if record_trace_enabled() {
+        let (host, gpu, size) = plan_resource(plan);
+        note_record_trace(RecordTrace {
+            site: "rebuild",
+            cell: host_cell,
+            key: record.key(),
+            kind: kind_byte,
+            plan: plan.label(),
+            host,
+            gpu,
+            offset: record.constant_address().unwrap_or(0),
+            size,
+            list,
+            wrote,
+            note: if permit.writable() {
+                "writable"
+            } else {
+                "blocked"
+            },
+            ..RecordTrace::default()
+        });
+    }
     descriptor_record::REBUILD_NS.fetch_add(
         u64::try_from(rebuild_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         Ordering::Relaxed,
@@ -7451,11 +7727,45 @@ fn record_window_bind(list: usize, record: HeapRecord, signature: u64) -> Option
         }
     };
     let pool = &mut pools.pools[position].1;
+    // A window's cells are host cells: the ring must stay inside the heap, or
+    // the bind's `b0` rebase points past the heap's last cell and the GPU reads
+    // whatever follows it. Refuse the window (keep the in-place path) and count.
+    let heap_bytes = u64::from(record.host_count).saturating_mul(increment);
+    let window_bytes = TABLE_WINDOW_CELLS.saturating_mul(increment);
+    let first_cell = pool.cell(0);
+    if !descriptor_record::window_within_heap(
+        first_cell.saturating_mul(increment),
+        window_bytes.saturating_mul(u64::try_from(pool.len()).unwrap_or(0)),
+        heap_bytes,
+    ) {
+        let n = descriptor_record::WINDOW_OUT_OF_HEAP.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 {
+            eprintln!(
+                "DESC-WINDOW out-of-heap n={n} kind={} host_slots={} ring_start={first_cell} windows={} increment={increment} heap_bytes={heap_bytes:#x} refused",
+                record.kind,
+                record.host_count,
+                pool.len()
+            );
+        }
+        return None;
+    }
     match pool.acquire(signature) {
         descriptor_record::Window::Reused(index) => {
             crate::hle::release_scheduler::note_reference(list, pool.guard(index) as usize);
             descriptor_record::WINDOW_REUSED.fetch_add(1, Ordering::Relaxed);
             descriptor_record::WINDOW_BINDS.fetch_add(1, Ordering::Relaxed);
+            note_record_trace(RecordTrace {
+                site: "window",
+                cell: pool.cell(index),
+                key: signature,
+                kind: u8::try_from(record.kind).unwrap_or(0xff),
+                plan: "reused",
+                host: start as usize,
+                offset: pool.cell(index).saturating_mul(increment),
+                size: pool.cells().saturating_mul(increment),
+                list,
+                ..RecordTrace::default()
+            });
             Some(WindowBind {
                 offset: pool.cell(index).saturating_mul(increment),
                 fresh: false,
@@ -7466,6 +7776,18 @@ fn record_window_bind(list: usize, record: HeapRecord, signature: u64) -> Option
             crate::hle::release_scheduler::note_reference(list, pool.guard(index) as usize);
             descriptor_record::WINDOW_FILLED.fetch_add(1, Ordering::Relaxed);
             descriptor_record::WINDOW_BINDS.fetch_add(1, Ordering::Relaxed);
+            note_record_trace(RecordTrace {
+                site: "window",
+                cell: pool.cell(index),
+                key: signature,
+                kind: u8::try_from(record.kind).unwrap_or(0xff),
+                plan: "fresh",
+                host: start as usize,
+                offset: pool.cell(index).saturating_mul(increment),
+                size: pool.cells().saturating_mul(increment),
+                list,
+                ..RecordTrace::default()
+            });
             Some(WindowBind {
                 offset: pool.cell(index).saturating_mul(increment),
                 fresh: true,
@@ -11359,6 +11681,40 @@ mod descriptor_record_tests {
             "and the naming ends with the list"
         );
     }
+
+    /// The DRED page-fault lookup names what a fault VA is inside, and says so
+    /// plainly when nothing is; a `va=0` fault is the zero-base descriptor.
+    #[test]
+    fn a_page_fault_va_is_named_by_its_wrapper() {
+        let _guard = setup();
+        const GPU: u64 = 0x7ff2_0000_0000;
+        let host = fake_host();
+        let pointer = test_resource(0x6_3000_0000, GPU, texture_desc(1), 0x4000, host, 0);
+        register_resource(pointer);
+        let inside = describe_gpu_va(GPU + 0x100);
+        assert!(
+            inside.contains("inside:") && inside.contains("console=0x630000000"),
+            "the wrapper is named: {inside}"
+        );
+        let outside = describe_gpu_va(GPU + 0x9000);
+        assert!(
+            outside.contains("inside no allocation") || outside.contains("nearest below"),
+            "past the end is not inside: {outside}"
+        );
+        assert!(describe_gpu_va(0).contains("va=0"));
+        unregister(pointer);
+    }
+
+    /// The trace switch: explicit on, or any DRED level. Off by default.
+    #[test]
+    fn the_record_trace_switch_follows_its_env_and_dred() {
+        assert!(!record_trace_on(None, 0));
+        assert!(record_trace_on(Some("1"), 0));
+        assert!(record_trace_on(Some(" 1 "), 0));
+        assert!(!record_trace_on(Some("0"), 0));
+        assert!(record_trace_on(None, 1));
+        assert!(record_trace_on(None, 2));
+    }
 }
 
 #[cfg(test)]
@@ -13664,6 +14020,28 @@ fn resolve_copied_records(
             return;
         }
         let wrote = apply_plan_to_cell(&permit, to, plan, kind);
+        if record_trace_enabled() {
+            let (host, gpu, size) = plan_resource(plan);
+            note_record_trace(RecordTrace {
+                site: "copy",
+                cell: to,
+                key: record.key(),
+                kind: match kind {
+                    CellKind::Cbv => 0,
+                    CellKind::Srv => 1,
+                    CellKind::Uav => 3,
+                    CellKind::Other => 2,
+                },
+                plan: plan.label(),
+                host,
+                gpu,
+                offset: 0,
+                size,
+                list: CURRENT_LIST.with(|cell| cell.get()),
+                wrote,
+                ..RecordTrace::default()
+            });
+        }
         if wrote {
             descriptor_record::REBUILDS.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -18846,6 +19224,12 @@ fn constant_upload(device: *mut c_void, title: u64, size: u32, host_handle: u64)
     // SAFETY: a live upload resource.
     let gpu = unsafe { gpu_fn(resource) };
     let upload_host = resource as usize;
+    host_set_name(
+        resource,
+        &format!(
+            "riptide:upload:title={title:#x}:console_size={size:#x}:bytes={host_bytes:#x}:gpu={gpu:#x}"
+        ),
+    );
     let upload = ConstantUpload {
         title,
         size,
@@ -22915,6 +23299,9 @@ fn kill_on_device_removed(device: *mut c_void, reason: i32, source: &'static str
         PRESENTS.load(Ordering::Relaxed)
     );
     dump_dred(device, reason);
+    dump_gpu_markers();
+    dump_record_context("removal");
+    dump_record_trace("removal");
     dump_call_ring();
     std::thread::sleep(Duration::from_millis(750));
     // SAFETY: terminating our own process; no destructor touches the removed
@@ -23928,6 +24315,50 @@ fn dump_gpu_stall(device: *mut c_void, completed: u64, value: u64, why: &str) {
         }
     }
     dump_dred(device, reason);
+    dump_record_context("stall");
+    dump_record_trace("stall");
+}
+
+/// The submitted-submission ring: which lists (and draws inside them) the GPU may
+/// still be running, oldest first. Printed at a stall and at a removal, so the
+/// last command has a name even when the outer watchdog kills the process.
+fn dump_gpu_markers() {
+    if !gpu_marker_enabled() {
+        return;
+    }
+    let ring = gpu_markers()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    eprintln!(
+        "D3D12-GPU-MARKERS markers={} (oldest first; the last entry is the newest submit)",
+        ring.len()
+    );
+    for (age, marker) in ring.iter().rev().enumerate() {
+        eprintln!(
+            "D3D12-GPU-MARKERS age={age} seq={} tid={} queue={:#x} kind={} ({}) fence={:#x} value={} lists={} heap={:#x} stride={}",
+            marker.seq,
+            marker.tid,
+            marker.queue,
+            marker.queue_kind,
+            queue_kind_name(marker.queue_kind),
+            marker.fence,
+            marker.value,
+            marker.list_count,
+            marker.heap_start,
+            marker.desc_stride
+        );
+        for index in 0..marker.list_count as usize {
+            eprintln!(
+                "D3D12-GPU-MARKERS age={age} list={index} ptr={:#x} calls={} draws={} dispatches={} pso={:#x} desc_max={}",
+                marker.lists[index],
+                marker.calls[index],
+                marker.draws[index],
+                marker.dispatches[index],
+                marker.pso[index],
+                marker.desc_max[index]
+            );
+        }
+    }
 }
 
 /// `D3D12_DRED_PAGE_FAULT_OUTPUT` from `d3d12sdklayers.h`: three pointers.
@@ -24106,6 +24537,10 @@ fn dump_dred(device: *mut c_void, reason: i32) {
         );
         dump_dred_nodes("existing", page.existing);
         dump_dred_nodes("recent-freed", page.recent_freed);
+        eprintln!(
+            "D3D12-DRED-PAGE-FAULT-LOOKUP {}",
+            describe_gpu_va(page.page_fault_va)
+        );
     }
     if dred_level() >= 1 {
         let mut crumbs = DredBreadcrumbsOutput {
@@ -38300,6 +38735,15 @@ extern "system" fn create_descriptor_heap(
         );
     }
     oracle_after_call(device.host, "Device.CreateDescriptorHeap");
+    if hr >= 0 && !host.is_null() {
+        host_set_name(
+            host,
+            &format!(
+                "riptide:heap:kind={}:cells={}:flags={:#x}",
+                requested.kind, requested.count, requested.flags
+            ),
+        );
+    }
     if hr < 0 || host.is_null() {
         eprintln!(
             "D3D12-DESC heap create failed kind={} count={} hr={:#x}",
@@ -41243,6 +41687,38 @@ fn unmap_host_everywhere(host: usize) {
     }
 }
 
+/// `ID3D12Object::SetName` (vtable slot 6) under `RIPTIDE_DRED`: DRED's
+/// allocation nodes and page-fault list print `name=…`, so one run names the
+/// allocation rather than a bare pointer.
+fn host_set_name(object: *mut c_void, name: &str) {
+    if object.is_null() || dred_level() == 0 {
+        return;
+    }
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    wide.push(0);
+    // SAFETY: IUnknown: 0 QI, 1 AddRef, 2 Release, 3..5 private data, 6 SetName.
+    let set_name = unsafe {
+        host_method::<unsafe extern "system" fn(*mut c_void, *const u16) -> i32>(object, 6)
+    };
+    // SAFETY: a live object and a NUL-terminated UTF-16 string.
+    unsafe { set_name(object, wide.as_ptr()) };
+}
+
+/// The DRED name of a host resource: the console address it backs, its shape and
+/// its host size, so a page fault names the resource the title placed there.
+fn host_resource_name(desc: &ResourceDesc, title: u64, bytes: u64) -> String {
+    format!(
+        "riptide:va={title:#x}:dim={}:{}x{}x{}:mips={}:fmt={}:samples={}:bytes={bytes:#x}",
+        desc.dimension,
+        desc.width,
+        desc.height,
+        desc.depth_or_array_size,
+        desc.mip_levels,
+        desc.format,
+        desc.sample_count.max(1)
+    )
+}
+
 fn stamp_host(host: usize) {
     let list = CURRENT_LIST.with(|cell| cell.get());
     stamp_list_host(list, host);
@@ -41357,6 +41833,19 @@ fn resolve_target_view(handle: u64, list: usize) -> Option<usize> {
         // otherwise the scheduler could free the host while the cell still holds
         // its descriptor (review §3).
         keep_target_host(list, recorded);
+        note_record_trace(RecordTrace {
+            site: "target-refused",
+            cell: handle,
+            key: u64::from(view.words[0]),
+            kind: u8::from(depth),
+            plan: "flags",
+            host: recorded,
+            gpu: view.title_address,
+            size: u64::from(view.words[0]),
+            list,
+            note: "kept",
+            ..RecordTrace::default()
+        });
         TARGET_STALE.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -41385,6 +41874,18 @@ fn resolve_target_view(handle: u64, list: usize) -> Option<usize> {
         // release cannot free it while the cell still holds its descriptor
         // (review §3).
         keep_target_host(list, recorded);
+        note_record_trace(RecordTrace {
+            site: "target-refused",
+            cell: handle,
+            key: u64::from(view.words[0]),
+            kind: u8::from(depth),
+            plan: "shape",
+            host: recorded,
+            gpu: view.title_address,
+            list,
+            note: mismatch.class(),
+            ..RecordTrace::default()
+        });
         TARGET_STALE.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -41415,6 +41916,18 @@ fn resolve_target_view(handle: u64, list: usize) -> Option<usize> {
             .insert(handle, current);
     }
     note_shadow_cell(handle, host_handle, current);
+    note_record_trace(RecordTrace {
+        site: "target-rebuild",
+        cell: handle,
+        key: u64::from(view.words[0]),
+        kind: u8::from(depth),
+        plan: "rebuilt",
+        host: current,
+        gpu: view.title_address,
+        list,
+        wrote: true,
+        ..RecordTrace::default()
+    });
     TARGET_REBUILDS.fetch_add(1, Ordering::Relaxed);
     TARGET_RESOLVES.fetch_add(1, Ordering::Relaxed);
     Some(current)
@@ -46556,6 +47069,10 @@ fn create_host_backing(
     // SAFETY: a host resource.
     let gpu_address = unsafe { gpu(host_resource) };
     mark_live_host(host_resource as usize);
+    host_set_name(
+        host_resource,
+        &host_resource_name(&host_desc, title, info.size),
+    );
     Some((
         host_resource,
         gpu_address,

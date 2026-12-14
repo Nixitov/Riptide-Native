@@ -541,6 +541,21 @@ impl Placements {
     pub(crate) fn len(&self) -> usize {
         self.bases.len()
     }
+
+    /// How many console addresses a descriptor cell currently names.
+    pub(crate) fn named_len(&self) -> usize {
+        self.named.len()
+    }
+
+    /// The newest `count` placements, newest first, for a removal dump.
+    pub(crate) fn recent(&self, count: usize) -> Vec<(u64, u64, usize)> {
+        self.bases
+            .iter()
+            .rev()
+            .take(count)
+            .map(|(&base, placed)| (base, placed.end, placed.host))
+            .collect()
+    }
 }
 
 /// Counters of the record path, read and reset by the periodic report.
@@ -589,6 +604,19 @@ pub(crate) static WINDOW_FILLED: std::sync::atomic::AtomicU64 =
 pub(crate) static WINDOW_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static WINDOW_EXHAUSTED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Canary, must stay 0: a record window whose cells would fall outside the host
+/// heap. A bind that would is refused (the in-place path keeps it), so the GPU
+/// can never read a window past the heap's last cell.
+pub(crate) static WINDOW_OUT_OF_HEAP: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `bytes` at `offset` fit `heap_bytes`: the window ring is scaled by the
+/// host increment, so both sides are bytes of the host heap, not cells.
+pub(crate) fn window_within_heap(offset: u64, bytes: u64, heap_bytes: u64) -> bool {
+    offset
+        .checked_add(bytes)
+        .is_some_and(|end| end <= heap_bytes)
+}
 /// Pools reclaimed because every window was free again (review 2, F2 residual).
 pub(crate) static WINDOW_POOLS_PRUNED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -633,6 +661,9 @@ pub(crate) struct Counters {
     pub(crate) window_filled: u64,
     pub(crate) window_freed: u64,
     pub(crate) window_exhausted: u64,
+    /// Must stay 0 (`DESC-RECORD window_out_of_heap=`): a window that would
+    /// fall outside the host heap is refused.
+    pub(crate) window_out_of_heap: u64,
     pub(crate) ns: u64,
     /// Nanoseconds inside the rebuild itself (`record_plan` + the write, i.e. the
     /// driver view create), and how many resolves the epoch-only refresh saved.
@@ -664,6 +695,7 @@ pub(crate) fn counters() -> Counters {
         window_filled: WINDOW_FILLED.swap(0, Relaxed),
         window_freed: WINDOW_FREED.swap(0, Relaxed),
         window_exhausted: WINDOW_EXHAUSTED.swap(0, Relaxed),
+        window_out_of_heap: WINDOW_OUT_OF_HEAP.swap(0, Relaxed),
         ns: RESOLVE_NS.swap(0, Relaxed),
         rebuild_ns: REBUILD_NS.swap(0, Relaxed),
         epoch_refreshes: EPOCH_REFRESHES.swap(0, Relaxed),
@@ -1196,6 +1228,27 @@ mod tests {
         let first = cell_key(0x1000_0002, 0xabc0);
         let second = cell_key(0x1000_0002, 0xdef0);
         assert_eq!(rewrite(Some(first), second, false), CellRewrite::InPlace);
+    }
+
+    /// A record window ring must stay inside the host heap: its `b0` rebase is a
+    /// byte offset, so a ring that ends past the heap's last cell makes the GPU
+    /// read whatever follows the heap.
+    #[test]
+    fn a_window_ring_is_bounded_by_the_host_heap() {
+        use super::window_within_heap;
+        assert!(window_within_heap(0, 32 * 64, 64 * 64));
+        assert!(
+            window_within_heap(32 * 64, 32 * 64, 64 * 64),
+            "the last cell"
+        );
+        assert!(
+            !window_within_heap(64 * 64, 64, 64 * 64),
+            "one cell past the end"
+        );
+        assert!(
+            !window_within_heap(u64::MAX - 8, 32, 64 * 64),
+            "an overflowing offset is refused"
+        );
     }
 
     #[test]
