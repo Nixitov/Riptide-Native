@@ -1,5 +1,7 @@
 //! Preflight and replay one synthetic indexed draw list without a device.
 
+pub mod typed;
+
 use std::{cmp::Ordering, collections::HashSet};
 
 use riptide_pack::{PackMiss, PackReader, PipelineKey, Stage};
