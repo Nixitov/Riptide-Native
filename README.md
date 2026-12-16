@@ -73,35 +73,16 @@ roughly half of the bounded runs end in an intermittent early fault before the m
 [good first issues](https://github.com/Nixitov/Riptide-Native/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 
 <!-- dashboard:start -->
-### Last 7 days (2026-12-07..2026-12-14)
+### Last 7 days (2026-12-09..2026-12-16)
 
-**Merged PRs: 69** · **Closed issues: 137**
+**Merged PRs: 1** · **Closed issues: 2**
 
 **Merged PRs**
 - [#1429 docs(live-runs): record the D3D12-STREAM counters](https://github.com/Nixitov/Riptide-Native/pull/1429)
-- [#1430 Sign-in works, front end at 30 fps, the game starts after a press](https://github.com/Nixitov/Riptide-Native/pull/1430)
-- [#794 fix(tools): require dumps for missing-cs manifests (#741)](https://github.com/Nixitov/Riptide-Native/pull/794)
-- [#1300 fix(loader): user-handle lifetime, diagnostic-only readback, console rectangles, movie loop](https://github.com/Nixitov/Riptide-Native/pull/1300)
-- [#1426 docs(specs): re-anchor the instruction INDEX lowering links (#1413)](https://github.com/Nixitov/Riptide-Native/pull/1426)
-- [#1424 docs(hle): name all 11 XGameSave stubs in the slot note (#1414)](https://github.com/Nixitov/Riptide-Native/pull/1424)
-- [#1303 docs(live-runs): keep the gate table in one block](https://github.com/Nixitov/Riptide-Native/pull/1303)
-- [#1419 fix(shader): accept v_mul_lo_i32 in the wave-local idiom](https://github.com/Nixitov/Riptide-Native/pull/1419)
-- [#1422 feat(bind): add the XTaskQueue waiter signature claims](https://github.com/Nixitov/Riptide-Native/pull/1422)
-- [#1415 feat(loader): add allocator bucket-node predicates](https://github.com/Nixitov/Riptide-Native/pull/1415)
-- _... and 59 more._
 
 **Closed issues**
 - [#1428 \[claim\] document the D3D12-STREAM counters (#1254)](https://github.com/Nixitov/Riptide-Native/issues/1428)
 - [#1254 docs(live-runs): record skipped_views, skipped_draws and copies with the stream counters](https://github.com/Nixitov/Riptide-Native/issues/1254)
-- [#1262 research(live): deliver one XUser SignedIn change event](https://github.com/Nixitov/Riptide-Native/issues/1262)
-- [#1421 fix(loader): guard the allocator unlink at 0x538d433 with the arena-span rule](https://github.com/Nixitov/Riptide-Native/issues/1421)
-- [#1290 bug(loader): intermittent early fault - callback cause fixed; the allocator-erase shape remains](https://github.com/Nixitov/Riptide-Native/issues/1290)
-- [#1372 research(loader): advance the account screen - feed the row's action id, or emulate the platform account UI](https://github.com/Nixitov/Riptide-Native/issues/1372)
-- [#1425 \[claim\] re-anchor the instruction INDEX lowering links (#1413)](https://github.com/Nixitov/Riptide-Native/issues/1425)
-- [#1413 docs(specs): re-anchor the instruction INDEX lowering links (27 of 29 rows are stale)](https://github.com/Nixitov/Riptide-Native/issues/1413)
-- [#1423 \[claim\] fix the XGameSave stub note (#1414)](https://github.com/Nixitov/Riptide-Native/issues/1423)
-- [#1414 docs(hle): fix the XGameSave stub note, which claims only async read slots are missing](https://github.com/Nixitov/Riptide-Native/issues/1414)
-- _... and 127 more._
 <!-- dashboard:end -->
 
 ## The pipeline
