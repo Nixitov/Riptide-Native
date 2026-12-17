@@ -73,16 +73,15 @@ roughly half of the bounded runs end in an intermittent early fault before the m
 [good first issues](https://github.com/Nixitov/Riptide-Native/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 
 <!-- dashboard:start -->
-### Last 7 days (2026-12-09..2026-12-16)
+### Last 7 days (2026-12-10..2026-12-17)
 
-**Merged PRs: 1** · **Closed issues: 2**
+**Merged PRs: 0** · **Closed issues: 0**
 
 **Merged PRs**
-- [#1429 docs(live-runs): record the D3D12-STREAM counters](https://github.com/Nixitov/Riptide-Native/pull/1429)
+- _None._
 
 **Closed issues**
-- [#1428 \[claim\] document the D3D12-STREAM counters (#1254)](https://github.com/Nixitov/Riptide-Native/issues/1428)
-- [#1254 docs(live-runs): record skipped_views, skipped_draws and copies with the stream counters](https://github.com/Nixitov/Riptide-Native/issues/1254)
+- _None._
 <!-- dashboard:end -->
 
 ## The pipeline
