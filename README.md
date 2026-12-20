@@ -73,7 +73,7 @@ roughly half of the bounded runs end in an intermittent early fault before the m
 [good first issues](https://github.com/Nixitov/Riptide-Native/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 
 <!-- dashboard:start -->
-### Last 7 days (2026-12-12..2026-12-19)
+### Last 7 days (2026-12-13..2026-12-20)
 
 **Merged PRs: 0** · **Closed issues: 0**
 
