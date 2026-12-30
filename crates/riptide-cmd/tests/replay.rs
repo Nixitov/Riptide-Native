@@ -1,3 +1,7 @@
+use riptide_cmd::typed::{
+    Command, CopyBufferRegion, DispatchArguments, DrawKind, IndexedDraw, PipelineId, RecordedList,
+    Recorder, TypedReplayError, replay as replay_typed,
+};
 use riptide_cmd::{CommandList, Entry, Header, HostCall, ReplayError, replay};
 use riptide_pack::{PackBuilder, PackError, PackMiss, PackReader, PipelineKey, Stage};
 use riptide_render::{
@@ -266,4 +270,153 @@ fn barrier_failure_prevents_any_host_calls() -> Result<(), PackError> {
     );
     assert!(calls.is_empty());
     Ok(())
+}
+
+fn typed_barrier() -> Barrier {
+    Barrier::Transition {
+        resource: 7,
+        subresource: 0,
+        before: ResourceStates::COPY_DEST,
+        after: ResourceStates::RENDER_TARGET,
+        flags: TransitionFlags::None,
+    }
+}
+
+fn typed_header(entry_count: usize) -> Header {
+    Header {
+        list_id: 17,
+        entry_count,
+        vertex_shader: PipelineKey::derive(Stage::Vs, b"typed fixture vs", b""),
+        pixel_shader: PipelineKey::derive(Stage::Ps, b"typed fixture ps", b""),
+        index_buffer: 7,
+        initial_index_state: ResourceStates::COPY_DEST,
+    }
+}
+
+fn typed_dispatch(id: u64) -> Command {
+    Command::Dispatch {
+        id,
+        dispatch: DispatchArguments {
+            thread_group_count_x: 1,
+            thread_group_count_y: 1,
+            thread_group_count_z: 1,
+        },
+    }
+}
+
+#[test]
+fn typed_commands_round_trip_to_an_independent_expected_payload() {
+    let mut recorder = Recorder::new(typed_header(5));
+    let barrier_id = recorder.barrier(typed_barrier());
+    let pipeline_id = recorder.set_pipeline(PipelineId(9));
+    let draw_id = recorder.draw(DrawKind::Indexed(IndexedDraw {
+        index_buffer: 7,
+        index_count_per_instance: 6,
+        instance_count: 2,
+        start_index: 3,
+        base_vertex: -2,
+        start_instance: 1,
+    }));
+    let dispatch_id = recorder.dispatch(DispatchArguments {
+        thread_group_count_x: 8,
+        thread_group_count_y: 4,
+        thread_group_count_z: 1,
+    });
+    let copy_id = recorder.copy_buffer(CopyBufferRegion {
+        source: 7,
+        source_offset: 0,
+        destination: 8,
+        destination_offset: 0x100,
+        byte_count: 0x200,
+    });
+    let list = recorder.finish();
+
+    assert_eq!(
+        [barrier_id, pipeline_id, draw_id, dispatch_id, copy_id],
+        [1, 2, 3, 4, 5]
+    );
+    assert_eq!(list.header().entry_count, 5);
+
+    // Specified from the command contract, not read back from the recorder:
+    // resolved handles and operand values are written out here.
+    let expected = [
+        Command::Barrier {
+            id: 1,
+            barrier: typed_barrier(),
+        },
+        Command::SetPipeline {
+            id: 2,
+            pipeline: PipelineId(9),
+        },
+        Command::Draw {
+            id: 3,
+            draw: DrawKind::Indexed(IndexedDraw {
+                index_buffer: 7,
+                index_count_per_instance: 6,
+                instance_count: 2,
+                start_index: 3,
+                base_vertex: -2,
+                start_instance: 1,
+            }),
+        },
+        Command::Dispatch {
+            id: 4,
+            dispatch: DispatchArguments {
+                thread_group_count_x: 8,
+                thread_group_count_y: 4,
+                thread_group_count_z: 1,
+            },
+        },
+        Command::CopyBuffer {
+            id: 5,
+            region: CopyBufferRegion {
+                source: 7,
+                source_offset: 0,
+                destination: 8,
+                destination_offset: 0x100,
+                byte_count: 0x200,
+            },
+        },
+    ];
+
+    let mut sink = Vec::new();
+    replay_typed(&list, |command| sink.push(command)).expect("valid count and IDs");
+    assert_eq!(sink, expected);
+}
+
+#[test]
+fn typed_count_mismatch_is_refused_before_any_command_is_emitted() {
+    let mut emitted = 0;
+
+    let truncated = RecordedList::from_commands(typed_header(2), vec![typed_dispatch(1)]);
+    assert_eq!(
+        replay_typed(&truncated, |_| emitted += 1),
+        Err(TypedReplayError::Truncated {
+            expected: 2,
+            actual: 1,
+        })
+    );
+
+    let extra =
+        RecordedList::from_commands(typed_header(1), vec![typed_dispatch(1), typed_dispatch(2)]);
+    assert_eq!(
+        replay_typed(&extra, |_| emitted += 1),
+        Err(TypedReplayError::ExtraEntries {
+            expected: 1,
+            actual: 2,
+        })
+    );
+
+    assert_eq!(emitted, 0);
+}
+
+#[test]
+fn typed_duplicate_id_is_refused_before_any_command_is_emitted() {
+    let command = typed_dispatch(4);
+    let list = RecordedList::from_commands(typed_header(2), vec![command, command]);
+    let mut emitted = 0;
+    let error = replay_typed(&list, |_| emitted += 1).expect_err("duplicate ID");
+
+    assert_eq!(error, TypedReplayError::DuplicateId { id: 4 });
+    assert_eq!(emitted, 0);
 }
