@@ -193,9 +193,11 @@ cache into the only path:
 
 Named console deviations are tracked in ADR 0028: the newer-list slot 85
 `CopyTextureRegionX`, the type-5 copy `0x89` page-remainder and `0x20` sentinel
-policy, and the `RIPTIDE_PRESENT_OFFSCREEN` diagnostic. The ADR is proposed
-until #500 lands; its citations are pinned to #500 head `98b8287` and are
-rechecked on merge. See
+policy, and the present-source diagnostic. The title's plane is the default
+present source; `RIPTIDE_PRESENT_OFFSCREEN=1` selects the last drawn target for
+comparison, and `RIPTIDE_PRESENT_SOURCE_LOG=1` logs the chosen source. The ADR
+is proposed; its code citations are checked at master `40ad7460` and are
+rechecked after loader changes. See
 [ADR 0028](decisions/0028-slot-85-copy-size-present-offscreen.md).
 
 ## Data flow: one frame, offline (N4)
